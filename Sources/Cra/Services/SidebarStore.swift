@@ -453,8 +453,23 @@ final class SidebarStore {
         if isStandalone(space: sid), let s = spaces[sid] {
             return tabs(under: s.favoritesContainerID) + tabs(under: s.pinnedContainerID) + tabs(under: s.todayContainerID)
         }
-        // Not the favorites of a profile no space uses (#154): nothing shows them.
-        return allTabs().filter { spaceID(ofItem: $0.id).map { !isStandalone(space: $0) } ?? false }
+        // Not the favorites of a profile no space uses (#154): nothing shows them. Walked space by space, each
+        // container once (spaces can share one favorites list), not a parent walk per tab: at 5,000 tabs that
+        // was most of ⌘T's first keystroke (#617). The same tabs; allTabs() had no order either.
+        var walked = Set<UUID>()
+        var out: [SidebarItem] = []
+        func walk(_ id: UUID, depth: Int) {
+            guard depth < 64 else { return }
+            for c in children(of: id) {
+                if c.isTab { out.append(c) } else { walk(c.id, depth: depth + 1) }
+            }
+        }
+        for (sid, s) in spaces where !isStandalone(space: sid) {
+            for c in [s.favoritesContainerID, s.pinnedContainerID, s.todayContainerID] where walked.insert(c).inserted {
+                walk(c, depth: 0)
+            }
+        }
+        return out
     }
 
     private func collectSubtree(of space: Space, into ids: inout Set<UUID>) {
@@ -973,7 +988,7 @@ final class SidebarStore {
     func archiveLittleWindowPage(url: String, title: String) {
         let it = SidebarItem.tab(url, title: title, parent: nil)
         archive.insert(ArchivedItem(archivedAt: clock.now, reason: .manual, sourceSpaceID: nil, wasPinned: false, item: it, fromLittleWindow: true), at: 0)
-        if archive.count > 2000 { archive.removeLast(archive.count - 2000) }
+        if ArchiveLimit.overflow(archive.count) > 0 { archive.removeLast(ArchiveLimit.overflow(archive.count)) }
         touch()
     }
 
@@ -1859,6 +1874,10 @@ final class SidebarStore {
         return out
     }
 
+    /// The open tab of the window's focused space: what `isSelected` compares with, worked out once for a
+    /// whole list (#618). It observes no item; the list reads every item it shows anyway.
+    func openTabID(window: UUID?) -> UUID? { Self.openTab(in: untrackedWindow(window), firstSpace: spaceOrder.first) }
+
     /// Whether `id` is the open tab of the window's focused space, or of `space`.
     func isSelected(_ id: UUID, inSpace space: UUID? = nil, window: UUID?) -> Bool {
         items.observe(id)
@@ -2237,7 +2256,7 @@ final class SidebarStore {
         if !it.isEmptyTab, !isIncognito(space: sid) {
             archive.insert(ArchivedItem(archivedAt: clock.now, reason: reason, sourceSpaceID: sid, wasPinned: pinned, item: it,
                                         sourceFolderID: folder, sourceIndex: index), at: 0)
-            if archive.count > 2000 { archive.removeLast(archive.count - 2000) }
+            if ArchiveLimit.overflow(archive.count) > 0 { archive.removeLast(ArchiveLimit.overflow(archive.count)) }
         }
         if !selectedIn.isEmpty {
             for (w, sid) in selectedIn {
@@ -2436,8 +2455,26 @@ final class SidebarStore {
     /// Whether the divider offers Tidy now (the Apple Intelligence check is the caller's).
     func canTidy(_ sid: UUID) -> Bool {
         guard let space = spaces[sid], !isIncognito(space: sid) else { return false }
-        return TidyTabs.offers(todayTabs: tabs(under: space.todayContainerID).count,
-                               looseTabs: looseTodayTabs(sid).map(\.id), tidied: tidiedTabs[sid])
+        // Read lazily, only as far as the answer needs (#618): the sidebar asks this on every rebuild.
+        let today = space.todayContainerID
+        let loose = (items[today]?.children ?? []).lazy.filter { self.items[$0]?.isTab == true }
+        return TidyTabs.offers(todayTabs: lazyTabs(under: today), looseTabs: loose, tidied: tidiedTabs[sid])
+    }
+
+    /// The tabs under a container, depth first as `tabs(under:)` lists them, read one at a time.
+    private func lazyTabs(under id: UUID) -> AnySequence<UUID> {
+        AnySequence { () -> AnyIterator<UUID> in
+            var stack: [IndexingIterator<[UUID]>] = [(self.items[id]?.children ?? []).makeIterator()]
+            return AnyIterator {
+                while !stack.isEmpty {
+                    guard let next = stack[stack.count - 1].next() else { stack.removeLast(); continue }
+                    guard let item = self.items[next] else { continue }
+                    if item.isTab { return next }
+                    if item.isFolder || item.isSplit { stack.append(item.children.makeIterator()) }
+                }
+                return nil
+            }
+        }
     }
 
     func setTidying(_ sid: UUID, _ on: Bool) {

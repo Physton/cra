@@ -247,6 +247,13 @@ built release app with a test profile. Note anything that fails in the release's
   address and "Open in": each works on the first click. Capture and scroll: the page moves and
   the grey picture and the lens follow. With another app full screen, ⌥⌘N opens a Little
   Window over it, and doesn't when Settings ▸ Links ▸ "Open Little Window when I press ⌥⌘N in any app" is off.
+- **#585:** signed in to Netflix (it plays in WebKit, docs/protected-media.md), play a film and choose
+  View ▸ Picture in Picture: the film opens in the system's Picture in Picture window, and choosing it
+  again puts it back. Switch tabs while it plays: it opens by itself, and comes home when you go back; press the
+  window's ↖ instead and Cra switches to Netflix's tab, where the film plays on (the button is PIPAgent's, which a
+  scenario can't press); ✕ pauses it without switching. Netflix's
+  player makes its video with `disablePictureInPicture`; the `webkit-pip-opted-out` scenario covers such
+  a video on a fixture, this checks the real player and its FairPlay video.
 - **#357:** play an embedded YouTube video aloud on a blog (the player in an iframe), switch tabs:
   it goes into Picture in Picture. A background test copy can't hand the iframe its key press,
   before or after #357; the pip-leave-tab scenario covers a player in the page itself.
@@ -283,6 +290,18 @@ built release app with a test profile. Note anything that fails in the release's
 - **#298:** in a tab on a DRM service (it opens in WebKit, docs/protected-media.md), Option-click a
   link: it opens as a split pane beside the page, as it does in any other tab (that scenario's
   posted click never reaches a WebKit page behind other windows).
+- **Fandango at Home** (docs/protected-media.md; a mixed site whose player is a frame, which
+  widevine-in-a-frame.scenario and protected-video-prompt.scenario show on fixtures, not the site):
+  signed in to athome.fandango.com in Chromium, play a film you own. The toast offers Safari's
+  engine with Once and Always. Once: the play page opens in WebKit signed in and the film plays,
+  with no reloading. Back on the film's details page the tab is Chromium's again.
+- **Protected videos on YouTube** (docs/protected-media.md; it takes an account that owns a
+  film, which protected-video-prompt.scenario's fixture can't stand in for): signed in to YouTube
+  in Chromium, open a bought film. The toast offers Safari's engine with Once and Always. Once: the
+  page opens in WebKit signed in with only `youtube.com`'s cookies copied (cra.log: "copies N cookies
+  of youtube.com"; Google's stay in Chromium), the film goes on from where it was, and its quality menu offers
+  more than 480p. An ordinary video opened in that tab is Chromium's again, extensions and all.
+  The Chromium session is still signed in afterwards.
 - **#172:** with a space on its own profile, a Little Window from that space and a Peek from its
   tab see that profile's cookies. The chip names the profile; switching it reloads the page in
   the other profile.

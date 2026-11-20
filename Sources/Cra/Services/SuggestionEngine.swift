@@ -19,7 +19,7 @@ struct Suggestion: Identifiable, Equatable {
     let title: String
     var subtitle: String
     let url: String?
-    let faviconKey: String?
+    var faviconKey: String?
     let symbol: String?
     let trailing: String?
     var score: Double
@@ -95,9 +95,10 @@ final class SuggestionEngine {
         items = dedupe(items)
         // Stable: equal scores keep their order (tabs, archive, history, domains, then commands
         // in menu order), so "clear" lists Clear Cache before Clear Cookies, as Arc does.
-        items = items.enumerated().sorted { a, b in
-            a.element.score != b.element.score ? a.element.score > b.element.score : a.offset < b.offset
-        }.map(\.element)
+        // Sorted as indices, then the rows taken in that order once: sorting thousands of Suggestion values moved
+        // each many times (#617). The same stable order.
+        let order = items.indices.sorted { a, b in items[a].score != items[b].score ? items[a].score > items[b].score : a < b }
+        items = order.map { items[$0] }
 
         // Arc's order: the row that supplies the inline completion comes first,
         // then what you typed, then everything else.
@@ -177,40 +178,91 @@ final class SuggestionEngine {
 
     /// What scoring needs from a title and a URL. Worked out per keystroke for every tab,
     /// archived tab and history entry (a URL parse each) it held up typing in the command bar.
-    struct Searchable {
-        let title: String
-        let words: [Substring]
-        let url: String
-        let host: String
-        let bareHost: String
-
-        init(title: String, url: String) {
-            self.title = title.lowercased()
-            words = self.title.split(whereSeparator: { !$0.isLetter && !$0.isNumber })
-            self.url = SuggestionEngine.humanURL(url).lowercased()
-            host = (URL(string: url)?.host ?? "").lowercased()
-            bareHost = host.hasPrefix("www.") ? String(host.dropFirst(4)) : host
-        }
-    }
+    /// A row's text for scoring, prepared once per bar opening (CraCore CommandBarScore, #617).
+    typealias Searchable = CommandBarScore.Key
 
     private struct SearchIndex {
         var tabs: [(SidebarItem, Searchable)] = []
         var archive: [(ArchivedItem, Searchable)] = []
         var history: [(HistoryEntry, Searchable)] = []
         var openURLs: Set<String> = []
+        /// Each row's CommandBarDedupe keys, by its row id: an address parsed once per opening, not per keystroke.
+        var dedupeKeys: [String: [String]] = [:]
+        /// Each row's Suggestion id ("tab:<uuid>"…), made once per opening, in the order of `tabs`, `archive`, `history`.
+        var tabIDs: [String] = [], archiveIDs: [String] = [], historyIDs: [String] = []
     }
 
     private var index: SearchIndex?
 
-    /// Built on the first keystroke after the command bar opens, kept until it closes.
+    /// What the index is made of, read on the main thread: the rows and the text their keys come from.
+    private struct IndexRows {
+        let tabs: [SidebarItem], archive: [ArchivedItem], history: [HistoryEntry]
+        let text: [(title: String, url: String)]
+        /// Each row's id, address and title as its Suggestion has them, for its dedupe keys.
+        let rowIDs: [(id: String, url: String, title: String)]
+    }
+
+    private func indexRows() -> IndexRows {
+        let tabs = commandBarTabs().filter { $0.tab != nil }
+        let archive = Array(store.archive.filter { $0.item.tab != nil })
+        let history = Array(store.history.values)
+        return IndexRows(tabs: tabs, archive: archive, history: history,
+                         text: tabs.map { ($0.displayTitle, $0.tab!.url) } + archive.map { ($0.item.displayTitle, $0.item.tab!.url) }
+                               + history.map { ($0.title, $0.url) },
+                         rowIDs: tabs.map { ("tab:\($0.id)", $0.tab!.url, $0.displayTitle) }
+                               + archive.map { ("arch:\($0.id)", $0.item.tab!.url, $0.item.displayTitle) }
+                               + history.map { ("hist:\($0.url)", $0.url, $0.title.isEmpty ? Self.humanURL($0.url) : $0.title) })
+    }
+
+    /// The index's per-row work, done off the main thread when the bar opens: search keys and dedupe keys.
+    nonisolated private static func rowKeys(_ rows: (text: [(title: String, url: String)], ids: [(id: String, url: String, title: String)]))
+        -> (keys: [Searchable], dedupe: [String: [String]]) {
+        let keys = searchables(rows.text)
+        var dedupe: [String: [String]] = [:]
+        dedupe.reserveCapacity(rows.ids.count)
+        for r in rows.ids { dedupe[r.id] = CommandBarDedupe.keys(id: r.id, url: r.url, title: r.title) }
+        return (keys, dedupe)
+    }
+
+    private static func index(_ rows: IndexRows, keys: (keys: [Searchable], dedupe: [String: [String]])) -> SearchIndex {
+        var i = SearchIndex()
+        i.dedupeKeys = keys.dedupe
+        let keys = keys.keys
+        let ids = rows.rowIDs.map(\.id), nt = rows.tabs.count, na = rows.archive.count
+        i.tabIDs = Array(ids[0..<nt]); i.archiveIDs = Array(ids[nt..<(nt + na)]); i.historyIDs = Array(ids[(nt + na)...])
+        let t = rows.tabs.count, a = rows.archive.count
+        i.tabs = Array(zip(rows.tabs, keys[0..<t]))
+        i.archive = Array(zip(rows.archive, keys[t..<(t + a)]))
+        i.history = Array(zip(rows.history, keys[(t + a)...]))
+        i.openURLs = Set(rows.tabs.compactMap { $0.tab?.url })
+        return i
+    }
+
+    /// Which opening of the bar an index is for: one built for an earlier opening is dropped.
+    private var indexGeneration = 0
+
+    /// The bar opened: its rows are read now and their keys built off the main thread (on every core), so the
+    /// first keystroke finds the index ready (#617). A keystroke before it is ready builds it then, as before.
+    func prepareIndex() {
+        guard index == nil else { return }
+        let rows = indexRows(), generation = indexGeneration, work = (text: rows.text, ids: rows.rowIDs)
+        DispatchQueue.global(qos: .userInitiated).async {
+            let keys = Self.rowKeys(work)
+            DispatchQueue.main.async { [weak self] in
+                MainActor.assumeIsolated {
+                    guard let self, self.indexGeneration == generation, self.index == nil else { return }
+                    self.index = Self.index(rows, keys: keys)
+                }
+            }
+        }
+    }
+
+    /// Built when the bar opens (prepareIndex) or on its first keystroke, kept until it closes.
     private var searchIndex: SearchIndex {
         if let index { return index }
-        var i = SearchIndex()
-        let tabs = commandBarTabs()
-        i.tabs = tabs.compactMap { tab in tab.tab.map { (tab, Searchable(title: tab.displayTitle, url: $0.url)) } }
-        i.openURLs = Set(tabs.compactMap { $0.tab?.url })
-        i.archive = store.archive.prefix(400).compactMap { e in e.item.tab.map { (e, Searchable(title: e.item.displayTitle, url: $0.url)) } }
-        i.history = store.history.values.map { ($0, Searchable(title: $0.title, url: $0.url)) }
+        let rows = indexRows()
+        // The keys (lowercasing, words, bytes, the host) are built on every core at once (#617).
+        let i = Self.index(rows, keys: Self.rowKeys((text: rows.text, ids: rows.rowIDs)))
         index = i
         return i
     }
@@ -218,6 +270,7 @@ final class SuggestionEngine {
     /// The command bar opened or closed: what it searches may have changed since.
     func resetIndex() {
         index = nil
+        indexGeneration &+= 1
         enginesRead = nil
         remote.reset()
     }
@@ -306,7 +359,8 @@ final class SuggestionEngine {
 
     private func tabSuggestions(_ q: String, excluding current: UUID?) -> [Suggestion] {
         var out: [Suggestion] = []
-        for (tab, key) in searchIndex.tabs where tab.id != current {
+        let index = searchIndex
+        for (n, (tab, key)) in index.tabs.enumerated() where tab.id != current {
             guard let t = tab.tab else { continue }
             var score = Self.score(q, key)
             let loose = score < Self.looseBelow && !(tab.title?.lowercased().hasPrefix(q) ?? false)
@@ -315,7 +369,7 @@ final class SuggestionEngine {
             score += recencyBoost(t.timeLastActiveAt)
             score += Double(CommandBarRanking.recentSwitches(store.ranking.recentlySwitchedToTabs[tab.id], now: now)) * 3
             // Its space, pin and subtitle come in `finished`, for the rows shown (#617).
-            out.append(Suggestion(id: "tab:\(tab.id)", kind: .switchToTab(tab.id), title: tab.displayTitle, subtitle: "",
+            out.append(Suggestion(id: index.tabIDs[n], kind: .switchToTab(tab.id), title: tab.displayTitle, subtitle: "",
                                   url: t.url, faviconKey: t.faviconKey, symbol: nil, trailing: "Switch to Tab", score: score, loose: loose))
         }
         return out
@@ -326,13 +380,14 @@ final class SuggestionEngine {
 
     private func archiveSuggestions(_ q: String) -> [Suggestion] {
         var out: [Suggestion] = []
-        for (entry, key) in searchIndex.archive {
+        let index = searchIndex
+        for (n, (entry, key)) in index.archive.enumerated() {
             guard let t = entry.item.tab else { continue }
             let text = Self.score(q, key)
             var score = text * 0.85
             if score < 30 { continue }
             score += recencyBoost(entry.archivedAt) * 0.5
-            out.append(Suggestion(id: "arch:\(entry.id)", kind: .archived(entry.id), title: entry.item.displayTitle, subtitle: "",
+            out.append(Suggestion(id: index.archiveIDs[n], kind: .archived(entry.id), title: entry.item.displayTitle, subtitle: "",
                                   url: t.url, faviconKey: t.faviconKey, symbol: nil, trailing: "Restore", score: score,
                                   loose: text < Self.looseBelow))
         }
@@ -341,13 +396,15 @@ final class SuggestionEngine {
 
     private func historySuggestions(_ q: String, openURLs: Set<String>) -> [Suggestion] {
         var out: [Suggestion] = []
-        for (h, key) in searchIndex.history where !openURLs.contains(h.url) {
+        let index = searchIndex
+        for (n, (h, key)) in index.history.enumerated() where !openURLs.contains(h.url) {
             let text = Self.score(q, key)
             var score = text * 0.8
             if score < 30 { continue }
             score += min(Double(h.visitCount), 20) * 1.5 + recencyBoost(h.lastVisit) * 0.6
-            out.append(Suggestion(id: "hist:\(h.url)", kind: .history, title: h.title.isEmpty ? Self.humanURL(h.url) : h.title,
-                                  subtitle: "", url: h.url, faviconKey: FaviconKey.key(for: h.url),
+            // Its favicon key (an address parse) comes in `finished`, for the rows shown (#617).
+            out.append(Suggestion(id: index.historyIDs[n], kind: .history, title: h.title.isEmpty ? Self.humanURL(h.url) : h.title,
+                                  subtitle: "", url: h.url, faviconKey: nil,
                                   symbol: "clock", trailing: nil, score: score, loose: text < Self.looseBelow))
         }
         return out
@@ -464,49 +521,31 @@ final class SuggestionEngine {
 
     /// 0...100 from how well the query matches a title and a URL.
     func textScore(_ q: String, title: String, url: String) -> Double {
-        Self.score(q, Searchable(title: title, url: url))
+        Self.score(q, Self.searchable(title: title, url: url))
     }
 
-    private static func score(_ q: String, _ key: Searchable) -> Double {
-        let t = key.title, u = key.url, host = key.host, bareHost = key.bareHost
-        var score = 0.0
-        let tokens = q.split(separator: " ").map(String.init)
-        if tokens.count > 1 {
-            let hay = t + " " + u
-            let hits = tokens.filter { hay.contains($0) }.count
-            if hits == tokens.count { score = 75 } else if hits > 0 { score = 30 * Double(hits) / Double(tokens.count) }
-            if t.hasPrefix(q) { score = 95 }
-            return score
-        }
-        if t.hasPrefix(q) { score = 100 }
-        else if key.words.contains(where: { $0.hasPrefix(q) }) { score = 85 }
-        else if t.contains(q) { score = 65 }
-        else if let f = fuzzy(q, in: t) { score = 25 + 25 * f }
-        if bareHost.hasPrefix(q) || host.hasPrefix(q) { score = max(score, 95) }
-        else if bareHost.contains(q) { score = max(score, 70) }
-        else if u.contains(q) { score = max(score, 55) }
-        return score
-    }
-
-    /// Subsequence match quality (0...1) or nil when not a subsequence.
-    private static func fuzzy(_ q: String, in text: String) -> Double? {
-        guard q.count >= 3 else { return nil }
-        var it = text.makeIterator()
-        var matched = 0
-        var gaps = 0
-        var inGap = false
-        for c in q {
-            var found = false
-            while let x = it.next() {
-                if x == c { found = true; break }
-                inGap = true
+    /// Keys for many rows, in order, built in parallel chunks.
+    nonisolated static func searchables(_ rows: [(title: String, url: String)]) -> [Searchable] {
+        guard rows.count > 512 else { return rows.map { searchable(title: $0.title, url: $0.url) } }
+        let chunks = min(ProcessInfo.processInfo.activeProcessorCount, 8)
+        var parts = [[Searchable]](repeating: [], count: chunks)
+        parts.withUnsafeMutableBufferPointer { out in
+            let out = out
+            DispatchQueue.concurrentPerform(iterations: chunks) { c in
+                let lo = rows.count * c / chunks, hi = rows.count * (c + 1) / chunks
+                out[c] = rows[lo..<hi].map { searchable(title: $0.title, url: $0.url) }
             }
-            if !found { return nil }
-            if inGap { gaps += 1; inGap = false }
-            matched += 1
         }
-        return max(0, 1 - Double(gaps) / Double(q.count))
+        return parts.flatMap { $0 }
     }
+
+    /// What the old Searchable kept: the title and human address lowercased, the host from the address.
+    nonisolated static func searchable(title: String, url: String) -> Searchable {
+        Searchable(title: title.lowercased(), url: SuggestionEngine.humanURL(url).lowercased(), host: (URL(string: url)?.host ?? "").lowercased())
+    }
+
+    /// The match score (CraCore CommandBarScore: on bytes for ASCII text, #617).
+    private static func score(_ q: String, _ key: Searchable) -> Double { CommandBarScore.score(q, key) }
 
     /// The keystroke's clock reading (`suggestions(for:)` sets it once per query).
     private var now = Date()
@@ -533,6 +572,7 @@ final class SuggestionEngine {
             s.subtitle = ["Archived \(Self.relative(entry.archivedAt))", spaceName, Self.humanURL(s.url ?? "")].filter { !$0.isEmpty }.joined(separator: " · ")
         case .history where s.id.hasPrefix("hist:"):
             s.subtitle = Self.humanURL(s.url ?? "")
+            s.faviconKey = s.url.flatMap { FaviconKey.key(for: $0) }
         default: break
         }
         return s
@@ -542,7 +582,9 @@ final class SuggestionEngine {
         let rows = items.map { s -> CommandBarDedupe.Row in
             let isCommand: Bool
             if case .command = s.kind { isCommand = true } else { isCommand = false }
-            return CommandBarDedupe.Row(keys: CommandBarDedupe.keys(id: s.id, url: isCommand ? nil : s.url, title: s.title),
+            // A tab's, archived tab's or visited page's keys come from the index (#617).
+            let keys = isCommand ? nil : searchIndex.dedupeKeys[s.id]
+            return CommandBarDedupe.Row(keys: keys ?? CommandBarDedupe.keys(id: s.id, url: isCommand ? nil : s.url, title: s.title),
                                         score: s.score, isOpenTab: s.tabID != nil)
         }
         return CommandBarDedupe.kept(rows).map { kept in
@@ -626,3 +668,4 @@ enum PopularDomains {
         "producthunt.com", "news.ycombinator.com", "arc.net", "tryspook.com", "kildahl.dk", "localhost:3000",
     ]
 }
+

@@ -315,8 +315,8 @@ earlier `.underWindowBackground` + 15 % lift calibration.
 
 Toolbar band is opaque and theme-derived (same colour over any backdrop):
 light = HSB(h, s + 0.10, v · 0.46) of the raw base colour (#F8D558 → #725F1D; Arc #72601D),
-dark = HSB(h, s · 0.6, v · 0.8) (#010220 → #0A0B19; Arc #0E0B16). Pages with a
-`theme-color` meta use that colour instead (Kildash #1A1917, Messenger white).
+dark = HSB(h, s · 0.6, v · 0.8) (#010220 → #0A0B19; Arc #0E0B16). A page gives the bar its own
+colour instead: its top-right corner, not its theme-color (see "Toolbar colour from the page", #629).
 
 Other measured details: window buttons are muted grey discs (bg −10 %) until the pointer
 reaches the sidebar's title row; favicons 16 pt centred 25.75 pt from the window edge; space
@@ -663,7 +663,7 @@ same 1728×1084 frame, probing pixel runs at 2x:
   No dashed ring on a clicked tab (the yellow/black ring stays keyboard-only).
 - Sidebar glyphs (sidebar toggle, library, +) render at ≈ 26 % black over the sidebar
   (toggle 179/173/144 over 229/221/184); Cra had them at 58 %. Arc's library icon is a
-  filled box with a confetti puff above it; Cra uses `archivebox.fill` (no puff).
+  filled box with a confetti puff above it; Cra uses `archivebox.fill` (no puff). (Superseded: see "Library button glyph on hover".)
 - Not verified here: hover fills and animation timings. Window-id captures cannot show
   hover states, and the Mac was in use (Dia full screen in front), so no pointer was moved.
 
@@ -942,7 +942,7 @@ has no H.264/AAC. Cra now ships its own CEF build with them; see docs/release.md
   was white 38 % (lightening); now black 4.5 % on light themes. The active favourite keeps
   its white 38 % fill explicitly.
 - Toolbar colour: Arc tints the bar from the page (theme-color meta, else the page
-  background). Cra's probe had an unreachable body/html fallback (a `__none__` sentinel was
+  background). Corrected 20 Nov (#629): it reads the page's top-right corner and ignores theme-color. Cra's probe had an unreachable body/html fallback (a `__none__` sentinel was
   set first), so pages without a meta tag got the space tint. Fixed: meta → body
   background → html background → white. Cra's New Tab page now gives a 34/34/34 bar.
 - Library glyph: `LibraryButton` composes `archivebox.fill` with a cloud, dot and triangle
@@ -1173,6 +1173,23 @@ Duplicate pressed over AX, StorableSidebar.json read after each.
   Profiles, or only your X Profile?"), New documents, Download location, and Privacy and Security,
   Passwords, Credit Cards, Notifications, Clear Browsing Data.
 
+### Toolbar colour from the page (Arc 1.173.1, live, 20 Nov 2026, #629)
+Victor's Arc in a File ▸ Blank Window, local test pages loaded over AppleScript (`make new tab`, `execute
+javascript` to scroll), window captures by id (Display P3, 2x), the bar read at x 3400 px.
+- [O] Theme-color is ignored: a `#602040` theme-color over a 64 pt `#F6F8FA` header gave a `#F6F8FA` bar.
+  The reporter's captures agree: GitHub's light header under its dark `#1e2327` theme-color, and a site with
+  no theme-color and a beige body whose dark hero photo under a see-through nav gave a dark bar.
+- [O] It is the top-right corner, not the majority or the mean: 70/30, 50/50 and 90/10 red | blue tops gave
+  blue; eight stripes gave the last; a black-to-white gradient gave pure white.
+- [O] A few points tall: a 24 pt red band over green gave red, a 10 pt one mostly red, a 2 pt line a
+  green-yellow mix (not a clean blend; Arc's downscale filter overshoots one channel).
+- [O] Once, when the load ends (#84: white while a load is held open): scrolling the header away
+  (300 pt) and a header recoloured by script 3 s after load both left the bar as it was. A plain page had
+  its colour within ~0.1 s of the AppleScript returning.
+- Cra: ToolbarSample (2 × 12 pt at the corner, left of a classic scroll bar) on an unclipped
+  Page.captureScreenshot at load end (ToolbarSampler); a page that loaded behind is read when shown. The
+  engines no longer report theme-color. Peek's bar is read the same way (Arc's Peek not measured).
+
 ### One space (Arc 1.171, static)
 - [O strings] Defaults key `showSpaceHeaderOnSingleUnnamedSpaces` (+ `…DidChange` action); the space context
   menu has "Show Space Header" / "Hide Space Header" ("Menu item to toggle space header visibility").
@@ -1376,8 +1393,8 @@ of the sidebar strip, pixel runs at x=500 px (2x), y = 160/700/1200/1700/2100.
 - Hover (pointer moved, same backdrop): Arc row 220/210/171 → 210/200/163, favourite tile
   207/194/166 → 197/184/158; Cra row 207/198/160 → 198/189/154 (same Δ), tile hover now
   black 9 % (was equal to the resting tile).
-- Toolbar: white until the page reports a colour (meta theme-color, else body/html
-  background, else white), as Arc.
+- Toolbar: white until the page gives a colour, as Arc (since #629 the page's top-right corner
+  once its load ends, not theme-color or body/html background).
 - Sidebar toggle (⌘S) recorded at 60 fps with `screencapture -V`, per-frame mean |Δ| on the
   sidebar strip: Arc moves for 5 frames (108, 34, 15, 6, 1 → 66 % of the travel in the first
   frame, then a soft landing); Cra 5 frames (59, 160, 35, 13, 10; the first value is a
@@ -3340,6 +3357,13 @@ was frontmost, 1x region captures and 100 fps recordings; test tabs archived aft
   setting turns it on with the sidebar out or off. [U] Open Link in New Tab from the page menu (not driven; same
   notification) and the "in %@" variant (not reached). Cra: BackgroundTabToast (CraCore),
   BrowserManagerDelegate.browserManagerOpenedInBackground, MainWindowController.toastBackgroundTab.
+- [O static + live] Arc 1.173.1 (20 Nov 2026, gxcodes on #543): the toast is a button. `BackgroundTabNotificationContent`
+  carries `windowID` and `itemID`, and `BackgroundTabAffordanceControllerDelegate` takes the click. Live, in a Blank
+  Window with the sidebar hidden, on a local page: a ⌘-click showed "New Tab Created"; the pointer on it turned into
+  the pointing hand and the fill stayed the same (50/31/78 at rest and under the pointer); a click brought the new tab
+  to the front (the window's title became its page) and the toast stayed up. [U] Which tab a click opens after two
+  background tabs in a row (Cra: the newest, as the notification's content is replaced) and what Arc does when the tab
+  was closed first (Cra: nothing). Cra: BackgroundTabToast.clickOpens, ShinyToast `onTap`.
 - [O static] It is Arc's one toast (Toasts.ShinyToastView, `ToastContent`): the same component carries
   "Copied Current URL" (`copyTabURL`), "Cannot Add New Pane" (`maxNumberPanes`), "Screenshot Copied to Clipboard",
   "Pinned Tab to …", zoom changes, undo and more; some kinds add an SF Symbol (`quote.bubble.fill`,
@@ -5090,3 +5114,23 @@ Observed live in Arc 1.173.1 (90936), Chromium 157.0.8103.79, with window record
   over 4 pt at the top, and about 35–42 over 6–8 pt below. The stronger lower edge matches the page card.
 - Cra (#483): `SidebarPresentation` derives the held-open state without storing another flag; `CardVeil` uses 0.65
   light and 0.10 dark, and the empty card reuses the page card's shadow.
+
+### Library button glyph on hover (Arc 1.173.1, 20 Nov 2026, 120 fps app captures at 2x, GitHub #608)
+- Arc's glyph is drawn in code (`HomeBadging.HomeButton`), not an asset: `LibraryIcon` in
+  ARCClients_BaseAssets is an unrelated four-dot icon, and the Lotties in ARC_HomeButton.bundle
+  (archive, boosts, downloads, easels, screenshots, spaces; markers hover-start 1, hover-end 11,
+  selection-end 35) are the Library page's own section icons.
+- The "cloud" above the box is a five-point star (R 4.75 pt, r 2.7 pt, corners rounded) sunk into the
+  box: everything above the box is cut off 1.5 pt over it. Box 12×9 pt, top corners ≈ 0.5 pt, bottom
+  2.5 pt, a 3.5×2 pt slot 1 pt under its top that shows the background. Dot radius 0.95 pt, triangle
+  side 3.9 pt. Points from the 32 pt button's centre, y down: rest star (-2.5, -2.78) at -8°, dot
+  (2, -7.5), triangle (4.7, -3.75) at 12°; hovered star (-2.9, -4.65) at 104°, dot (3, -10), triangle
+  (6.17, -5.03) at -121°.
+- Entering and leaving run the same way, back and forth: one critically damped spring, ω 14.5/s (20 %
+  at 50 ms, 42 % at 0.1 s, 77 % at 0.2 s, 92.5 % at 0.3 s, 99 % at 0.4 s, no overshoot). At ≈ 0.14 s the
+  dot and triangle are swapped: the old triangle has shrunk to about half and faded, the new one comes
+  in at 1.4x and settles; the dot is gone until ≈ 0.30 s, then shows where it is headed. No loop while
+  the pointer stays. Tooltip windows appearing mid-hover made Arc's glyph flicker (dot and triangle gone
+  for 2–3 frames); Cra doesn't copy that.
+- Cra: `LibraryGlyph` (CraCore) and `LibraryGlyphView`; `cra://debug?libraryHover=1|0`, scenario
+  library-glyph-hover.
