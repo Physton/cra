@@ -3002,6 +3002,7 @@ static BOOL g_makingSpare = NO;
 - (void)reloadIgnoringCache { if (_browser) _browser->ReloadIgnoreCache(); }
 - (void)stopLoading { if (_browser) _browser->StopLoad(); }
 - (void)exitFullscreen { if (_browser) _browser->GetHost()->ExitFullscreen(true); }
+- (BOOL)holdsEscapeKey { return NO; }
 
 - (NSArray<NSDictionary<NSString*, id>*>*)infoBars { return @[]; }  // Chrome draws its own bars in CEF's views
 - (void)infoBar:(NSInteger)identifier action:(NSString*)action {}
@@ -3146,6 +3147,19 @@ static BOOL g_makingSpare = NO;
 // gap between two tracks doesn't blink the speaker.
 // CEF has no media session callback: the sidebar player follows the audible state (#411).
 - (BOOL)reportsMediaSession {
+    return NO;
+}
+
+// Tab sharing lives in Chrome's TabSharingUI, which CEF has no tab strip for: a CEF page is never marked.
+- (BOOL)isBeingShared {
+    return NO;
+}
+
+- (BOOL)canShareInstead {
+    return NO;
+}
+
+- (BOOL)shareInstead {
     return NO;
 }
 
@@ -3728,6 +3742,11 @@ static void MarkProfileExitedCleanly(NSString* profileDir) {
 + (void)floatOverFullScreenSpaces:(NSWindow*)window { FloatOverFullScreenSpaces(window); }
 // CEF doesn't expose Chromium's password-field lock; cra://debug?secureInput= reads the system's on its own.
 + (BOOL)holdsSecureInput { return NO; }
++ (NSString*)pageHostBrowserViewReadout {
+  return @"no engine";
+}
++ (void)setPageHostBrowserViewsHidden:(BOOL)hidden {
+}
 + (NSString*)pageWindowsReadout {
     return [NSString stringWithFormat:@"shown=%ld away=%ld animated=%ld", (long)g_pageWindowsShown, (long)g_pageWindowsShownAway,
                                       (long)g_pageWindowsShownAnimated];

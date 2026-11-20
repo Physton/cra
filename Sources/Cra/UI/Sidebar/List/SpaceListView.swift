@@ -283,6 +283,8 @@ final class SpaceListView: NSView, NSDraggingSource {
         let renaming = ui.renamingID
         let focusID = ui.keyboardFocusID
         let capturing = ui.capturingTabIDs
+        let shared = ui.sharedTabIDs
+        let shareInstead = ui.shareInsteadTabIDs
         let agents = ui.agentTabIDs
         let audible = ui.audibleTabIDs
         let refreshing = LiveFolderManager.shared.refreshing
@@ -318,9 +320,8 @@ final class SpaceListView: NSView, NSDraggingSource {
                 // Arc lists a group's tabs under its header without an indent.
                 row.content = .groupHeader(GroupHeaderRowModel(id: item.id, title: item.title ?? "Untitled"))
                 out.append(row)
-                let kids = item.children
-                for c in store.children(of: item.id) {
-                    add(c, depth: depth, pinned: pinned, parent: item.id, index: kids.firstIndex(of: c.id) ?? 0)
+                for (index, c) in SidebarChildOrder.listed(item.children, lookup: store.item) {
+                    add(c, depth: depth, pinned: pinned, parent: item.id, index: index)
                 }
             } else if item.isFolder {
                 let expanded = store.isExpanded(item.id)
@@ -343,9 +344,8 @@ final class SpaceListView: NSView, NSDraggingSource {
                     }
                     return
                 }
-                let kids = item.children
-                for c in store.children(of: item.id) {
-                    add(c, depth: depth + 1, pinned: pinned, parent: item.id, index: kids.firstIndex(of: c.id) ?? 0)
+                for (index, c) in SidebarChildOrder.listed(item.children, lookup: store.item) {
+                    add(c, depth: depth + 1, pinned: pinned, parent: item.id, index: index)
                 }
                 if item.isLiveFolder, let m = Self.liveStatus(item, hasTabs: !store.tabs(under: item.id).isEmpty) {
                     out.append(Row(key: .liveStatus(item.id), content: .liveStatus(LiveStatusModel(text: m.text, url: m.url, depth: depth + 1))))
@@ -371,7 +371,8 @@ final class SpaceListView: NSView, NSDraggingSource {
                     icon: img, flipIcon: flip, liveIcon: liveIcon,
                     editing: renaming == item.id, selected: selected,
                     highlighted: picks.isEmpty ? selected && !placeholder : picks.contains(item.id),
-                    capturing: capturing.contains(item.id), agent: agents.contains(item.id), audible: audible.contains(item.id), muted: tab.muted, unread: item.isUnread,
+                    capturing: capturing.contains(item.id), shared: shared.contains(item.id),
+                    canShareInstead: shareInstead.contains(item.id), agent: agents.contains(item.id), audible: audible.contains(item.id), muted: tab.muted, unread: item.isUnread,
                     navigatedAway: navigatedAway,
                     focusRing: focusID == item.id, developerMode: developerMode, peeked: peeked,
                     homeIcon: homeImg, homeFlipIcon: homeFlip,
@@ -392,7 +393,8 @@ final class SpaceListView: NSView, NSDraggingSource {
                     title: item.title, renameText: item.title ?? "\(cells.count) Tabs", editing: renaming == item.id,
                     selected: selected, highlighted: selected && !placeholder,
                     focusRing: focusID.map { f in children.contains { $0.id == f } } ?? false,
-                    cells: cells))
+                    cells: cells,
+                    icon: item.split.flatMap { SpaceMenuIcon.image(emoji: $0.emoji ?? "", symbol: $0.symbol) }))
                 out.append(row)
             }
         }
@@ -404,8 +406,10 @@ final class SpaceListView: NSView, NSDraggingSource {
         if scope != .today {
             pinnedKids = blank ? [] : store.item(space.pinnedContainerID)?.children ?? []
             pinnedItems = blank ? [] : store.listedPinnedItems(in: space, window: window)
+            // Each child's stored index in one pass, not a firstIndex(of:) per row (#618).
+            let pinnedIndex = SidebarChildOrder.indexes(pinnedKids)
             for item in pinnedItems {
-                add(item, depth: 0, pinned: true, parent: space.pinnedContainerID, index: pinnedKids.firstIndex(of: item.id) ?? 0)
+                add(item, depth: 0, pinned: true, parent: space.pinnedContainerID, index: pinnedIndex[item.id] ?? 0)
             }
         }
         let section = dropSection(drop)
@@ -431,8 +435,8 @@ final class SpaceListView: NSView, NSDraggingSource {
             for r in InstantLinksService.shared.pending(in: spaceID) {
                 out.append(Row(key: .instantLinks(r.id), content: .instantLinks(InstantLinksRowModel(id: r.id, failed: r.failed, current: r.current))))
             }
-            for item in store.children(of: space.todayContainerID) {
-                add(item, depth: 0, pinned: false, parent: space.todayContainerID, index: todayKids.firstIndex(of: item.id) ?? 0)
+            for (index, item) in SidebarChildOrder.listed(todayKids, lookup: store.item) {
+                add(item, depth: 0, pinned: false, parent: space.todayContainerID, index: index)
             }
             if !atTop && showsNewTab { out.append(Row(key: .newTab, content: .newTab(active: placeholder))) }
         }
@@ -869,6 +873,29 @@ final class SpaceListView: NSView, NSDraggingSource {
             guard let row = l.views[.item(folderID)] as? FolderRowView else { continue }
             FolderPreviewController.shared.debugOpen(folderID, row: row, list: l)
         }
+    }
+
+    /// Arc's Change Icon… on a split (#600): the Emoji / Icon picker under the row's icon.
+    func showSplitIconPicker(_ id: UUID) {
+        guard let row = views[.item(id)] as? SplitRowView, let split = store.item(id)?.split,
+              let content = row.window?.contentView else { return }
+        let popover = NSPopover()
+        popover.behavior = .transient
+        let store = self.store
+        let set: (SpaceIcon) -> Void = { [weak popover] icon in
+            store.setSplitIcon(id, icon)
+            popover?.performClose(nil)
+        }
+        let picker = SpaceIconPicker(current: split.emoji ?? "", currentSymbol: split.symbol, showsImage: false,
+                                     onPick: { set(.emoji($0)) }, onPickSymbol: { set(.symbol($0)) }, onRemove: { set(.none) })
+        let host = NSHostingController(rootView: picker)
+        host.sizingOptions = []
+        host.preferredContentSize = NSSize(width: 272, height: 272)
+        popover.contentViewController = host
+        popover.contentSize = host.preferredContentSize
+        // A split showing its panes has no icon yet: the arrow points at the row's start, as Arc's does.
+        let rect = row.model?.named == true ? row.iconRect : NSRect(x: CraMetrics.rowLeading, y: 0, width: CraMetrics.favicon, height: row.bounds.height)
+        popover.show(relativeTo: row.convert(rect, to: content), of: content, preferredEdge: content.isFlipped ? .maxY : .minY)
     }
 
     func showFolderIconPicker(_ id: UUID) {

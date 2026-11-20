@@ -136,6 +136,19 @@ public struct SplitData: Codable, Equatable {
     /// The pane that has keyboard focus (Arc: focusItemID).
     public var focusTabID: UUID?
     public var timeLastActiveAt: Date?
+    /// Arc's Change Icon… on a split (customInfo.iconType, #600): an emoji, or an SF Symbol from the
+    /// picker's Icon tab. With one, the row shows it and the name (or "N Tabs") instead of the panes.
+    public var emoji: String?
+    public var symbol: String?
+
+    /// The icon as the picker gives it; `.none` clears it. A picture isn't offered for a split.
+    public var icon: SpaceIcon {
+        get { SpaceIcon(emoji: emoji ?? "", symbol: symbol) }
+        set {
+            emoji = newValue.emoji.isEmpty ? nil : newValue.emoji
+            symbol = newValue.symbol
+        }
+    }
 
     public init() {}
     public init(from decoder: Decoder) throws {
@@ -144,6 +157,8 @@ public struct SplitData: Codable, Equatable {
         orientation = try c.decodeIfPresent(SplitOrientation.self, forKey: .orientation) ?? .horizontal
         focusTabID = try c.decodeIfPresent(UUID.self, forKey: .focusTabID)
         timeLastActiveAt = try c.decodeIfPresent(Date.self, forKey: .timeLastActiveAt)
+        emoji = try c.decodeIfPresent(String.self, forKey: .emoji)
+        symbol = try c.decodeIfPresent(String.self, forKey: .symbol)
     }
 }
 
@@ -715,6 +730,10 @@ public struct AppSettings: Codable, Equatable {
     /// GitHub #307, not in Arc: ⌘T searches and lists only the open tabs of the window's space
     /// (`TabSearchScope.commandBarTabs`). Off is Arc's bar, which finds a tab in any space.
     public var commandBarCurrentSpaceOnly: Bool = false
+    /// GitHub #601, not in Arc: ⇧⌘T reopens the tab closed last in the window's space and stays
+    /// there (`ReopenClosedTab.next(isInCurrentSpace:)`). Off is Arc's, which switches to the space
+    /// the tab closed last was in.
+    public var reopenClosedTabCurrentSpaceOnly: Bool = false
     /// Settings ▸ Advanced ▸ Command bar ▸ "Fill the command bar with the site’s color" (not in Arc,
     /// GitHub #457): while Tab's site search is on, the bar takes the site's colour
     /// (`ScopedSearchFill`). Off, the bar stays Arc's: the site only in the pill and a one-second wash.
@@ -1028,6 +1047,7 @@ extension AppSettings {
         calendarMeetingLink = (try? c.decodeIfPresent(CalendarPreview.LinkTiming.self, forKey: .calendarMeetingLink)) ?? .twoMinutes
         searchSuggestions = try c.decodeIfPresent(Bool.self, forKey: .searchSuggestions) ?? true
         commandBarCurrentSpaceOnly = try c.decodeIfPresent(Bool.self, forKey: .commandBarCurrentSpaceOnly) ?? false
+        reopenClosedTabCurrentSpaceOnly = try c.decodeIfPresent(Bool.self, forKey: .reopenClosedTabCurrentSpaceOnly) ?? false
         commandBarSiteColor = try c.decodeIfPresent(Bool.self, forKey: .commandBarSiteColor) ?? false
         editAddressInPlace = try c.decodeIfPresent(Bool.self, forKey: .editAddressInPlace) ?? false
         showSpaceHeaderOnSingleSpace = try c.decodeIfPresent(Bool.self, forKey: .showSpaceHeaderOnSingleSpace) ?? true

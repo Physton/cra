@@ -37,6 +37,7 @@ final class SidebarStore {
                 NotificationCenter.default.post(name: AskOnPage.disabledNotification, object: self)
             }
             settingsStore.save(settings)
+            changedHere()
             if settings.tidyDownloads != oldValue.tidyDownloads { tidyDownloadsChanged(settings.tidyDownloads) }
             if settings.tidyTabs != oldValue.tidyTabs { tidyTabsChanged(settings.tidyTabs) }
             if settings.fiveSecondPreviews != oldValue.fiveSecondPreviews { fiveSecondPreviewsChanged(settings.fiveSecondPreviews) }
@@ -255,7 +256,13 @@ final class SidebarStore {
         pruneEmptyGroups()
         revision &+= 1
         save()
+        changedHere()
     }
+
+    /// Told, at once, of every change to the sidebar or the settings: sync writes its bundle a few
+    /// seconds after the last one instead of at its next 30-second look (#598).
+    @ObservationIgnored var onChange: [@MainActor () -> Void] = []
+    private func changedHere() { for f in onChange { f() } }
 
     // MARK: Windows
 
@@ -618,7 +625,17 @@ final class SidebarStore {
         guard let id = self.window(window).selectedTabPerSpace[spaceID], items[id]?.isTab == true else { return nil }
         return id
     }
-    func selectedTabID(window: UUID?) -> UUID? { selectedTabID(in: focusedSpaceID(window: window), window: window) }
+    func selectedTabID(window: UUID?) -> UUID? {
+        isMakingSpace(window: window) ? nil : selectedTabID(in: focusedSpaceID(window: window), window: window)
+    }
+
+    /// Windows showing Arc's Create a Space page. Such a window shows the new space's empty page,
+    /// not the page of the space it was opened on, so it has no selected tab and no panes until the
+    /// page is left; what each space has selected is untouched.
+    var windowsMakingSpace: Set<UUID> = []
+    func isMakingSpace(window: UUID?) -> Bool {
+        !windowsMakingSpace.isEmpty && windowsMakingSpace.contains(window ?? activeWindowID)
+    }
     func selectedTab(window: UUID?) -> SidebarItem? { selectedTabID(window: window).flatMap { items[$0] } }
     var selectedTabID: UUID? { selectedTabID(window: nil) }
     var selectedTab: SidebarItem? { selectedTab(window: nil) }
@@ -860,11 +877,83 @@ final class SidebarStore {
         return true
     }
 
-    func duplicateTab(_ id: UUID) -> SidebarItem? {
-        guard let it = items[id], let t = it.tab, let parent = it.parentID else { return nil }
-        let idx = (items[parent]?.children.firstIndex(of: id) ?? 0) + 1
-        return createTab(url: t.url, title: t.savedTitle, in: spaceID(ofItem: id), pinned: false,
-                         select: true, parent: parent, index: idx)
+    /// Arc's Duplicate (#600, checked in Arc 1.173.1): a copy of the tab's page right after it, in
+    /// the same list (a pinned tab's copy is pinned), left in the background. A favorite's copy is a
+    /// Today tab where new tabs go, and a split pane's copy goes right below its split, not into it as
+    /// one pane more. Every Duplicate, the menu bar's and the command bar's too, leaves it in the
+    /// background, as Arc's do; `select` opens it (the folder preview's).
+    @discardableResult
+    func duplicateTab(_ id: UUID, window: UUID? = nil, select: Bool = false) -> SidebarItem? {
+        guard let it = items[id], let t = it.tab, var parent = it.parentID else { return nil }
+        let space = spaceID(ofItem: id, window: window)
+        let copy: SidebarItem
+        if isFavorite(id) {
+            copy = createTab(url: t.url, title: t.savedTitle, in: space, select: select, window: window)
+        } else {
+            var after = id
+            if let split = items[parent], split.isSplit, let outer = split.parentID { (after, parent) = (split.id, outer) }
+            let idx = (items[parent]?.children.firstIndex(of: after) ?? 0) + 1
+            copy = createTab(url: t.url, title: t.savedTitle, in: space, pinned: false,
+                             select: select, parent: parent, index: idx, window: window)
+        }
+        guard !select else { return copy }
+        markDuplicateRead(copy.id)
+        return items[copy.id]
+    }
+
+    /// Arc saves a duplicate read and never visited (isUnread false, no timeLastActiveAt): no unread
+    /// dot, and not among ⌃Tab's recent tabs, unlike a tab a link opens in the background.
+    private func markDuplicateRead(_ id: UUID) {
+        guard var it = items[id], var t = it.tab else { return }
+        t.timeLastActiveAt = nil
+        it.data = .tab(t)
+        it.isUnread = false
+        items[id] = it
+        touch()
+    }
+
+    /// Arc's Duplicate on a split's menu (#600, Arc 1.173.1): a new split right after this one, in the
+    /// same list, with a new tab for each pane's page in order, its orientation and sizes, left in the
+    /// background and saved read. A favorite split's copy goes to Today where new tabs go, as a
+    /// favorite tab's does.
+    @discardableResult
+    func duplicateSplit(_ id: UUID, window: UUID? = nil) -> SidebarItem? {
+        guard let original = items[id], let data = original.split, var parent = original.parentID,
+              var at = items[parent]?.children.firstIndex(of: id).map({ $0 + 1 }) else { return nil }
+        if isFavorite(id) {
+            let space = spaceID(ofItem: id, window: window).flatMap { spaces[$0] } ?? focusedSpace(window: window)
+            parent = space.todayContainerID
+            at = settings.newTabsAtTop ? 0 : (items[parent]?.children.count ?? 0)
+        }
+        var split = SidebarItem.split(parent: parent)
+        split.title = original.title
+        var copies: [UUID: UUID] = [:]
+        for pane in original.children {
+            guard let t = items[pane]?.tab else { continue }
+            var copy = SidebarItem.tab(t.url, title: t.savedTitle, parent: split.id)
+            copy.title = items[pane]?.title
+            copy.data = .tab({
+                var c = TabData(url: t.url, title: t.savedTitle)
+                c.faviconKey = t.faviconKey
+                c.activeTabBeforeCreationID = selectedTabID(window: window)
+                return c
+            }())
+            items[copy.id] = copy
+            split.children.append(copy.id)
+            copies[pane] = copy.id
+        }
+        guard !split.children.isEmpty, items[parent] != nil else { return nil }
+        var s = SplitData()
+        s.orientation = data.orientation
+        s.emoji = data.emoji
+        s.symbol = data.symbol
+        s.widthFactors = Dictionary(uniqueKeysWithValues: data.widthFactors.compactMap { k, v in copies[k].map { ($0, v) } })
+        s.focusTabID = data.focusTabID.flatMap { copies[$0] } ?? split.children.first
+        split.data = .split(s)
+        items[split.id] = split
+        items[parent]!.children.insert(split.id, at: min(at, items[parent]!.children.count))
+        touch()
+        return items[split.id]
     }
 
     // MARK: Import helpers
@@ -1146,7 +1235,7 @@ final class SidebarStore {
 
     /// Panes shown in a space right now (the selected tab's split).
     func visiblePaneTabIDs(in spaceID: UUID, window: UUID? = nil) -> [UUID] {
-        guard let sel = selectedTabID(in: spaceID, window: window) else { return [] }
+        guard !isMakingSpace(window: window), let sel = selectedTabID(in: spaceID, window: window) else { return [] }
         return paneTabIDs(for: sel)
     }
 
@@ -1273,13 +1362,14 @@ final class SidebarStore {
     /// Add an existing tab as a pane of a split (Arc: onDropSidebarItem). A
     /// pinned or favorite tab stays where it is; a Today copy becomes the pane.
     /// A split already holding its most panes takes nothing (#498): Arc's four, or eight with
-    /// "More than four panes in a split" on (`splitPaneLimit`).
-    func addToSplit(_ splitID: UUID, tabID: UUID, at index: Int?) {
+    /// "More than four panes in a split" on (`splitPaneLimit`), unless the tab takes the place of
+    /// one of its panes (`replacing`, a drop on a pane), which leaves right after.
+    func addToSplit(_ splitID: UUID, tabID: UUID, at index: Int?, replacing: UUID? = nil) {
         guard var split = items[splitID], split.isSplit, var tab = items[tabID], tab.isTab, tab.parentID != splitID else {
             if let i = index, let sp = items[splitID], sp.children.firstIndex(of: tabID) != nil { moveWithinSplit(splitID, tabID: tabID, to: i) }
             return
         }
-        guard split.children.count < splitPaneLimit else { return }
+        guard split.children.count < splitPaneLimit || replacing.map(split.children.contains) == true else { return }
         let previousAskProfiles = askProfileOwnership(of: [tabID])
         defer { notifyAskProfileChanges(previousAskProfiles) }
         let from = tab.parentID
@@ -1331,6 +1421,21 @@ final class SidebarStore {
     func separateAll(_ splitID: UUID) {
         guard let split = items[splitID], split.isSplit else { return }
         for id in split.children.reversed() { separateFromSplit(id) }
+    }
+
+    /// Arc's Change Icon… on a split (#600): an emoji or a glyph, or `.none` to take it away.
+    func setSplitIcon(_ splitID: UUID, _ icon: SpaceIcon) {
+        guard var split = items[splitID], var s = split.split else { return }
+        s.icon = icon
+        split.data = .split(s)
+        items[splitID] = split
+        touch()
+    }
+
+    /// Arc's Reset Name and Icon: the split shows its panes again.
+    func resetSplitNameAndIcon(_ splitID: UUID) {
+        setSplitIcon(splitID, .none)
+        rename(splitID, to: nil)
     }
 
     func setSplitWidthFactors(_ splitID: UUID, _ factors: [UUID: Double]) {
@@ -1434,7 +1539,7 @@ final class SidebarStore {
         // Arc's Remove Favorite (1.171, shared favorites): the favorite is gone, not pinned or archived.
         if profileList(ofItem: id) != nil {
             let tabs = items[id]?.isSplit == true ? children(of: id).filter(\.isTab).map(\.id) : [id]
-            for t in tabs { archiveTab(t, reason: .manual) }
+            archiveTabs(tabs, reason: .manual)
             archive.removeAll { tabs.contains($0.id) }
             return
         }
@@ -1703,12 +1808,13 @@ final class SidebarStore {
             touch()
             return
         }
-        for t in tabs(under: id) { archiveTab(t.id, reason: .manual) }
+        archiveTabs(tabs(under: id).map(\.id), reason: .manual)
         // Nested folders left behind (now empty) go too.
         for c in children(of: id) where c.isFolder { deleteFolder(c.id) }
         for c in children(of: id) where c.isSplit { items[c.id] = nil }
         detach(id)
         items[id] = nil
+        forgetClosedPinnedTab(id)
         touch()
     }
 
@@ -1959,6 +2065,7 @@ final class SidebarStore {
         for child in items[id]?.children ?? [] { removeLiveTree(child) }
         detach(id)
         items[id] = nil
+        forgetClosedPinnedTab(id)
         prefs.expandedFolders.remove(id)
         prefs.peekedFolders.removeValue(forKey: id)
     }
@@ -2091,8 +2198,21 @@ final class SidebarStore {
 
     // MARK: Archive
 
-    func archiveTab(_ id: UUID, reason: ArchiveReason) {
-        guard let it = items[id], it.isTab else { return }
+    func archiveTab(_ id: UUID, reason: ArchiveReason) { archiveTabs([id], reason: reason) }
+
+    /// Archives `ids` in order, as archiveTab one by one would, with one save and one change for the
+    /// lot. Clear Today, auto-archive, deleting a space and Archive Tabs Above/Below archive thousands
+    /// at 5,000 tabs; a full touch() per tab (the document copied, empty groups pruned, a save) made
+    /// them quadratic (#614).
+    func archiveTabs<S: Sequence>(_ ids: S, reason: ArchiveReason) where S.Element == UUID {
+        var archived = false
+        for id in ids { archived = archiveOne(id, reason: reason) || archived }
+        if archived { touch() }
+    }
+
+    /// One tab out to the archive, without the touch() that saves: archiveTabs does that once.
+    private func archiveOne(_ id: UUID, reason: ArchiveReason) -> Bool {
+        guard let it = items[id], it.isTab else { return false }
         // ⌘Z now brings this tab back, not the tidy before it (Arc's undo stack).
         lastTidy = nil
         let sid = spaceID(ofItem: id)
@@ -2103,7 +2223,8 @@ final class SidebarStore {
         let split = splitContaining(id)
         let folder = it.parentID.flatMap { items[$0]?.isFolder == true ? $0 : nil }
         let index = folder.flatMap { items[$0]?.children.firstIndex(of: id) }
-        let list = pinned ? [] : (sid.flatMap { spaces[$0] }.map { shownTabs(under: $0.todayContainerID) } ?? [])
+        // The Today list a close successor is picked from: walked only for a tab some window has selected (#614).
+        let list = pinned || selectedIn.isEmpty ? [] : (sid.flatMap { spaces[$0] }.map { shownTabs(under: $0.todayContainerID) } ?? [])
         // Closed out of a live folder: the item stays out (Arc: hiddenItems). The archive keeps
         // the live copy so ⇧⌘T can put it back.
         if let folder, let live = liveFolder(containing: folder) {
@@ -2111,6 +2232,7 @@ final class SidebarStore {
         }
         detach(id)
         items[id] = nil
+        forgetClosedPinnedTab(id)
         // Empty panes never had a page and incognito pages leave no trace: nothing for the Library.
         if !it.isEmptyTab, !isIncognito(space: sid) {
             archive.insert(ArchivedItem(archivedAt: clock.now, reason: reason, sourceSpaceID: sid, wasPinned: pinned, item: it,
@@ -2131,7 +2253,7 @@ final class SidebarStore {
             }
         }
         if let split { collapseSplitIfNeeded(split.id) }
-        touch()
+        return true
     }
 
     /// The tab shown once the selected `id` closes in window `w`: `list` is the space's Today
@@ -2183,6 +2305,95 @@ final class SidebarStore {
     func reopenLastArchived() -> SidebarItem? {
         guard let last = archive.first else { return nil }
         return restoreArchived(last.id)
+    }
+
+    // MARK: Closed pinned tabs (⌘W "Close and Keep Pinned")
+
+    /// Pinned tabs (or favorites) closed while open, kept in the sidebar and unloaded.
+    /// ⇧⌘T and ⌘Z reopen them, in reverse chronological order with archived tabs and Peek.
+    private(set) var closedPinnedTabs: [ReopenClosedTab.ClosedPinnedTab] = []
+
+    func recordClosedPinnedTab(
+        _ id: UUID,
+        url: String? = nil,
+        title: String? = nil,
+        paneStates: [ReopenClosedTab.PaneState] = [],
+        at date: Date? = nil
+    ) {
+        lastTidy = nil
+        closedPinnedTabs.removeAll { $0.id == id }
+        closedPinnedTabs.insert(
+            ReopenClosedTab.ClosedPinnedTab(id: id, url: url, title: title, paneStates: paneStates, closedAt: date ?? clock.now),
+            at: 0
+        )
+        if closedPinnedTabs.count > 50 { closedPinnedTabs.removeLast(closedPinnedTabs.count - 50) }
+    }
+
+    /// ⌘W or the minus on pinned tab `id` (Close and Keep Pinned): every pane of its split goes
+    /// back to its pinned page. When it was the open tab, the pages the panes were on go on the
+    /// stack ⇧⌘T takes from, so they come back where they were and not at home (#566). Returns
+    /// the panes, for the windows to unload.
+    @discardableResult
+    func closePinnedTab(_ id: UUID, wasOpen: Bool) -> [UUID] {
+        let panes = paneTabIDs(for: id)
+        let pages = panes.map { p in ReopenClosedTab.PaneState(id: p, url: items[p]?.tab?.url, title: items[p]?.tab?.savedTitle) }
+        for p in panes { _ = resetPinnedTab(p) }
+        if wasOpen {
+            let page = pages.first { $0.id == id } ?? pages.first
+            recordClosedPinnedTab(id, url: page?.url, title: page?.title, paneStates: pages)
+        }
+        return panes
+    }
+
+    func forgetClosedPinnedTab(_ id: UUID) {
+        closedPinnedTabs.removeAll { $0.id == id }
+    }
+
+    @discardableResult
+    func reopenLastClosed(in windowID: UUID? = nil, peek: ReopenClosedTab.ClosedPeek? = nil) -> ReopenClosedTab.Restoration? {
+        let w = self.window(windowID).id
+        let currentSelected = selectedTabID(window: w)
+        // #601, not in Arc: only what was closed in the window's space, which ⇧⌘T then stays in.
+        // An archived tab counts by the space it was closed from; a pinned tab or a Peek's tab by
+        // the space that lists it now (a shared favorite is in every space on its profile).
+        let here = focusedSpaceID(window: w)
+        let archivedFrom = Dictionary(archive.map { ($0.id, $0.sourceSpaceID) }, uniquingKeysWith: { a, _ in a })
+        let isInCurrentSpace: ((UUID) -> Bool)? = settings.reopenClosedTabCurrentSpaceOnly ? { [weak self] id in
+            guard let self else { return false }
+            if let from = archivedFrom[id] { return from == here }
+            return isInSpace(id, here)
+        } : nil
+        guard let decision = ReopenClosedTab.next(
+            closedPinned: closedPinnedTabs,
+            closedPeek: peek,
+            archived: archive.map { ReopenClosedTab.ArchivedTab(id: $0.id, archivedAt: $0.archivedAt) },
+            isPinnedTabAvailable: { [weak self] id in
+                guard let self else { return false }
+                return items[id] != nil && isPinned(id)
+            },
+            isTabSelected: { id in id == currentSelected },
+            isInCurrentSpace: isInCurrentSpace
+        ) else { return nil }
+
+        closedPinnedTabs = decision.remainingPinned
+
+        switch decision.restoration {
+        case .pinned(let id, let url, let title, let paneStates):
+            for p in paneStates {
+                if let u = p.url, !u.isEmpty, u != "about:blank" {
+                    updateTab(p.id, url: u, title: p.title)
+                }
+            }
+            if let url, !url.isEmpty, url != "about:blank" {
+                updateTab(id, url: url, title: title)
+            }
+            selectTab(id, window: w)
+        case .archived(let id):
+            restoreArchived(id)
+        case .peek:
+            break
+        }
+        return decision.restoration
     }
 
     func removeFromArchive(_ id: UUID) {
@@ -2351,10 +2562,41 @@ final class SidebarStore {
         guard let item = items[id], let parent = item.parentID, let sid = spaceID(ofItem: id),
               spaces[sid]?.todayContainerID == parent,
               let rows = items[parent]?.children, let i = rows.firstIndex(of: id) else { return }
-        for row in rows[(i + 1)...] {
-            guard let r = items[row] else { continue }
-            for t in r.isTab ? [r] : tabs(under: row) { archiveTab(t.id, reason: .manual) }
-        }
+        archiveTabs(rows[(i + 1)...].flatMap { row -> [UUID] in
+            guard let r = items[row] else { return [] }
+            return (r.isTab ? [r] : tabs(under: row)).map(\.id)
+        }, reason: .manual)
+    }
+
+    /// Arc 1.173.1's ⌥ row under Archive Tabs Below: every Today row over this one (#600).
+    func archiveTabsAbove(_ id: UUID) {
+        guard let (rows, i) = todayRows(around: id) else { return }
+        archiveRows(rows[..<i])
+    }
+
+    /// Arc 1.173.1's ⌥ row under Archive Tab: every Today row but this one (#600).
+    func archiveOtherTabs(_ id: UUID) {
+        guard let (rows, i) = todayRows(around: id) else { return }
+        archiveRows(rows[..<i] + rows[(i + 1)...])
+    }
+
+    /// Whether Archive Tabs Above / Below have rows to archive (Arc dims the row otherwise).
+    func hasTodayTabs(above id: UUID) -> Bool { todayRows(around: id).map { $0.index > 0 } ?? false }
+    func hasTodayTabs(below id: UUID) -> Bool { todayRows(around: id).map { $0.index < $0.rows.count - 1 } ?? false }
+
+    /// The Today rows and the index of `id`'s row, for a Today tab (or a split in Today); nil otherwise.
+    private func todayRows(around id: UUID) -> (rows: [UUID], index: Int)? {
+        let row = splitContaining(id)?.id ?? id
+        guard let parent = items[row]?.parentID, let sid = spaceID(ofItem: row), spaces[sid]?.todayContainerID == parent,
+              let rows = items[parent]?.children, let i = rows.firstIndex(of: row) else { return nil }
+        return (rows, i)
+    }
+
+    private func archiveRows<C: Collection>(_ rows: C) where C.Element == UUID {
+        archiveTabs(Array(rows).flatMap { row -> [UUID] in
+            guard let r = items[row] else { return [] }
+            return (r.isTab ? [r] : tabs(under: row)).map(\.id)
+        }, reason: .manual)
     }
 
     /// Arc's Clear on Today (`TodayClear`): the tab each window has on screen in this space and
@@ -2365,7 +2607,7 @@ final class SidebarStore {
         let rows = children(of: space.todayContainerID).map { r in
             TodayClear.Row(id: r.id, tabs: r.isTab ? [r.id] : tabs(under: r.id).map(\.id))
         }
-        for t in TodayClear.archived(rows, selected: selected, playing: playing) { archiveTab(t, reason: .clear) }
+        archiveTabs(TodayClear.archived(rows, selected: selected, playing: playing), reason: .clear)
     }
 
     /// Today tabs idle longer than the threshold are archived (Arc:
@@ -2375,10 +2617,9 @@ final class SidebarStore {
         let cutoff = clock.now.addingTimeInterval(-settings.autoArchive.seconds)
         for space in orderedSpaces {
             let selected = Set(prefs.windows.compactMap { $0.selectedTabPerSpace[space.id] })
-            for t in tabs(under: space.todayContainerID) where !selected.contains(t.id) {
-                let last = t.tab?.timeLastActiveAt ?? t.createdAt
-                if last < cutoff { archiveTab(t.id, reason: .auto) }
-            }
+            archiveTabs(tabs(under: space.todayContainerID).filter { t in
+                !selected.contains(t.id) && (t.tab?.timeLastActiveAt ?? t.createdAt) < cutoff
+            }.map(\.id), reason: .auto)
         }
     }
 
@@ -2443,9 +2684,8 @@ final class SidebarStore {
         // A profile's favorites stay with the profile (Arc).
         let shared = isProfileList(space.favoritesContainerID)
         let favorites = shared ? [] : [space.favoritesContainerID]
-        for t in (favorites + [space.pinnedContainerID, space.todayContainerID]).flatMap({ tabs(under: $0) }) {
-            archiveTab(t.id, reason: .spaceDeleted)
-        }
+        archiveTabs((favorites + [space.pinnedContainerID, space.todayContainerID]).flatMap { tabs(under: $0) }.map(\.id),
+                    reason: .spaceDeleted)
         for c in (favorites + [space.pinnedContainerID]).flatMap({ children(of: $0) }) where c.isFolder { deleteFolder(c.id) }
         for c in favorites { items[c] = nil }
         items[space.pinnedContainerID] = nil
