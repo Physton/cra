@@ -228,6 +228,11 @@ Legend: [O] observed in shipped artifact or data file, [I] inference, [U] unknow
   List, AirDrop, Mail, Notes | Copy, Edit Extensions…) hanging from the top centre of the page under the toolbar; with
   no tab selected it stays enabled and does nothing. Spaces starts with New Space…; Tabs has New Folder… after
   Open Little Arc or Peek in… ⌘O.
+- [O] Tabs menu, Arc 1.173.1 (AX dump plus menu captures, 19 Nov 2026, #622): New Tab… ⌘T, Pin Tab ⌘D,
+  Open in <space> ⌘O (only with a Little Arc or Peek in front), New Folder… | Next Tab ⌥⌘↓, Previous Tab ⌥⌘↑,
+  Reveal Tab in Sidebar (no key) | Clear Today ⇧⌘K, Reset all tabs in this Space (no key). Arc has no Go to Tab
+  rows, shown or hidden; ⌘1–⌘9 work without them. In a fully empty space, Pin Tab, Reveal Tab in Sidebar, Clear
+  Today and Reset all tabs in this Space are dimmed. Next Tab and Previous Tab stay enabled and do nothing.
 
 ## Visual reference (Arc 1.168, measured at 2x from window captures)
 - [O] Sidebar 328pt wide. Row 1: traffic lights, sidebar toggle right after them (~93pt), nav ← → ↻ right-aligned when a
@@ -393,7 +398,8 @@ each pane has one and the keys act on the focused pane.
 
 Cra's own, not in Arc (PR #517, a deviation Victor agreed to on 17 Nov 2026): a right-click or ⌃-click on the
 toolbar's ↻ opens the same menu (`ReloadMenu`), in every mode, not only Developer Mode. Arc shows it only from the ⌄.
-A split pane's bar keeps a plain ↻, since the menu's rows act on the focused page.
+A split pane's ↻ has it too: the right-click focuses that pane first, since the menu's rows act on the
+focused page (`ToolbarComposition.reloadMenu`).
 
 Extensions: CEF 154 has no extension API for Alloy-style browsers. A spike
 (`cra://debug?chromeSpike=<url>`) proved the alternative: a Chrome-style Views window
@@ -3116,6 +3122,26 @@ Cra's runs switch tabs with `cra://debug?selectTab=` in a CRA_TEST_BACKGROUND co
   at once), on tab and space switches alike. Now the bar takes ToolbarColor (CraCore): the page's report,
   else TabData.themeColor, else white, and fades to a new report over 0.18 s (14–15 frames).
 
+## The address panel from the sidebar (Arc 1.174, 20 Nov 2026, issue #663, offline Arc)
+- [O live] Offline Arc on a fake home (network denied, pages from a loopback server), `topBarURLEnabled` NO so the
+  address is in the sidebar, the toolbar hidden; AX frames and 2x window captures. A click on the sidebar's
+  address opens a compact command bar hanging from it: its top left on the field's (window x 8, y 45), not the
+  centred bar. ⌘L in the same state opens Arc's bar across the top of the page card instead (field 1431 pt wide),
+  as with the toolbar shown (above). With no tab the click opens the same panel, empty, "Search or Enter URL…".
+- [O] Width: the field is the address in 13 pt medium + ~2 pt, at least 240 (22–40 characters) and at most 610
+  (101 characters, truncated); the panel is the field + 110 (glyph centred 32 pt in, field at 53, ⓘ 10 pt after
+  the field and 21 from the edge): 350 to 720 pt. The reporter's 1x capture agrees (717 pt). Fit within 2.3 pt
+  on four addresses.
+- [O] Input row 45 pt (glyph, address and ⓘ centred 24 pt down), no line under it; rows on the full bar's 50 pt
+  pitch, the highlight 46 tall and inset 10, from 51 pt down; 10.5 pt under the last row (five rows: 307.5 pt);
+  ~10 pt corners. Rows show titles only, 13 pt semibold ("The Browser Company", not "— youtube.com/…"); tab
+  rows keep "Switch to Tab" and its arrow.
+- Cra (#663): CraCore `SidebarAddressPanel` holds the numbers; `CommandBarController.compact` lays the bar out
+  that way and MainWindowController hangs it from `SidebarView.addressFrameOnScreen`. #344's "Edit the address
+  in the sidebar" still edits in place, and ⌘L keeps Cra's centred bar (Arc's top-of-page bar is not built).
+  Pinned by `SidebarAddressPanelTests` and the `sidebar-address-panel` scenario. Not measured: whether Arc's
+  panel grows while typing (Cra keeps the width it opened with).
+
 ## Sidebar toggle and the command bar's leading glyph (Arc 1.171, 1 Nov 2026, issue #50, live captures at 2x)
 
 Victor's Arc (toolbar shown, full URLs on), window captures by id; Little Arc with keys posted to its pid for
@@ -3748,6 +3774,31 @@ properties {URL:…}`) on a local server that answers after 40 s; window capture
   Both preview every change without writing it (SidebarStore.previewTheme). Edit Theme Color… writes it when it
   closes (Escape, a click elsewhere, the app deactivating), as Arc does; the sheet writes it on Save and puts the
   stored theme back on Cancel.
+
+## The theme editor's two wheels (Arc 1.174, 20 Nov 2026, issue #632, offline Arc)
+- [O strings] The saved theme's `wheel` is `analogous` or `complimentary` (Arc's spelling), next to `baseColors`
+  and `overlayColors`; the editor state keeps `primaryColor`, `numberOfColors` and `wheel`.
+- [O live] Offline Arc on a fake home (network denied), Spaces ▸ Edit Theme… over AX: page arrows pressed to
+  the page, a swatch pressed, Add / Remove pressed, then another app activated (that closes the editor and
+  commits; Escape posted to the pid did not), StorableSidebar.json read from `sidebar.containers[1].spaces`
+  (the `sidebarSyncState` copy lags). 41 runs over all five pages.
+- [O] Pages 1, 3, 4 and 5 give one colour; the next + saves `complimentary`. Page 2 gives three colours,
+  `analogous` (`baseColors` = colour, second; `overlayColors` = clear, third). + on one colour always turns
+  `complimentary`, from page 2 too (page 2, − −, + → the complementary pair); + on two keeps the wheel
+  (page 2, −, + → the same three).
+- [O fit] Every colour is the first one turned round the wheel in Display P3 HSB at the first one's P3
+  saturation and brightness: analogous +40°, −40°; complimentary two at +180°, three at +150° and +210° (the
+  second moves when the third comes and back when it goes). All 32 sets within 1/255 of Arc's (Arc writes
+  extended sRGB, so a few saturated ones run past sRGB and are clipped here). In sRGB HSB the same turns read
+  29–46°, which is why #170 kept Arc's page-2 seconds as a table.
+- Cra (#632): `SpaceColorWheel` (CraCore) works in P3 (`padHSB` / `padHex`, which the pad also draws its knobs
+  by), `offsets(_:count:)`, `adding(to:wheel:)`, `removing(from:wheel:)` and `placed(…, wheel:)`; the page sets the
+  wheel (`SpaceColorPresets.Page.wheel`), page 2 is Arc's three colours (`brandThirds`), and the theme saves
+  `wheel` beside `key` for two or three colours (a theme saved before has none: its preset's, else analogous,
+  Cra's old ±40°). Before, every + went ±40° in sRGB HSB and page 2 gave two colours. Pinned by
+  `eachPageAddsColoursOnArcsWheel`, `removeAndAddFollowArcsWheel`, `dragKeepsTheWheel`, `wheelIsSaved` and the
+  `theme-editor-wheel` scenario. Not measured: what an empty pad's first tap starts on (it can't matter: + on
+  one colour is always complimentary).
 
 ## The space's primary palette (Arc 1.172.2, 17 Nov 2026, issue #490, offline Arc)
 - [O live] Offline Arc on a fake home (network denied), Spaces ▸ Edit Theme… over AX, one swatch pressed, Escape,
@@ -4406,6 +4457,53 @@ instead of the AppKit `FindInPageView`. Tags as above; [B?] read off disassembly
   window under a press key first (installChildClickMonitor), but a Peek's page is a grandchild of the browser window, and a
   Little Window has no such monitor. LittleWindow.sendEvent now does the same for its children. A press while the browser
   window itself was key always worked (its monitor made the Peek key), which is why it looked intermittent.
+
+## Boost colours leave images alone; incognito follows the space's profile (Arc 1.174, 20 Nov 2026)
+
+- [O live] Boost colour wheel (#602): Victor's Arc, Wikipedia's Cat article, command bar "New Boost", the pad's
+  handle dragged to a strong blue-purple. The article's white turned 216/218/242, text, links and table headers
+  purple; every photo kept its pixels (the white cat 202/194/188 before and after). The Boost was deleted after.
+  Arc's binary registers a native per-host colour filter (`registerColorFilter:forHostPattern:`,
+  `applyColorFilter:`, `BoostColorScheme`, `BoostColorWheelScheme`): a filter in the engine that tints what the
+  page draws but its images, not a page stylesheet. Cra's tint is `html { filter: sepia … }`, which takes the
+  pictures with it; a CSS counter-filter can't give them back (sepia isn't invertible within 0–1), and inline
+  colours from a script would freeze hover and focus colours. Arc's result needs an engine-side filter that skips
+  image draws.
+- [O live] Incognito (#620): an offline Arc on a fake home, every space on "Profile 2", each profile's Chromium
+  `download.default_directory` its own folder. File ▸ New Incognito Window from that space, then a file:// zip:
+  it landed in Profile 2's folder. Arc's incognito window is the incognito side of the opening space's profile.
+- [U] Swiping between spaces (#613): synthesized two-finger scroll events (phases and momentum, posted to the app
+  or through the HID tap with the pointer over the sidebar) don't switch Arc's space, nor did ⌘⌥→ posted to it;
+  Arc's swipe needs a real trackpad. Not measured.
+
+## Editor gradients over a backdrop (Arc 1.174, 20 Nov 2026, #596 #643, offline Arc on a fake home)
+
+Arc 1.174 on a fake home (network denied, Victor's Arc not running) with every space set to one `single`
+`isVibrant` gradient, the window active over a full-screen white and then black window, sidebar sampled 5 pt
+from the left at 2x (6 × 6 px means, sRGB). Victor's macOS on Dark, Arc's View ▸ Appearance on Automatic
+unless noted.
+
+| Theme (baseColors, no overlay) | style | intensity | over white (top) | over black (top) |
+|---|---|---|---|---|
+| A: #6CBAD9 / #7F7EDC | light | 0.8 | 144/187/210 | 94/139/162 |
+| A, View ▸ Appearance ▸ Light | light | 0.8 | 160/205/229 | 131/175/199 |
+| B: #6CBAD9 / #7F7EDC | light | 0.3 | 174/200/212 | 84/109/122 |
+| C: #666789 / #7F6589 | dark | 0.8 | 112/112/134 | 79/78/100 |
+
+- [O fit] An editor gradient is drawn like a one-colour theme: the base colour at `solidAlpha(intensity)`
+  (0.63 at 0.8; B fits α ≈ 0.34 for 0.355) over Arc's material. A light-style gradient takes the one-colour
+  material (Dark: 63 + 0.529·backdrop; Light: 166 + 0.315·backdrop), every channel within 3/255. A dark-style
+  one (`translucencyStyle` dark, what the editor writes for colours that read dark, Brand9's pair) sits on a
+  darker one: 40 + 0.35·backdrop, every channel within 2/255. The slider is opacity, not a pull toward white.
+- [O] The gradient runs across the whole window, top-left to bottom-right: A over black goes 94/140/162 →
+  99/126/163 down the sidebar (5 pt in) but 118/123/173 at the window's right edge. Cra's runs top to bottom
+  inside the sidebar, so it reaches the second colour sooner down the sidebar (126 vs 133 green at 500 pt).
+  Not changed by #643; it holds for every Cra gradient.
+- Cra (#643): an editor gradient (`vibrant` with the pad's `key`) is `SpaceTheme.drawnOverMaterial`, drawn
+  with its picked colours at solidAlpha over SidebarBackdrop's solid materials, a dark-reading one over
+  `solidActiveDarkGradient` (dim 0.585, lift 0.157). Re-captured the same way, Cra is within 4/255 of A, A on
+  Light and B over black at the top, C within 7, and B over white 6–10 darker than Arc's. An imported vibrant theme keeps its baked stops and the
+  light-vibrant calibration below.
 
 ## Theme editor hover, tab-on-tab drops, Download location (Arc 1.171, static, 5 Nov 2026, #189–#191)
 Read from the arm64 slice's Swift field metadata (`__swift5_fieldmd`, case and field names only; no numbers).

@@ -51,9 +51,11 @@ enum StoreTests {
         gitLabFolderMovesRejectDuplicateServers()
         gitLabProfileChangeKeepsNavigatedPages()
         stampsUseTheClock()
+        visitsRememberTheirProfile()
         persistenceFaults()
         incognitoStaysOffDisk()
         chromePagesLeaveIncognito()
+        incognitoKeepsItsSpacesProfile()
         mcpExcludesPrivateTabs()
         pinnedURL()
         tabFavicons()
@@ -97,6 +99,7 @@ enum StoreTests {
         splitIconAndReset()
         numberedSidebarItems()
         clearTodayKeepsSelectedAndPlaying()
+        tabsMenuCountsStopEarly()
         allFoldersExpanded()
         dropIntoFolderGoesOnTop()
         revealInSidebar()
@@ -109,6 +112,7 @@ enum StoreTests {
         recentTabsInAllSpacesGoBack()
         recentCardsKeepSplitsWhole()
         incognitoSpaceKeepsItsContext()
+        newWindowsTakeTheLastSidebarChoice()
         print("Store: \(checks) checks passed")
     }
 
@@ -959,13 +963,34 @@ enum StoreTests {
         expect(store.item(b.id)?.tab?.timeLastActiveAt == clock.now, "selecting a tab stamps it with the clock")
         let split = store.createSplit(with: [a.id, b.id])
         expect(split?.split?.timeLastActiveAt == clock.now, "a new split is stamped with the clock")
-        store.recordVisit(url: "https://example.com/a", title: "A")
+        store.recordVisit(url: "https://example.com/a", title: "A", profile: nil)
         expect(store.history["https://example.com/a"]?.lastVisit == clock.now, "history visits use the clock")
         store.archiveLittleWindowPage(url: "https://example.com/little", title: "Little")
         expect(store.archive.first?.archivedAt == clock.now, "a Little Window's page is archived at the clock's time")
         let incognito = store.addIncognitoWindow(frame: nil)
         expect(incognito.focusedSpaceID.flatMap { store.spaces[$0] }?.createdAt == clock.now, "an incognito space is made at the clock's time")
         expect(store.integrityProblems().isEmpty, "and the sidebar stays sound")
+    }
+
+    // promise: #609
+    /// A page's history entry keeps the profiles it was visited in, so a space's ⌘T suggests only its
+    /// own profile's pages (CommandBarProfileScope). One visited on two profiles is suggested on both.
+    @MainActor
+    private static func visitsRememberTheirProfile() {
+        let store = AppComposition(clock: ManualScheduler()).store
+        let work = store.createProfile(name: "Work")
+        store.recordVisit(url: "https://example.com/work", title: "Work page", profile: work.id)
+        store.recordVisit(url: "https://example.com/home", title: "Home page", profile: nil)
+        store.recordVisit(url: "https://example.com/both", title: "Both", profile: nil)
+        store.recordVisit(url: "https://example.com/both", title: "Both", profile: work.id)
+        store.recordVisit(url: "https://example.com/both", title: "Both", profile: work.id)
+        let suggested = { (profile: UUID?) in
+            Set(store.history.values.filter { CommandBarProfileScope.suggests($0, on: profile) }.map(\.url))
+        }
+        expect(suggested(work.id) == ["https://example.com/work", "https://example.com/both"], "Work's bar: \(suggested(work.id))")
+        expect(suggested(nil) == ["https://example.com/home", "https://example.com/both"], "Default's bar: \(suggested(nil))")
+        expect(store.history["https://example.com/both"]?.profiles == ["default", work.id.uuidString], "each profile once, in visit order")
+        expect(store.history["https://example.com/both"]?.visitCount == 3, "visits still count across profiles")
     }
 
     /// A file that can't be read or written says so (a fault) instead of failing silently.
@@ -995,6 +1020,30 @@ enum StoreTests {
         expect(store.mcpTab(UUID()) == nil, "MCP refuses unknown IDs")
         expect(store.spaces.values.allSatisfy { store.mcpTab($0.todayContainerID) == nil },
                "MCP refuses containers")
+    }
+
+    // promise: #620
+    /// Each Chrome profile has its own incognito: an incognito window opened from a space with a profile of
+    /// its own loads in that profile's off-the-record one, with its extensions and their "Allow in Incognito".
+    /// Cra put every incognito window in Default's, so a profile's extensions found nothing to work on there.
+    @MainActor
+    private static func incognitoKeepsItsSpacesProfile() {
+        let store = AppComposition(clock: ManualScheduler()).store
+        let work = store.createProfile(name: "Work")
+        let fromWork = store.addIncognitoWindow(frame: nil, profileID: work.id)
+        let space = fromWork.focusedSpaceID!
+        expect(store.isIncognito(space: space), "a window of its own, incognito")
+        expect(store.profileDirectoryName(space: space) == work.directoryName, "in Work's profile, whose off-the-record one it uses")
+        expect(store.profilePath(space: space) == store.profilePath(profile: work.id), "its pages load from Work's folder")
+        expect(store.profileID(space: space) == work.id, "and it counts as Work's for extensions and profile choices")
+        let tab = store.createTab(url: "https://example.com/private", window: fromWork.id)
+        expect(store.profileDirectoryName(item: tab.id) == work.directoryName && store.isIncognito(item: tab.id), "and so do its tabs")
+        let fromDefault = store.addIncognitoWindow(frame: nil)
+        expect(store.profileDirectoryName(space: fromDefault.focusedSpaceID!) == "Default"
+               && store.profilePath(space: fromDefault.focusedSpaceID!) == nil, "from a space on Default it is Default's, as before")
+        let gone = store.addIncognitoWindow(frame: nil, profileID: UUID())
+        expect(store.profileDirectoryName(space: gone.focusedSpaceID!) == "Default", "a profile that is gone falls back to Default")
+        expect(store.integrityProblems().isEmpty, "and the sidebar stays sound")
     }
 
     // promise: #412
@@ -2623,6 +2672,7 @@ enum StoreTests {
         iCloudSync(first: a, firstClock: clockA)
         syncGoesOnWithoutAsking()
         syncWritesSoonAfterAChange()
+        syncLooksWithoutEncodingWhatDidNotChange()
         syncPutsAMixedBundleRight()
         syncPutsAFileThatNeverArrivesRight()
         syncLeavesAMixToItsWriterOnANewMac()
@@ -2818,6 +2868,79 @@ enum StoreTests {
         expect(soon != written, "the bundle is written 3 s after the last change (#598)")
         let sidebar = (try? Data(contentsOf: folder.appendingPathComponent(SettingsSync.folderName).appendingPathComponent(SettingsSync.sidebarName))) ?? Data()
         expect(String(decoding: sidebar, as: UTF8.self).contains("Renamed here, twice"), "with the change in it")
+        sync.disable()
+    }
+
+    // promise: #615
+    /// A look every 30 seconds sorted, encoded and hashed the whole sidebar and decoded the folder's,
+    /// also when nothing had changed: with thousands of tabs, a stall on the main thread twice a
+    /// minute (#615). An idle look now does neither. A title, a favicon, a setting or a shortcut
+    /// changed here still goes up at the next look, encoded once and to the same bytes as before.
+    @MainActor
+    private static func syncLooksWithoutEncodingWhatDidNotChange() {
+        let folder = FileManager.default.temporaryDirectory.appendingPathComponent("cra-sync-idle-\(UUID().uuidString)", isDirectory: true)
+        try? FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: folder) }
+        let shortcuts = AppPaths.file(SettingsSync.keybindingsName)
+        let shortcutsBefore = try? Data(contentsOf: shortcuts)
+        defer {
+            if let shortcutsBefore { try? shortcutsBefore.write(to: shortcuts) } else { try? FileManager.default.removeItem(at: shortcuts) }
+        }
+        let clock = ManualScheduler()
+        let a = SidebarStore(clock: clock)
+        let tabs = (0..<1_500).map { a.createTab(url: "https://example.com/\($0)").id }
+        let sync = SettingsSyncService(store: a, clock: clock, device: "Studio", deviceID: "studio")
+        expect(sync.enable(folder: folder) == .synced, "sync is on, with this Mac's bundle written")
+        let bundle = folder.appendingPathComponent(SettingsSync.folderName)
+        func files() -> [String: Data] {
+            Dictionary(uniqueKeysWithValues: ([SettingsSync.manifestName] + SettingsSync.fileNames).map {
+                ($0, (try? Data(contentsOf: bundle.appendingPathComponent($0))) ?? Data())
+            })
+        }
+        func sidebarText() -> String { String(decoding: files()[SettingsSync.sidebarName] ?? Data(), as: UTF8.self) }
+
+        // Idle: the first look reads the bundle written; later looks encode and decode nothing.
+        sync.poll()
+        let written = files()
+        let (encodes, decodes) = (sync.localEncodes, sync.folderDecodes)
+        for _ in 0..<3 {
+            clock.advance(by: 30)
+            sync.poll()
+        }
+        expect(sync.localEncodes == encodes, "an idle look encodes nothing (\(sync.localEncodes - encodes) times)")
+        expect(sync.folderDecodes == decodes, "an idle look decodes nothing (\(sync.folderDecodes - decodes) times)")
+        expect(files() == written, "and writes nothing")
+
+        // A title (updateTab moves no revision): written at the next look, encoded once, in the
+        // bytes the bundle always had: pretty-printed, sorted keys, items by id string.
+        a.updateTab(tabs[3], title: "Retitled here")
+        sync.poll()
+        expect(sync.localEncodes == encodes + 1, "one change, one encode (\(sync.localEncodes - encodes))")
+        expect(sidebarText().contains("Retitled here"), "the title goes up")
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
+        encoder.dateEncodingStrategy = .iso8601
+        var expected = a.document.forSync()
+        expected.items.sort { $0.id.uuidString < $1.id.uuidString }
+        expect(files()[SettingsSync.sidebarName] == (try? encoder.encode(expected)), "the same bytes as before #615")
+        let afterTitle = files()
+        sync.poll()
+        expect(sync.localEncodes == encodes + 1 && files() == afterTitle, "and the look after it is idle again")
+
+        // A favicon, a setting and a shortcut each go up too.
+        a.setFaviconKey(tabs[5], "favicon.example")
+        sync.poll()
+        expect(sidebarText().contains("favicon.example"), "a favicon goes up")
+        a.settings.httpsOnly.toggle()
+        sync.poll()
+        let settingsText = String(decoding: files()[SettingsSync.settingsName] ?? Data(), as: UTF8.self)
+        expect(settingsText.contains("\"httpsOnly\" : \(a.settings.httpsOnly)"), "a setting goes up")
+        try? Data(#"{"shortcuts":{"newTab":[{"key":"y","modifiers":1048576}]}}"#.utf8).write(to: shortcuts)
+        sync.poll()
+        expect(String(decoding: files()[SettingsSync.keybindingsName] ?? Data(), as: UTF8.self).contains("newTab"), "a shortcut goes up")
+        let settled = sync.localEncodes
+        sync.poll()
+        expect(sync.localEncodes == settled, "idle again")
         sync.disable()
     }
 
@@ -3569,6 +3692,25 @@ enum StoreTests {
         expect(store.integrityProblems().isEmpty, "the sidebar stays sound")
     }
 
+    /// A new window, normal, incognito or Blank, opens with the sidebar as it was last hidden or shown,
+    /// in any window (Arc's sidebarViewPreferences.sidebarMode, #644). The windows already open keep theirs.
+    // promise: #644
+    @MainActor
+    private static func newWindowsTakeTheLastSidebarChoice() {
+        let store = AppComposition(clock: ManualScheduler()).store
+        let first = store.prefs.windows[0].id
+        expect(store.addIncognitoWindow(frame: nil).sidebarVisible, "with no choice made, a new window shows its sidebar")
+        store.chooseSidebar(visible: false, window: first)
+        expect(!store.window(first).sidebarVisible, "the window hides its sidebar")
+        let incognito = store.addIncognitoWindow(frame: nil)
+        let normal = store.addWindow(spaceID: store.focusedSpaceID(window: first), frame: nil)
+        let blank = store.addBlankWindow(frame: nil)
+        expect([incognito, normal, blank].allSatisfy { !$0.sidebarVisible }, "new windows open with the sidebar hidden too")
+        store.chooseSidebar(visible: true, window: normal.id)
+        expect(store.addIncognitoWindow(frame: nil).sidebarVisible, "the choice made last counts, in whichever window")
+        expect(!store.window(first).sidebarVisible && !store.window(incognito.id).sidebarVisible, "open windows keep their own")
+    }
+
     /// Arc's Clear on Today ("Clear unselected Today tabs"): the tab on screen and a tab playing
     /// sound stay; a split stays whole with them.
     // promise: #406
@@ -3596,6 +3738,40 @@ enum StoreTests {
         store.clearToday(sid, playing: [])
         expect(store.children(of: today).map(\.id) == [paneSplit.id], "a split with the selected pane stays whole")
         expect(store.integrityProblems().isEmpty, "the sidebar stays sound")
+    }
+
+    /// The Tabs menu's facts (#622) count tabs only up to what its rules need and stop at the first
+    /// clearable Today row; each answer has to agree with the full lists they stand in for.
+    // promise: #622
+    @MainActor
+    private static func tabsMenuCountsStopEarly() {
+        let store = AppComposition(clock: ManualScheduler()).store
+        let sid = store.createSpace(title: "Counts", emoji: "🔢").id
+        let space = store.space(sid)!
+        func agrees(_ label: String, playing: Set<UUID> = []) {
+            let all = store.visibleTabs(in: sid).count
+            for limit in 0...4 {
+                expect(store.visibleTabCount(in: sid, upTo: limit) == min(all, limit), "\(label): \(limit) of \(all) tabs counted")
+            }
+            expect(store.todayHasClearable(sid, playing: playing) == !store.todayClearing(sid, playing: playing).isEmpty,
+                   "\(label): Clear Today's answer is the full list's")
+        }
+        agrees("an empty space")
+        let folder = store.createFolder(named: "Empty", in: space.todayContainerID, index: 0)
+        agrees("a folder with no tabs")
+        let pinned = store.createTab(url: "https://pinned.example/", in: sid, select: false, parent: folder.id, index: 0)
+        agrees("one tab in a folder")
+        let a = store.createTab(url: "https://a.example/", in: sid, select: false, parent: space.todayContainerID, index: 1)
+        let b = store.createTab(url: "https://b.example/", in: sid, select: false, parent: space.todayContainerID, index: 2)
+        let split = store.createSplit(with: [a.id, b.id])!
+        agrees("a split after the folder")
+        store.selectTab(b.id)
+        agrees("the split's pane on screen")
+        agrees("the folder's tab playing", playing: [pinned.id])
+        let shown = store.createTab(url: "https://shown.example/", in: sid, parent: space.todayContainerID, index: 3)
+        agrees("another tab on screen", playing: [pinned.id])
+        expect(store.item(split.id) != nil && store.selectedTabID == shown.id, "set up: the split stays, the last tab is on screen")
+        expect(store.visibleTabCount(in: UUID(), upTo: 2) == 0 && !store.todayHasClearable(UUID(), playing: []), "an unknown space has none")
     }
 
     /// Arc's Shortcuts list: Collapse All Folders / Expand All Folders, nested folders included.

@@ -377,7 +377,8 @@ built release app with a test profile. Note anything that fails in the release's
   and Refresh, Clear Cache and Refresh, View Source ⌥⌘U and Developer Tools ⌥⌘I. Tab row
   context menus show their shortcuts.
   A right-click or ⌃-click on the toolbar's ↻ shows the same menu, outside developer mode too
-  (#517); a plain click still reloads, and a split pane's ↻ has no menu.
+  (#517); a plain click still reloads. In a split, a right-click on the other pane's ↻ focuses that
+  pane and Clear Cookies and Refresh reloads that pane, not the one that had the focus.
 - **#265:** signed in to a paid Claude plan, Claude in Chrome's toolbar button opens its panel
   and Claude works in it: no "Claude isn't available on this page" and no "Can't reach Claude
   in Chrome". The scenario covers what the extension checks, but only an account gets past
@@ -479,6 +480,13 @@ built release app with a test profile. Note anything that fails in the release's
   again). Needs a phone for WebKit's compile time and the real list: CraCore's
   `AddedListRulesTests` compile a list of EasyList's shape on the Mac, and
   `testAnAddedListsPathRuleStopsAScriptFromAnUnlistedDomain` pins a served list in the simulator.
+
+- **#623, the pull-up's motion:** on a real iPhone at 60 fps, record a drag up from the + pill let go
+  halfway and compare it frame by frame with the reporter's Arc Search recording
+  (streamable.com/vbu4dx): let go, the sheet stays put until the keyboard comes, then rises with it
+  and rests about 0.28 s after letting go, with no sink towards the bar and no overshoot. The
+  simulator records at a variable rate, so only a phone settles the timing; CraCore's
+  `aLetGoSheetWaitsForTheKeyboardWhereItWasLeft` pins the hold.
 
 ## Not pinned yet
 

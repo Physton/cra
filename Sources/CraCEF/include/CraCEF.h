@@ -374,6 +374,10 @@ CRA_EXPORT @interface CraBrowser : NSObject
 - (void)findText:(NSString *)text forward:(BOOL)forward matchCase:(BOOL)matchCase findNext:(BOOL)findNext
     generation:(NSUUID *)generation quote:(BOOL)quote;
 - (void)stopFinding:(BOOL)clearSelection;
+/// A Boost's colours (#602): the page draws every colour but its images through this 4x5 colour matrix, 20
+/// comma-separated numbers (Boost.tintMatrix); nil or empty for none. Also for a page Chromium hasn't made yet.
+/// The engine only: CEF ignores it and its pages keep the Boost's CSS filter.
+- (void)setBoostColorMatrix:(nullable NSString *)matrix;
 /// Mutes the page, also one Chromium hasn't made yet: it starts muted (#387).
 - (void)setAudioMuted:(BOOL)muted;
 /// Whether Chromium has the page muted (CefBrowserHost::IsAudioMuted), NO before it made it.
@@ -492,6 +496,10 @@ CRA_EXPORT @interface CraCEFRuntime : NSObject
 /// Chrome's own pages follow; profiles that load later get it too.
 + (void)setWebsiteAppearance:(NSInteger)mode;
 @property (class, nonatomic, readonly) NSInteger websiteAppearance;
+/// Chrome's own Mode (chrome://settings/appearance) is the same setting: a choice made there
+/// calls `handler` on the main thread with its mode (0, 1 or 2, as above), and every profile
+/// already shows it (#630). Cra's own setWebsiteAppearance: doesn't call it. Not on CEF.
++ (void)setWebsiteAppearanceChangeHandler:(nullable void (^)(NSInteger mode))handler;
 /// Chromium's secure DNS setting (chrome://settings/security), app-wide in Local State:
 /// `dns_over_https.mode` and `dns_over_https.templates` as Chromium holds them now. nil
 /// before Chromium is ready and once quitting starts.

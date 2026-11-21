@@ -23,6 +23,32 @@ struct MobileChromeTests {
         #expect(MobileSearchSheet.rowsInView(screenHeight: 300, keyboardHeight: 290, safeTop: 0) == 0)
     }
 
+    /// The incognito glyph keeps the same room to the field's right end off and on: before, off,
+    /// it sat 7.5 pt from the end and on (with its label) 18.5 pt (#654).
+    @Test(.bug("https://github.com/VictorKildahl/cra/issues/654")) func theIncognitoGlyphKeepsItsPlaceOffAndOn() {
+        let field = CGRect(x: 16, y: 16, width: 361, height: 48)
+        let off = MobileSearchSheet.incognitoToggleFrame(field: field)
+        let on = MobileSearchSheet.incognitoToggleFrame(field: field, labelledWidth: 130)
+        #expect(off.maxX == on.maxX)
+        #expect(field.maxX - off.maxX == 18.5)
+        #expect(off.width == 44 && on.width == 130)
+        #expect(off.midY == field.midY && on.midY == field.midY)
+        let accessory = MobileSearchSheet.accessoryFrame(field: field)
+        #expect(field.maxX - accessory.midX == 29.5, "the clear button stays where Arc Search has it")
+        // The 23 pt glyph, right-aligned, is centred where the accessory's centre is, give or take a point.
+        #expect(abs((off.maxX - 11.5) - accessory.midX) <= 1)
+    }
+
+    /// A sheet let go halfway up stays there until the keyboard comes, then goes where the
+    /// keyboard puts it; without the hold it aimed at the keyboard-less spot, lower down (#623).
+    @Test(.bug("https://github.com/VictorKildahl/cra/issues/623")) func aLetGoSheetWaitsForTheKeyboardWhereItWasLeft() {
+        let held = MobileSearchSheet.openingTop(screenHeight: 852, keyboardHeight: 34, safeTop: 59, heldAt: 420)
+        #expect(held == 420)
+        let keyboardless = MobileSearchSheet.openingTop(screenHeight: 852, keyboardHeight: 34, safeTop: 59, heldAt: nil)
+        #expect(keyboardless > 420, "what it used to aim at while the keyboard was on its way: lower")
+        #expect(MobileSearchSheet.openingTop(screenHeight: 852, keyboardHeight: 291, safeTop: 59, heldAt: nil) == 259, "with the keyboard up, Arc's place")
+    }
+
     /// The same phone's bar: 76 pt tall, pill 76 × 39 centred 44.5 pt above the bottom edge,
     /// round buttons 35 pt wide centred 41 pt from each side.
     @Test func bottomBarOnAnIPhone15Pro() {
@@ -50,6 +76,54 @@ struct MobileChromeTests {
 }
 
 struct MobileSuggestionsTests {
+    @Test(.bug("https://github.com/VictorKildahl/cra/issues/650")) func syncedSpaceSitesKeepTheirPlaceAndPhoneWins() {
+        var a = SidebarDocument.fresh()
+        var b = SidebarDocument.fresh()
+        a.spaces[0].title = "A"
+        b.spaces[0].title = "B"
+        let pinned = MobileRecentTabsTests.mac("https://x.example/p", "Manga pinned", 3)
+        let nested = MobileRecentTabsTests.mac("https://nested.example", "Manga folder", 2)
+        let today = MobileRecentTabsTests.mac("https://today.example", "Manga today", 4)
+        let undated = MobileRecentTabsTests.mac("https://undated.example", "Manga undated", nil)
+        let favorite = MobileRecentTabsTests.mac("https://favorite.example", "Manga favorite", 9)
+        var folder = SidebarItem.folder("Folder", parent: a.spaces[0].pinnedContainerID)
+        folder.children = [nested.id]
+        a.items += [pinned, nested, folder, favorite]
+        a.items[a.items.firstIndex { $0.id == a.spaces[0].pinnedContainerID }!].children = [pinned.id, folder.id]
+        a.items[a.items.firstIndex { $0.id == a.spaces[0].favoritesContainerID }!].children = [favorite.id]
+        b.items += [today, undated]
+        b.items[b.items.firstIndex { $0.id == b.spaces[0].todayContainerID }!].children = [today.id]
+        b.items[b.items.firstIndex { $0.id == b.spaces[0].pinnedContainerID }!].children = [undated.id]
+        a.spaces += b.spaces
+        a.items += b.items
+        var blank = SidebarDocument.fresh()
+        blank.spaces[0].standaloneWindowID = UUID()
+        let hidden = MobileRecentTabsTests.mac("https://hidden.example", "Manga hidden", 10)
+        blank.items.append(hidden)
+        blank.items[blank.items.firstIndex { $0.id == blank.spaces[0].pinnedContainerID }!].children = [hidden.id]
+        a.spaces += blank.spaces
+        a.items += blank.items
+        let sites = MobileSuggestions.macSites(in: a)
+        // Today tabs come too (Victor, 20 Nov), newest first with the pinned ones.
+        #expect(sites.map(\.title) == ["Manga today", "Manga pinned", "Manga folder", "Manga undated"])
+        #expect(sites.map { $0.place?.prefix } == ["Today in ", "Pinned in ", "Pinned in ", "Pinned in "])
+        #expect(sites.map { $0.place?.space } == ["B", "A", "A", "B"])
+        let phone = MobileSuggestions.Site(title: "Manga phone", url: "https://www.x.example/p/")
+        let rows = MobileSuggestions.rows(typed: "manga", completions: [], sites: [phone] + sites, limit: 10)
+        #expect(rows.map(\.text) == ["manga", "Manga phone", "Manga today"])
+        #expect(rows[1].place == nil)
+        #expect(rows[2].place?.prefix == "Today in " && rows[2].place?.space == "B")
+        let duplicate = MobileSuggestions.rows(typed: "x.example", completions: [], sites: [phone] + sites)
+        #expect(duplicate.filter { if case .site = $0.kind { return true }; return false }.count == 1)
+        #expect(duplicate[0].place == nil)
+        let extras = (1...2).map { MobileRecentTabsTests.mac("https://extra\($0).example", "Manga extra", 1) }
+        a.items += extras
+        a.items[a.items.firstIndex { $0.id == a.spaces[0].pinnedContainerID }!].children += extras.map(\.id)
+        let many = MobileSuggestions.macSites(in: a)
+        #expect(many.count == 6)
+        #expect(MobileSuggestions.rows(typed: "manga", completions: [], sites: many, limit: 10).count == 3)
+    }
+
     @Test func emptyFieldHasNoRows() {
         #expect(MobileSuggestions.rows(typed: "  ", completions: ["a"]).isEmpty)
     }
@@ -169,6 +243,48 @@ struct MobileTabsTests {
         #expect(document.selected == tabs[0].id)
         document.close(tabs[0].id)
         #expect(document.selected == nil)
+    }
+
+    /// A tab picked from the row moves to its newest end, as in Arc Search: the row runs from
+    /// the least to the most recently picked. A plain select (a swipe along the bar) keeps the order.
+    @Test(.bug("https://github.com/VictorKildahl/cra/issues/647")) func aPickedTabMovesToTheNewestEnd() {
+        var document = MobileTabsDocument()
+        let tabs = ["a", "b", "c", "d"].map { Self.tab($0, hoursAgo: 1) }
+        tabs.forEach { document.open($0) }
+        document.bringToFront(tabs[0].id, now: Self.start)
+        #expect(document.tabs.map(\.title) == ["b", "c", "d", "a"])
+        #expect(document.selected == tabs[0].id)
+        #expect(document.selectedTab?.lastActive == Self.start)
+        document.bringToFront(tabs[0].id, now: Self.start)
+        #expect(document.tabs.map(\.title) == ["b", "c", "d", "a"], "the newest stays where it is")
+        document.select(tabs[2].id, now: Self.start)
+        #expect(document.tabs.map(\.title) == ["b", "c", "d", "a"], "walking the row doesn't reorder it")
+        document.bringToFront(UUID(), now: Self.start)
+        #expect(document.selected == tabs[2].id, "a tab that is gone changes nothing")
+    }
+
+    /// The reporter's follow-up: a popup from a tab further back, once put away, hands the screen
+    /// back to that tab, not to its neighbour at the end of the row.
+    @Test(.bug("https://github.com/VictorKildahl/cra/issues/647")) func archivingAPopupReturnsToItsOpener() {
+        var document = MobileTabsDocument()
+        let tabs = ["a", "b", "c"].map { Self.tab($0, hoursAgo: 1) }
+        tabs.forEach { document.open($0) }
+        let popup = Self.tab("popup", hoursAgo: 0)
+        document.open(popup)
+        document.archive(popup.id, returningTo: tabs[0].id)
+        #expect(document.selected == tabs[0].id)
+        #expect(document.archived.map(\.title) == ["popup"])
+
+        let other = Self.tab("other", hoursAgo: 0)
+        document.open(other)
+        document.archive(tabs[1].id, returningTo: tabs[0].id)
+        #expect(document.selected == other.id, "a tab off screen leaves the screen alone")
+
+        document.archive(tabs[0].id)
+        let orphan = Self.tab("orphan", hoursAgo: 0)
+        document.open(orphan)
+        document.archive(orphan.id, returningTo: tabs[0].id)
+        #expect(document.selected == other.id, "an opener that is gone falls back to the neighbour")
     }
 
     @Test func staleTabsGoToTheArchiveNewestFirst() {
@@ -511,6 +627,55 @@ struct MobileSwipeTests {
         #expect(MobileSwipe.mayStart(at: 385, width: 393, mode: .fromEdges))
     }
 
+    /// A scroll view's room to either side: none on a page that fits, both ways in the middle
+    /// of a zoomed page, and none past the end it sits at.
+    @Test(.bug("https://github.com/VictorKildahl/cra/issues/627")) func scrollRoomIsWhatIsLeftOnEitherSide() {
+        #expect(MobileSwipe.ScrollRoom(offsetX: 0, contentWidth: 393, width: 393) == .init(left: 0, right: 0))
+        #expect(MobileSwipe.ScrollRoom(offsetX: 300, contentWidth: 1179, width: 393) == .init(left: 300, right: 486))
+        #expect(MobileSwipe.ScrollRoom(offsetX: 786, contentWidth: 1179, width: 393) == .init(left: 786, right: 0))
+        #expect(MobileSwipe.ScrollRoom(offsetX: -10, contentWidth: 800, width: 393, insetLeft: 10) == .init(left: 0, right: 417))
+        #expect(MobileSwipe.ScrollRoom(offsetX: 900, contentWidth: 800, width: 393) == .init(left: 900, right: 0), "rubber-banding past the end")
+    }
+
+    /// Zoomed in, or on a carousel, a sideways drag scrolls what is under the finger; at its end,
+    /// or where nothing scrolls, it goes Back or Forward. The screen's edge always navigates.
+    @Test(.bug("https://github.com/VictorKildahl/cra/issues/627")) func aSidewaysDragScrollsWhatCanScrollBeforeItNavigates() {
+        func starts(at x: CGFloat = 200, right: Bool, mode: MobileSwipeToNavigate = .fromAnywhere, _ scrollers: [MobileSwipe.ScrollRoom]) -> Bool {
+            MobileSwipe.pageSwipeStarts(at: x, width: 393, mode: mode, touches: 1, velocity: CGPoint(x: right ? 600 : -600, y: 40),
+                                        scrollers: scrollers)
+        }
+        let page = MobileSwipe.ScrollRoom(left: 0, right: 0)
+        #expect(starts(right: true, [page]), "a page that fits goes Back")
+        #expect(starts(right: false, [page]), "and Forward")
+
+        let zoomedMiddle = MobileSwipe.ScrollRoom(left: 300, right: 486)
+        #expect(!starts(right: true, [zoomedMiddle]), "zoomed in, the page scrolls")
+        #expect(!starts(right: false, [zoomedMiddle]))
+
+        let zoomedAtLeft = MobileSwipe.ScrollRoom(left: 0, right: 786)
+        #expect(starts(right: true, [zoomedAtLeft]), "at its left end, a drag right goes Back")
+        #expect(!starts(right: false, [zoomedAtLeft]))
+
+        let carousel = MobileSwipe.ScrollRoom(left: 0, right: 1200)
+        #expect(!starts(right: false, [carousel, page]), "the carousel under the finger scrolls")
+        #expect(!starts(right: true, [MobileSwipe.ScrollRoom(left: 120, right: 0), page]), "and back again")
+        #expect(starts(right: true, [carousel, page]), "at its start, a drag right goes Back")
+
+        #expect(starts(at: 10, right: true, [zoomedMiddle]), "the left edge always goes Back")
+        #expect(starts(at: 385, right: false, [carousel]), "the right edge always goes Forward")
+        #expect(!starts(right: true, mode: .fromEdges, [page]), "From Edges keeps its rule")
+    }
+
+    /// Two fingers are a pinch: the page zooms instead of being dragged sideways.
+    @Test(.bug("https://github.com/VictorKildahl/cra/issues/628")) func twoFingersNeverSwipeThePage() {
+        let page = MobileSwipe.ScrollRoom(left: 0, right: 0)
+        #expect(MobileSwipe.pageSwipeStarts(at: 200, width: 393, mode: .fromAnywhere, touches: 1, velocity: CGPoint(x: 600, y: 0), scrollers: [page]))
+        #expect(!MobileSwipe.pageSwipeStarts(at: 200, width: 393, mode: .fromAnywhere, touches: 2, velocity: CGPoint(x: 600, y: 0), scrollers: [page]))
+        #expect(!MobileSwipe.pageSwipeStarts(at: 10, width: 393, mode: .fromEdges, touches: 2, velocity: CGPoint(x: 600, y: 0), scrollers: [page]))
+        #expect(!MobileSwipe.pageSwipeStarts(at: 200, width: 393, mode: .fromAnywhere, touches: 1, velocity: CGPoint(x: 300, y: 250), scrollers: [page]),
+                "a drag that is not clearly sideways is the page's scroll")
+    }
+
     /// The flick up from the tab button switches once it is far enough or quick enough upwards.
     @Test(.bug("https://github.com/VictorKildahl/cra/issues/537")) func theFlickUpSwitchesByDistanceOrSpeed() {
         #expect(MobileSwipe.switchesToPreviousTab(dragUp: 120, velocityUp: 0))
@@ -550,6 +715,47 @@ struct MobileSwipeTests {
         #expect(drag(0, -900, inZone: false) == .tabRow)
         #expect(drag(700, -600, inZone: false) == .neighbour)
         #expect(drag(0, -900, previous: false) == .tabRow, "one tab: nothing to flick to, so the row opens")
+    }
+
+    /// Arc Search 1.49 (the reporter's recording): a drag up from the "+" pill pulls the search
+    /// sheet out under the finger, and it opens once let go far enough up or flicked.
+    @Test(.bug("https://github.com/VictorKildahl/cra/issues/623")) func aDragUpFromThePillPullsTheSearchSheetOut() {
+        let size = CGSize(width: 393, height: 852)
+        let frames = MobileBottomBar.frames(in: size, safeBottom: 34)
+        let zone = MobileBottomBar.searchPullZone(in: size, safeBottom: 34)
+        #expect(zone.contains(frames.pill.insetBy(dx: -6, dy: -6)), "the pill and its slop")
+        #expect(!zone.intersects(MobileBottomBar.previousTabZone(in: size, safeBottom: 34)), "the tab button keeps its flick")
+        #expect(!zone.intersects(frames.menu), "and the menu button its own")
+        #expect(zone.contains(CGPoint(x: 196, y: 850)), "down to the screen's edge")
+        #expect(!zone.contains(CGPoint(x: 196, y: frames.bar.minY - 1)), "not the page above the bar")
+        #expect(!zone.contains(CGPoint(x: 275, y: frames.pill.midY)), "the bar between the pill and the menu drags the tab row")
+
+        func drag(_ vx: CGFloat, _ vy: CGFloat, onPill: Bool = true) -> MobileSwipe.BarDrag {
+            MobileSwipe.barDrag(velocity: CGPoint(x: vx, y: vy), startsInPreviousTabZone: false, hasPreviousTab: true,
+                                startsInSearchPullZone: onPill)
+        }
+        #expect(drag(0, -800) == .searchSheet)
+        #expect(drag(300, -500) == .searchSheet, "leaning a little")
+        #expect(drag(800, -200) == .neighbour, "along the bar from the pill still changes tab")
+        #expect(drag(0, -800, onPill: false) == .tabRow, "from beside the pill the row opens")
+
+        #expect(MobileSwipe.searchPullProgress(dragUp: 0) == 0)
+        #expect(MobileSwipe.searchPullProgress(dragUp: 130) == 0.5)
+        #expect(MobileSwipe.searchPullProgress(dragUp: 600) == 1)
+        #expect(MobileSwipe.searchPullOpens(dragUp: 150, velocityUp: 0))
+        #expect(!MobileSwipe.searchPullOpens(dragUp: 60, velocityUp: 0), "too short: back into the pill")
+        #expect(MobileSwipe.searchPullOpens(dragUp: 40, velocityUp: 800), "a flick")
+        #expect(!MobileSwipe.searchPullOpens(dragUp: 200, velocityUp: -600), "pulled back down before letting go")
+    }
+
+    /// The open sheet goes down with a drag from anywhere on it, its suggestions included, as in
+    /// Arc Search; scrolled suggestions scroll back first.
+    @Test(.bug("https://github.com/VictorKildahl/cra/issues/623")) func theWholeSheetDragsDown() {
+        #expect(MobileSwipe.sheetDragStarts(velocity: CGPoint(x: 0, y: 600), onList: false, listOffset: 0))
+        #expect(MobileSwipe.sheetDragStarts(velocity: CGPoint(x: 0, y: 600), onList: true, listOffset: 0), "on the suggestions")
+        #expect(!MobileSwipe.sheetDragStarts(velocity: CGPoint(x: 0, y: 600), onList: true, listOffset: 112), "scrolled: they scroll back")
+        #expect(!MobileSwipe.sheetDragStarts(velocity: CGPoint(x: 0, y: -600), onList: true, listOffset: 0), "up scrolls the suggestions")
+        #expect(!MobileSwipe.sheetDragStarts(velocity: CGPoint(x: 600, y: 100), onList: false, listOffset: 0))
     }
 
     @Test func pullToRefreshActsOnRelease() {

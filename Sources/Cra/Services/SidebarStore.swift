@@ -315,9 +315,17 @@ final class SidebarStore {
 
     /// A new window on `spaceID` with nothing open yet (never on another window's own space).
     func addWindow(spaceID: UUID, frame: String?) -> WindowSession {
-        let w = WindowSession(focusedSpaceID: isStandalone(space: spaceID) ? spaceOrder.first : spaceID, frame: frame)
+        let w = WindowSession(focusedSpaceID: isStandalone(space: spaceID) ? spaceOrder.first : spaceID, frame: frame,
+                              sidebarVisible: prefs.sidebarVisibleInNewWindows)
         prefs.windows.append(w)
         return w
+    }
+
+    /// The sidebar hidden or shown by choice (⌘S, a drag of its edge): the window's, and what a new window
+    /// opens with from now on, as in Arc (#644). The Library bringing a hidden sidebar out is no choice.
+    func chooseSidebar(visible: Bool, window id: UUID) {
+        updateWindow(id) { $0.sidebarVisible = visible }
+        if prefs.sidebarVisibleInNewWindows != visible { prefs.sidebarVisibleInNewWindows = visible }
     }
 
     /// Arc's "When opening Arc, restore windows from previous session" turned off: launch keeps
@@ -353,7 +361,7 @@ final class SidebarStore {
     /// Arc's Blank Window (⌃⌘N, #220): a window in the normal profile with a sidebar of its
     /// own, "This Window", that none of the spaces' tabs show in. Saved and restored with it.
     func addBlankWindow(frame: String?) -> WindowSession {
-        var w = WindowSession(frame: frame)
+        var w = WindowSession(frame: frame, sidebarVisible: prefs.sidebarVisibleInNewWindows)
         let (space, containers) = BlankWindow.space(window: w.id, at: clock.now)
         for c in containers { items[c.id] = c }
         spaces[space.id] = space
@@ -421,8 +429,10 @@ final class SidebarStore {
     func isStandalone(window id: UUID?) -> Bool { window(id).isIncognito || isBlank(window: id) }
 
     /// Arc's New Incognito Window: a window with a space of its own whose tabs load
-    /// in an off-the-record profile and are never written anywhere.
-    func addIncognitoWindow(frame: String?) -> WindowSession {
+    /// in an off-the-record profile and are never written anywhere. That is `profileID`'s, the profile
+    /// of the space it was opened from, as each Chrome profile has its own incognito (GitHub #620): its
+    /// extensions and their "Allow in Incognito". nil or a profile that is gone: Default's.
+    func addIncognitoWindow(frame: String?, profileID: UUID? = nil) -> WindowSession {
         let id = UUID()
         let favorites = SidebarItem.container(.favorites(spaceID: id))
         let pinned = SidebarItem.container(.pinned(spaceID: id))
@@ -430,8 +440,9 @@ final class SidebarStore {
         for c in [favorites, pinned, today] { items[c.id] = c }
         spaces[id] = Space(id: id, title: "Incognito", emoji: "🕶️", theme: .incognito, favoritesContainerID: favorites.id,
                            pinnedContainerID: pinned.id, todayContainerID: today.id, createdAt: clock.now)
+        spaces[id]?.profileID = profile(profileID)?.id
         incognitoSpaceIDs.insert(id)
-        let w = WindowSession(focusedSpaceID: id, frame: frame, isIncognito: true)
+        let w = WindowSession(focusedSpaceID: id, frame: frame, sidebarVisible: prefs.sidebarVisibleInNewWindows, isIncognito: true)
         prefs.windows.append(w)
         return w
     }
@@ -564,6 +575,24 @@ final class SidebarStore {
     func visibleTabs(in spaceID: UUID) -> [SidebarItem] {
         guard let space = spaces[spaceID] else { return [] }
         return tabs(under: space.favoritesContainerID) + tabs(under: space.pinnedContainerID) + tabs(under: space.todayContainerID)
+    }
+
+    /// `visibleTabs(in:).count`, counted no further than `limit`: the Tabs menu only needs to know
+    /// whether Next and Previous Tab have somewhere to go (#622), and listing 5,000 tabs took 9 ms
+    /// on every check of the menu.
+    func visibleTabCount(in spaceID: UUID, upTo limit: Int) -> Int {
+        guard let space = spaces[spaceID], limit > 0 else { return 0 }
+        var count = 0
+        func walk(_ id: UUID) -> Bool {
+            for child in items[id]?.children ?? [] {
+                guard let c = items[child] else { continue }
+                if c.isTab { count += 1; if count >= limit { return true } }
+                else if c.isFolder || c.isSplit, walk(c.id) { return true }
+            }
+            return false
+        }
+        _ = [space.favoritesContainerID, space.pinnedContainerID, space.todayContainerID].contains(where: walk)
+        return count
     }
 
     /// What ⌘1…⌘9 go to, one entry per sidebar item (Arc: "Go to Sidebar Item N"): a split is
@@ -1042,9 +1071,26 @@ final class SidebarStore {
 
     /// What goes to disk: everything but incognito windows' spaces and tabs. Blank Windows'
     /// spaces go too, outside `spaceOrder`.
-    var document: SidebarDocument {
+    var document: SidebarDocument { document(withItems: true) }
+
+    /// What `document` is made of: the same key, the same document, without building its items
+    /// (sync looks every 30 seconds and encodes the sidebar again only when this changed, #615).
+    /// Every item write moves `items.changeCount`; the rest is small and compared as it is.
+    struct DocumentKey: Equatable {
+        var itemChanges: Int
+        var rest: SidebarDocument
+        var incognito: Set<UUID>
+    }
+
+    var documentKey: DocumentKey {
+        DocumentKey(itemChanges: items.changeCount, rest: document(withItems: false), incognito: incognitoSpaceIDs)
+    }
+
+    private func document(withItems: Bool) -> SidebarDocument {
         var hidden = Set<UUID>()
-        for sid in incognitoSpaceIDs { if let s = spaces[sid] { collectSubtree(of: s, into: &hidden) } }
+        if withItems {
+            for sid in incognitoSpaceIDs { if let s = spaces[sid] { collectSubtree(of: s, into: &hidden) } }
+        }
         // A theme still being previewed goes to disk as it was stored.
         let saved = storedThemes.isEmpty ? orderedSpaces : orderedSpaces.map { s in
             var s = s
@@ -1052,8 +1098,8 @@ final class SidebarStore {
             return s
         }
         let blank = blankSpaceIDs.compactMap { spaces[$0] }.sorted { $0.createdAt < $1.createdAt }
-        return SidebarDocument(version: 1, spaceOrder: spaceOrder, spaces: saved + blank,
-                               items: hidden.isEmpty ? Array(items.values) : items.values.filter { !hidden.contains($0.id) },
+        let kept: [SidebarItem] = !withItems ? [] : hidden.isEmpty ? Array(items.values) : items.values.filter { !hidden.contains($0.id) }
+        return SidebarDocument(version: 1, spaceOrder: spaceOrder, spaces: saved + blank, items: kept,
                                profiles: profiles, profileFavorites: profileFavorites.isEmpty ? nil : profileFavorites)
     }
 
@@ -2639,12 +2685,28 @@ final class SidebarStore {
     /// Arc's Clear on Today (`TodayClear`): the tab each window has on screen in this space and
     /// the tabs in `playing` (the speaker's audible set) stay, with the split or group they're in.
     func clearToday(_ sid: UUID? = nil, playing: Set<UUID>) {
-        guard let space = spaces[sid ?? focusedSpaceID] else { return }
+        archiveTabs(todayClearing(sid, playing: playing), reason: .clear)
+    }
+
+    /// Whether Clear on Today would archive anything now: the Tabs menu dims Clear Today when not
+    /// (#622). It reads Today's rows one at a time and stops at the first Clear would take.
+    func todayHasClearable(_ sid: UUID? = nil, playing: Set<UUID>) -> Bool {
+        guard let space = spaces[sid ?? focusedSpaceID] else { return false }
+        let selected = Set(prefs.windows.compactMap { $0.selectedTabPerSpace[space.id] })
+        let rows = (items[space.todayContainerID]?.children ?? []).lazy.compactMap { self.items[$0] }.map { r in
+            TodayClear.Row(id: r.id, tabs: r.isTab ? [r.id] : self.tabs(under: r.id).map(\.id))
+        }
+        return TodayClear.archivesAny(rows, selected: selected, playing: playing)
+    }
+
+    /// The tabs Clear on Today would archive now.
+    func todayClearing(_ sid: UUID? = nil, playing: Set<UUID>) -> [UUID] {
+        guard let space = spaces[sid ?? focusedSpaceID] else { return [] }
         let selected = Set(prefs.windows.compactMap { $0.selectedTabPerSpace[space.id] })
         let rows = children(of: space.todayContainerID).map { r in
             TodayClear.Row(id: r.id, tabs: r.isTab ? [r.id] : tabs(under: r.id).map(\.id))
         }
-        archiveTabs(TodayClear.archived(rows, selected: selected, playing: playing), reason: .clear)
+        return TodayClear.archived(rows, selected: selected, playing: playing)
     }
 
     /// Today tabs idle longer than the threshold are archived (Arc:
@@ -2791,7 +2853,7 @@ final class SidebarStore {
     func spaces(usingProfile id: UUID?) -> [Space] { orderedSpaces.filter { $0.profileID == id } }
 
     /// The Chromium folder a tab's pages load in: its space's profile, or nil for the
-    /// Default profile (and for incognito, which has its own off-the-record one).
+    /// Default profile. An incognito tab's pages load in that profile's off-the-record one (#620).
     func profilePath(item id: UUID) -> String? {
         if let l = profileList(ofItem: id) {
             return profile(l.profileID).map { AppPaths.chromiumCache.appendingPathComponent($0.directoryName, isDirectory: true).path }
@@ -2807,8 +2869,7 @@ final class SidebarStore {
     }
 
     func profilePath(space sid: UUID) -> String? {
-        guard !isIncognito(space: sid) else { return nil }
-        return profilePath(profile: spaces[sid]?.profileID)
+        profilePath(profile: spaces[sid]?.profileID)
     }
 
     /// A profile's Chromium folder, nil for Default (and for a profile that is gone).
@@ -2828,15 +2889,16 @@ final class SidebarStore {
         return spaceID(ofItem: id).flatMap(profileID(space:))
     }
 
-    /// The profile a space's pages load in (nil = Default, and for an incognito space).
+    /// The profile a space's pages load in (nil = Default). An incognito space's is the profile whose
+    /// off-the-record one it uses (#620).
     func profileID(space id: UUID) -> UUID? {
-        isIncognito(space: id) ? nil : profile(spaces[id]?.profileID)?.id
+        profile(spaces[id]?.profileID)?.id
     }
 
-    /// The Chromium profile folder ("Default" or "Profile <id>") a space's pages load in;
-    /// incognito spaces count as Default, whose off-the-record profile they use.
+    /// The Chromium profile folder ("Default" or "Profile <id>") a space's pages load in; an
+    /// incognito space's is the one whose off-the-record profile it uses (#620).
     func profileDirectoryName(space id: UUID) -> String {
-        guard !isIncognito(space: id), let p = profile(spaces[id]?.profileID) else { return "Default" }
+        guard let p = profile(spaces[id]?.profileID) else { return "Default" }
         return p.directoryName
     }
 
@@ -2933,9 +2995,11 @@ final class SidebarStore {
 
     // MARK: History and ranking signals
 
-    func recordVisit(url: String, title: String) {
+    /// A page loaded in `profile` (nil = Default): the command bar suggests it in that profile's spaces (#609).
+    func recordVisit(url: String, title: String, profile: UUID?) {
         guard url.hasPrefix("http") else { return }
         var e = history[url] ?? HistoryEntry(url: url, title: title, lastVisit: clock.now, visitCount: 0)
+        e.visited(in: profile)
         e.visitCount += 1
         e.lastVisit = clock.now
         if !title.isEmpty { e.title = title }

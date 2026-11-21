@@ -158,6 +158,8 @@ extern "C" int CraEngineMain(int argc, const char** argv);
 
 @interface CraBrowser ()
 - (void)adoptContents:(content::WebContents*)contents;
+/// The page's Boost colour matrix for its WebPreferences (#602), empty for none.
+- (std::string)boostColorMatrixForPrefs;
 - (void)contentsCreated:(content::WebContents*)contents;
 - (void)pageStartedNavigation:(content::NavigationHandle*)handle;
 - (void)pageFinishedNavigation:(content::NavigationHandle*)handle;
@@ -169,7 +171,6 @@ extern "C" int CraEngineMain(int argc, const char** argv);
 - (void)pageMediaSession:(CraMediaSessionState)state controllable:(BOOL)controllable;
 - (void)pageFocused;
 - (void)pageDestroyed;
-- (void)pageThemeColor;
 - (void)pageBackgroundColor;
 - (void)pageFavicon:(NSImage*)image url:(NSString*)url;
 - (void)pageFindResult;
@@ -293,6 +294,12 @@ CraBrowser* BrowserFor(content::WebContents* contents) {
   return it == PagesByContents().end() ? nil : it->second;
 }
 
+// The Boost colours of a page of Cra's, every colour it draws but its images (#602; cra_engine_hooks.h).
+std::string BoostColorMatrix(content::WebContents* contents) {
+  CraBrowser* page = BrowserFor(contents);
+  return page ? [page boostColorMatrixForPrefs] : std::string();
+}
+
 void Later(base::OnceClosure task) {
   base::SingleThreadTaskRunner::GetCurrentDefault()->PostTask(FROM_HERE, std::move(task));
 }
@@ -388,7 +395,6 @@ class PageObserver : public content::WebContentsObserver,
   void OnFindResultAvailable(content::WebContents* contents) override { [owner_ pageFindResult]; }
   void OnFindTabHelperDestroyed(find_in_page::FindTabHelper* helper) override { find_ = nullptr; }
 
-  void DidChangeThemeColor() override { [owner_ pageThemeColor]; }
   void DidOpenRequestedURL(content::WebContents* new_contents,
                            content::RenderFrameHost* source,
                            const GURL& url,
@@ -626,6 +632,8 @@ void NoteChromeWindowShown(NSWindow* window) {
 }
 
 // A Chrome window nobody sees never becomes key or main: keys would go to a window with nothing in it on screen.
+// Nor is it a row of the Window menu, which the Dock icon's menu lists too: it stays ordered in at alpha 0, titled
+// after its active page, and one browser window showed there twice (scenario dock-menu-windows).
 void NeverKeyOrMain(NSWindow* window) {
   if (!window) {
     return;
@@ -652,6 +660,7 @@ void NeverKeyOrMain(NSWindow* window) {
     }
   }
   [g_host_windows addObject:window];
+  window.excludedFromWindowsMenu = YES;
 }
 
 void MakeHostWindow(NSWindow* window) {
@@ -1537,6 +1546,7 @@ class StrayWindows : public BrowserCollectionObserver, public TabStripModelObser
       // Not a page of Cra's (an extension's background page, say): Chrome's own DevTools window.
       NSWindow* window = browser->GetWindow()->GetNativeWindow().GetNativeNSWindow();
       [g_host_windows removeObject:window];
+      window.excludedFromWindowsMenu = NO;
       window.sharingType = NSWindowSharingReadOnly;
       window.alphaValue = 1;
       window.ignoresMouseEvents = NO;
@@ -1929,6 +1939,7 @@ void RunReadyBlocks() {
   g_page_window_active = &PageWindowActive;
   g_exclusive_access_notice = &ExclusiveAccessNotice;
   g_block_request = &BlockRequest;
+  g_boost_color_matrix = &BoostColorMatrix;
   g_page_menu_built = &BuildArcMenu;
   g_page_menu_command = &PageMenuCommand;
   g_page_menu_show = &PageMenuShow;
@@ -2080,6 +2091,8 @@ bool HandleDebugMethod(content::WebContents* contents,
   NSString* _pendingURL;
   BOOL _waitingForPopup;
   BOOL _audioMuted;
+  // A Boost's colour matrix, 20 comma-separated numbers; empty for none (#602).
+  std::string _boostColorMatrix;
   // The app's find session (AskOnPage.FindRequest): every result Chrome reports is tagged with it. Nil
   // after -stopFinding:, so a late result of a stopped search reaches nobody.
   NSUUID* _findGeneration;
@@ -2164,7 +2177,9 @@ bool HandleDebugMethod(content::WebContents* contents,
   _delegate = delegate;
   _pendingHistory = url && !incognito && [history[@"history"] isKindOfClass:NSString.class] ? [history copy] : nil;
   _isIncognito = incognito;
-  _profilePath = incognito ? nil : [profilePath copy];
+  // An incognito page keeps its profile's folder: it loads in that profile's off-the-record one, as each
+  // Chrome profile has its own incognito (GitHub #620). Without one it is Default's, as before.
+  _profilePath = [profilePath copy];
   _container = [[CraPageContainerView alloc] initWithFrame:frame];
   _container.wantsLayer = YES;
   _container.autoresizesSubviews = YES;
@@ -2691,10 +2706,6 @@ static TabSharingInfoBarDelegate* ShareInsteadBar(content::WebContents* contents
   }
 }
 
-- (void)pageThemeColor {
-  [_delegate browser:self didReportThemeColor:Hex(_contents->GetThemeColor())];
-}
-
 - (void)pageBackgroundColor {
   if ([_delegate respondsToSelector:@selector(browser:didReportBackgroundColor:)]) {
     [_delegate browser:self didReportBackgroundColor:Hex(_contents->GetBackgroundColor())];
@@ -2837,6 +2848,23 @@ static TabSharingInfoBarDelegate* ShareInsteadBar(content::WebContents* contents
   }
   [self makeChromeActiveTab];
   _contents->Focus();
+}
+
+- (void)setBoostColorMatrix:(NSString*)matrix {
+  std::string value = base::SysNSStringToUTF8(matrix ?: @"");
+  if (value == _boostColorMatrix) {
+    return;
+  }
+  _boostColorMatrix = value;
+  // Chrome asks again (OverrideWebPreferences → g_boost_color_matrix) and the page repaints; a page made later
+  // gets it as it's made.
+  if (_contents) {
+    _contents->OnWebPreferencesChanged();
+  }
+}
+
+- (std::string)boostColorMatrixForPrefs {
+  return _boostColorMatrix;
 }
 
 - (void)setAudioMuted:(BOOL)muted {
@@ -3948,6 +3976,9 @@ views::View* PageHostBrowserView(BrowserWindowInterface* browser) {
 }
 + (NSInteger)websiteAppearance {
   return cra::WebsiteAppearance();
+}
++ (void)setWebsiteAppearanceChangeHandler:(void (^)(NSInteger))handler {
+  cra::SetWebsiteAppearanceHandler(handler);
 }
 + (NSString*)secureDNSMode {
   return g_quitting ? nil : cra::SecureDNSPreference("dns_over_https.mode");

@@ -17,6 +17,9 @@ final class BrowserViewController: UIViewController, SearchSheetDelegate, WebPag
     let pageContainer = PassthroughView()
     /// Darkens the page while it sits pushed back behind the search sheet.
     let pageDim = UIView()
+    /// The band behind the status bar over a page (updateStatusBand), and the colour it shows.
+    let statusBand = UIView()
+    private var statusBandFill: String?
     var pagePushedBack = false
     let dismissArea = UIControl()
     /// Over the home indicator's strip while scrolling has put the bar away: a tap there brings
@@ -40,7 +43,14 @@ final class BrowserViewController: UIViewController, SearchSheetDelegate, WebPag
     var swipeNeighbour: UIImageView?
     var swipeNeighbourStep = 0
     var tabArchivedBySwipe: UUID?
+    /// What the finger was on when the swipe across the page started (#627).
+    weak var pageSwipeTouchView: UIView?
     var barSwipeOpensRow = false
+    var barSwipePullsSearch = false
+    /// How far up the search sheet is being pulled out of the pill, while it is (#623).
+    var searchPull: CGFloat?
+    /// A pulled sheet let go: where it stays, and how open its field is, until the keyboard comes (#623).
+    var pulledSheetHold: (top: CGFloat, openness: CGFloat)?
     /// A drag up from the tab button: the tab it brings back (#537).
     var barSwipeTarget: MobileTab?
     // Voice search (BrowserGestures.swift).
@@ -86,6 +96,9 @@ final class BrowserViewController: UIViewController, SearchSheetDelegate, WebPag
         pageDim.alpha = 0
         pageDim.isUserInteractionEnabled = false
         pageContainer.addSubview(pageDim)
+        // Over the page, under nothing: pages, the reader and the loading views go in below pageDim.
+        statusBand.isUserInteractionEnabled = false
+        pageContainer.addSubview(statusBand)
         pageContainer.layer.cornerCurve = .continuous
         pageContainer.layer.maskedCorners = [.layerMinXMinYCorner, .layerMaxXMinYCorner]
 
@@ -198,7 +211,27 @@ final class BrowserViewController: UIViewController, SearchSheetDelegate, WebPag
         layoutChrome()
     }
 
-    override var preferredStatusBarStyle: UIStatusBarStyle { .default }
+    override var preferredStatusBarStyle: UIStatusBarStyle {
+        guard !statusBand.isHidden, let fill = statusBandFill else { return .default }
+        return MobileStatusBand.lightContent(fill: fill) ? .lightContent : .darkContent
+    }
+
+    /// The solid band behind the status bar over a page, in the page's colour, as in Arc Search (#657).
+    func updateStatusBand() {
+        let page = shownPage
+        let fill = page.flatMap { MobileStatusBand.fill(themeColor: Palette.hex($0.webView.themeColor, traits: traitCollection),
+                                                        underPage: Palette.hex($0.webView.underPageBackgroundColor, traits: traitCollection)) }
+        let shown = fill != nil && MobileStatusBand.shown(hasPage: page != nil, searching: isSearching, switching: switcher != nil)
+        statusBand.frame = CGRect(x: 0, y: 0, width: pageContainer.bounds.width, height: view.safeAreaInsets.top)
+        if let fill, let rgb = HexColor.components(fill) {
+            statusBand.backgroundColor = UIColor(red: rgb.r, green: rgb.g, blue: rgb.b, alpha: 1)
+        }
+        if statusBand.isHidden == shown || statusBandFill != fill {
+            statusBand.isHidden = !shown
+            statusBandFill = fill
+            setNeedsStatusBarAppearanceUpdate()
+        }
+    }
 
     // MARK: Layout
 
@@ -212,6 +245,7 @@ final class BrowserViewController: UIViewController, SearchSheetDelegate, WebPag
         switcher?.frame = bounds
         shownPage?.webView.frame = pageContainer.bounds
         pageDim.frame = pageContainer.bounds
+        updateStatusBand()
         let logoSide: CGFloat = 132
         logo.bounds = CGRect(x: 0, y: 0, width: logoSide, height: logoSide)
         logo.center = CGPoint(x: bounds.midX, y: bounds.height * 0.505)
@@ -238,7 +272,11 @@ final class BrowserViewController: UIViewController, SearchSheetDelegate, WebPag
         let keyboardUpForPage = keyboardHeight > safeBottom && !isSearching
         if (barHiddenByScroll || keyboardUpForPage) && !isSearching { barFrame.origin.y = bounds.height }
         bar.frame = barFrame
-        bar.controlsVisibility = isSearching ? 0 : 1
+        // Pulled out of the pill (#623), the sheet's top follows the finger and its field grows
+        // from the pill on the way up.
+        let pull = isSearching ? nil : searchPull
+        let pulled = pull.map { MobileSwipe.searchPullProgress(dragUp: $0) }
+        bar.controlsVisibility = isSearching ? 0 : 1 - (pulled ?? 0)
         barReveal.frame = MobileBottomBar.revealStrip(in: bounds.size, safeBottom: safeBottom)
         barReveal.isHidden = !barHiddenByScroll || isSearching || switcher != nil || shownPage == nil
         placeBlockerNotices()
@@ -247,10 +285,12 @@ final class BrowserViewController: UIViewController, SearchSheetDelegate, WebPag
         let keyboard = max(keyboardHeight, safeBottom)
         let safeTop = view.safeAreaInsets.top
         sheet.rowsInView = MobileSearchSheet.rowsInView(screenHeight: bounds.height, keyboardHeight: keyboard, safeTop: safeTop)
-        let top = isSearching ? MobileSearchSheet.top(screenHeight: bounds.height, keyboardHeight: keyboard, safeTop: safeTop) : barFrame.minY
+        let top = isSearching ? MobileSearchSheet.openingTop(screenHeight: bounds.height, keyboardHeight: keyboard, safeTop: safeTop,
+                                                             heldAt: pulledSheetHold?.top)
+            : barFrame.minY - max(0, pull ?? 0)
         sheet.frame = CGRect(x: 0, y: top, width: bounds.width, height: max(MobileSearchSheet.height(rows: sheet.rowsInView) + keyboard, bounds.height - top))
         sheet.collapsedFieldFrame = bar.pillFrame
-        sheet.openness = isSearching ? 1 : 0
+        sheet.openness = isSearching ? pulledSheetHold?.openness ?? 1 : pulled ?? 0
         dismissArea.frame = CGRect(x: 0, y: 0, width: bounds.width, height: max(0, top))
         logo.alpha = isSearching || store.selected != nil || switcher != nil ? 0 : 1
         layoutBrowseToggle(barTop: barFrame.minY)
@@ -278,7 +318,7 @@ final class BrowserViewController: UIViewController, SearchSheetDelegate, WebPag
     }
 
     func chromeSettled() {
-        guard !isSearching else { return }
+        guard !isSearching, searchPull == nil else { return }
         sheet.isHidden = true
         bar.pill.alpha = 1
     }
@@ -300,6 +340,7 @@ final class BrowserViewController: UIViewController, SearchSheetDelegate, WebPag
         guard event != .didHide || height != keyboardHeight else { return }
         keyboardHeight = height
         keyboardDroveLayout = true
+        pulledSheetHold = nil
         if duration > 0 {
             animateChrome(duration: duration, options: UIView.AnimationOptions(rawValue: curve << 16))
         } else {
@@ -332,31 +373,18 @@ final class BrowserViewController: UIViewController, SearchSheetDelegate, WebPag
 
     func setSearching(_ searching: Bool, incognito: Bool? = nil) {
         guard searching != isSearching else { return }
-        if searching {
-            dropBlockerNotices()
-            editsShownTab = false
-            if let incognito { incognitoSearch = incognito }
-            sheet.isIncognito = incognitoSearch
-            backdrop.isIncognito = incognitoSearch
-            sheet.text = ""
-            sheet.setRows([])
-            sheet.offersBrowseForMe = BrowseForMe.isOffered
-            sheet.setFavorites(favorites.value.shown().map { ($0, favicons.icon(for: $0.url)) })
-            updateRecentTabs()
-            SyncedSidebar.hasSpaces { [weak self] _ in
-                guard let self, self.isSearching, self.sheet.text.isEmpty else { return }
-                self.updateRecentTabs()
-            }
-            sheet.setStarters(MobileSuggestions.starterRows(favorites: favorites.value.sites.count,
-                                                            hasSearched: settings.value.hasSearched, incognito: incognitoSearch))
-            sheet.isHidden = false
-            bar.pill.alpha = 0
+        // A sheet pulled out of the pill is already laid out under the finger: it goes on from there.
+        let pulled = searchPull != nil
+        searchPull = nil
+        pulledSheetHold = searching && pulled ? (sheet.frame.minY, sheet.openness) : nil
+        if searching, !pulled {
+            prepareSearchSheet(incognito: incognito)
             // Starts from the pill: lay the closed state out before anything animates.
             UIView.performWithoutAnimation {
                 self.layoutChrome()
                 self.sheet.layoutIfNeeded()
             }
-        } else {
+        } else if !searching {
             suggestions.cancel()
             editsShownTab = false
         }
@@ -368,10 +396,44 @@ final class BrowserViewController: UIViewController, SearchSheetDelegate, WebPag
         } else {
             sheet.field.resignFirstResponder()
         }
-        // No software keyboard (a hardware one is attached): move the chrome ourselves.
+        // No software keyboard (a hardware one is attached): move the chrome ourselves. A pulled
+        // sheet waits a moment for the keyboard, whose animation takes it up (#623).
         if !keyboardDroveLayout {
-            animateChrome(duration: 0.35, options: .curveEaseInOut)
+            if pulledSheetHold != nil {
+                // The page behind sits back now; the sheet stays where it was let go.
+                animateChrome(duration: 0.35, options: .curveEaseInOut)
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.4) { [weak self] in
+                    guard let self, self.isSearching, self.pulledSheetHold != nil else { return }
+                    self.pulledSheetHold = nil
+                    self.animateChrome(duration: 0.35, options: .curveEaseInOut)
+                }
+            } else {
+                animateChrome(duration: 0.35, options: .curveEaseInOut)
+            }
         }
+    }
+
+    /// Fills the sheet for a new search and puts it in place of the pill, still closed.
+    func prepareSearchSheet(incognito: Bool? = nil) {
+        dropBlockerNotices()
+        editsShownTab = false
+        if let incognito { incognitoSearch = incognito }
+        sheet.isIncognito = incognitoSearch
+        backdrop.isIncognito = incognitoSearch
+        sheet.text = ""
+        sheet.setRows([])
+        sheet.offersBrowseForMe = BrowseForMe.isOffered
+        sheet.setFavorites(favorites.value.shown().map { ($0, favicons.icon(for: $0.url)) })
+        updateRecentTabs()
+        SyncedSidebar.hasSpaces { [weak self] _ in
+            guard let self, self.isSearching else { return }
+            if self.sheet.text.isEmpty { self.updateRecentTabs() }
+            else { self.searchSheet(self.sheet, didChangeText: self.sheet.text) }
+        }
+        sheet.setStarters(MobileSuggestions.starterRows(favorites: favorites.value.sites.count,
+                                                        hasSearched: settings.value.hasSearched, incognito: incognitoSearch))
+        sheet.isHidden = false
+        bar.pill.alpha = 0
     }
 
     private func updateRecentTabs() {
@@ -386,8 +448,8 @@ final class BrowserViewController: UIViewController, SearchSheetDelegate, WebPag
 
     /// A Mac tab's icon, asked of its site, arrived while the recent tabs show.
     @objc private func faviconsChanged() {
-        guard isSearching, sheet.text.isEmpty else { return }
-        updateRecentTabs()
+        guard isSearching else { return }
+        if sheet.text.isEmpty { updateRecentTabs() } else { sheet.refreshRows() }
     }
 
     func searchSheet(_ sheet: SearchSheet, didChangeText text: String) {
@@ -395,11 +457,19 @@ final class BrowserViewController: UIViewController, SearchSheetDelegate, WebPag
         let engine = settings.value.search
         // Incognito keeps what is typed on the phone until Go, and leaves the phone's own pages out.
         let sites = incognitoSearch ? [] : knownSites()
-        sheet.setRows(MobileSuggestions.rows(typed: text, completions: [], sites: sites, limit: MobileSearchSheet.listedRows))
+        showSuggestions(typed: text, completions: [], sites: sites)
         guard !incognitoSearch else { return }
         suggestions.completions(for: text, engine: engine) { [weak self, weak sheet] found in
             guard let self, let sheet, self.isSearching, sheet.text == text else { return }
-            sheet.setRows(MobileSuggestions.rows(typed: text, completions: found, sites: sites, limit: MobileSearchSheet.listedRows))
+            self.showSuggestions(typed: text, completions: found, sites: self.incognitoSearch ? [] : self.knownSites())
+        }
+    }
+
+    private func showSuggestions(typed: String, completions: [String], sites: [MobileSuggestions.Site]) {
+        let rows = MobileSuggestions.rows(typed: typed, completions: completions, sites: sites, limit: MobileSearchSheet.listedRows)
+        sheet.setRows(rows)
+        for row in rows where row.place != nil {
+            if case .site(let url) = row.kind, favicons.icon(for: url) == nil { favicons.fetchFromHomePage(for: url) }
         }
     }
 
@@ -408,7 +478,9 @@ final class BrowserViewController: UIViewController, SearchSheetDelegate, WebPag
     private func knownSites() -> [MobileSuggestions.Site] {
         let favoriteSites = favorites.value.sites.map { MobileSuggestions.Site(title: $0.title, url: $0.url) }
         let tabs = (store.rowTabs + store.archived).sorted { $0.lastActive > $1.lastActive }
-        return favoriteSites + tabs.map { MobileSuggestions.Site(title: $0.displayTitle, url: $0.url) }
+        let mac: [MobileSuggestions.Site]
+        if case .spaces(let document) = SyncedSidebar.sheet.opening { mac = MobileSuggestions.macSites(in: document) } else { mac = [] }
+        return favoriteSites + tabs.map { MobileSuggestions.Site(title: $0.displayTitle, url: $0.url) } + mac
     }
 
     /// Browse for Me is the search engine and this device can run it.
@@ -438,7 +510,7 @@ final class BrowserViewController: UIViewController, SearchSheetDelegate, WebPag
     func searchSheet(_ sheet: SearchSheet, didPickRecentTab row: MobileRecentTabs.Row) {
         switch row.source {
         case .phone(let id):
-            store.select(id)
+            store.bringToFront(id)
             guard let tab = store.selected else { return }
             show(tab)
             setSearching(false)
@@ -485,8 +557,7 @@ final class BrowserViewController: UIViewController, SearchSheetDelegate, WebPag
             searchSheet(sheet, didChangeText: text)
         } else {
             // An address is not sent to the engine for suggestions until it is changed.
-            sheet.setRows(MobileSuggestions.rows(typed: text, completions: [], sites: incognitoSearch ? [] : knownSites(),
-                                                 limit: MobileSearchSheet.listedRows))
+            showSuggestions(typed: text, completions: [], sites: incognitoSearch ? [] : knownSites())
         }
         DispatchQueue.main.async { [weak self] in self?.sheet.field.selectAll(nil) }
     }
@@ -549,6 +620,10 @@ final class BrowserViewController: UIViewController, SearchSheetDelegate, WebPag
         if page.webView.url == nil, !page.isBrowsing, !page.webKitOwnsInitialNavigation {
             if let query = MobileBrowseForMe.query(fromTabAddress: tab.url) {
                 browse(for: query, in: page)
+            } else if let history = store.history(for: tab) {
+                // Where the tab was, scrolled as it was, with its back and forward list (#656).
+                page.webView.interactionState = history.state
+                if page.webView.backForwardList.currentItem == nil { page.load(tab.url) }
             } else {
                 page.load(tab.url)
             }
@@ -639,7 +714,7 @@ final class BrowserViewController: UIViewController, SearchSheetDelegate, WebPag
     }
 
     func tabSwitcher(_ switcher: TabSwitcherView, didSelect id: UUID) {
-        store.select(id)
+        store.bringToFront(id)
         guard let tab = store.selected else { return }
         show(tab)
         switcher.expandedID = id
@@ -1087,6 +1162,7 @@ final class BrowserViewController: UIViewController, SearchSheetDelegate, WebPag
 
     func webPageDidChange(_ page: WebPage) {
         if page === shownPage {
+            updateStatusBand()
             refreshMenu()
             // Reader belongs to the page it was opened on.
             if page.isLoading { closeReader() }

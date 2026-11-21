@@ -42,6 +42,9 @@ final class SidebarUIState {
     var canGoBack = false
     var canGoForward = false
     var isLoading = false
+    /// The Peek on screen over this window, if any: with the address in the sidebar the field and its
+    /// ← → ↻ stand for it (PeekAddress, GitHub #648).
+    var peekPage: PeekAddress.Page?
     var isCompact = false
     /// The window is in macOS fullscreen (no traffic lights), not a page's element fullscreen.
     var windowFullscreen = false
@@ -214,6 +217,8 @@ enum SplitDropTarget: Equatable {
 @MainActor
 final class SidebarActions {
     var openCommandBar: (CommandBarMode) -> Void = { _ in }
+    /// A click on the sidebar's address: Arc's panel hanging from it (#663).
+    var openAddressPanel: (CommandBarMode) -> Void = { _ in }
     var closeTab: (UUID) -> Void = { _ in }
     /// A tab dragged out of every Cra window and let go there (screen point): Arc opens it in a
     /// Blank Window where it was dropped (GitHub #219).

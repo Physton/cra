@@ -113,11 +113,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
         CaptureOverlay.easels = { EaselFiles.all().map { CaptureMenuLayout.Destination(id: $0.id, title: $0.title) } }
         EaselBrowser.registerServices(self)
         // Arc's Boosts: each page on a boosted site gets its boosts; an edit shows at once.
-        BrowserManager.boostFor = { [store] url in
+        BrowserManager.boostFor = { [store] url, engineTints in
             guard store.settings.boostsEnabled else { return nil }
             let boosts = Boost.applying(to: url, from: BoostStore.shared.boosts)
             guard !boosts.isEmpty else { return nil }
-            return (boosts.map(\.stylesheet).joined(separator: "\n"), boosts.map(\.js).filter { !$0.isEmpty }.joined(separator: ";\n"))
+            // One tint, as the stylesheet's filters were: the last boost's wins.
+            return (boosts.map { $0.stylesheet(engineTints: engineTints) }.joined(separator: "\n"),
+                    boosts.map(\.js).filter { !$0.isEmpty }.joined(separator: ";\n"),
+                    boosts.compactMap(\.tintMatrixString).last)
         }
         BoostStore.changed = { [weak self] host in for m in self?.mainWindows ?? [] { m.browsers.reapplyBoosts(host: host) } }
         mainWindows = store.prefs.windows.map { MainWindowController(app: self, session: $0) }
@@ -278,6 +281,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
         observeChanges(of: { [store] in store.settings.websiteAppearance }) { appearance in
             CraCEFRuntime.setWebsiteAppearance(appearance.chromiumMode)
             NSApp.appearance = appearance.forcesDark.flatMap { NSAppearance(named: $0 ? .darkAqua : .aqua) }
+        }
+        // Chromium's Mode in chrome://settings/appearance is the same setting, saved as Cra's so the
+        // next launch keeps it (#630).
+        CraCEFRuntime.setWebsiteAppearanceChangeHandler { [store] mode in
+            guard let appearance = WebsiteAppearance(chromiumMode: mode),
+                  store.settings.websiteAppearance != appearance else { return }
+            CraLog.note("website appearance from Chromium settings: \(appearance.rawValue)")
+            store.settings.websiteAppearance = appearance
         }
         observeChanges(of: { [store] in store.settings.soundEffects }) { CaptureSound.enabled = $0 }
         observeLinkMenu()
@@ -897,7 +908,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
             sourceFullScreen: current.map { $0.1.styleMask.contains(.fullScreen) && store.window($0.0.windowID).fullScreen } ?? false,
             screen: (current?.1.screen ?? NSScreen.main)?.visibleFrame, defaultSize: MainWindowController.defaultSize)
         let frame = placement.frame.map(NSStringFromRect)
-        let session = incognito ? store.addIncognitoWindow(frame: frame)
+        // Incognito from a space goes in that space's profile's off-the-record one, as in Chrome (#620).
+        let fromSpace = main.map { $0.focusedSpaceID } ?? store.focusedSpaceID(window: store.lastNormalWindowID)
+        let session = incognito ? store.addIncognitoWindow(frame: frame, profileID: store.profileID(space: fromSpace))
             : blank ? store.addBlankWindow(frame: frame)
             : store.addWindow(spaceID: store.focusedSpaceID(window: store.lastNormalWindowID), frame: frame)
         if placement.opensFullScreen { store.updateWindow(session.id) { $0.fullScreen = true } }
@@ -1043,14 +1056,20 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
     @discardableResult
     func openLittleWindow(url: String, activate: Bool = true, opener: CraBrowser? = nil, space: UUID? = nil,
                           fromOtherApp: Bool = false) -> LittleWindowController {
+        // The browser windows stay where they were (#607): for a link, where they were before Cra came forward for it.
+        // They go back at once, before the Little Window is made, and again as it comes up.
+        var behind = BrowserWindowsBehind.none
+        if activate {
+            let before = stackBeforeActivation.flatMap { fromOtherApp && NSApp.isActive
+                && store.clock.now.timeIntervalSince($0.at) <= FrontmostAppHistory.linkGrace ? $0.stack : nil }
+            behind = BrowserWindowsBehind(mainWindows.compactMap(\.window), stack: before ?? StackedWindow.onScreen())
+            behind.putBack(clickedIfKey: false)
+        }
         let w = makeLittleWindow(url: url, opener: opener, space: space)
         // Opened over another app (a link from it, the shortcut pressed in it): it goes back there (#430).
         if activate {
             w.focusReturn = LittleWindowReturn(app: frontmostApps.returnApp(at: store.clock.now))
-            // The browser windows stay where they were (#607): for a link, where they were before Cra came forward for it.
-            let before = stackBeforeActivation.flatMap { fromOtherApp && NSApp.isActive
-                && store.clock.now.timeIntervalSince($0.at) <= FrontmostAppHistory.linkGrace ? $0.stack : nil }
-            w.noteBrowserWindows(before ?? StackedWindow.onScreen())
+            w.browsersBehind = behind
             w.show()
         } else {
             w.orderFrontInBackground()
@@ -1224,6 +1243,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
             }
             // httpsOnly=1|0: Settings ▸ Privacy's HTTPS-only switch, flipped while pages are open: Chromium takes the
             // change at once (#36: it crashed doing so once onboarding ended).
+            // chromePref=<name>: the Default profile's Chrome pref as Chromium holds it now, as JSON (#625).
+            if let name = dict["chromePref"] {
+                CraLog.note("chrome pref \(name): " + (CraCEFRuntime.preference(name, forProfile: nil) ?? "none"))
+                return
+            }
             if let v = dict["httpsOnly"] {
                 store.settings.httpsOnly = v == "1"
                 CraLog.note("https only: \(store.settings.httpsOnly ? "on" : "off")")
@@ -1269,6 +1293,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
             }
             if let label = dict["switcherWindows"] {
                 CraLog.note(SwitcherWindows.readout(label, main: main.window, little: littleWindows.compactMap(\.window))); return
+            }
+            // windowsMenu=<label>: the Window menu's window rows, which the Dock icon's menu lists too.
+            if let label = dict["windowsMenu"] {
+                CraLog.note(WindowsMenuRows.readout(label, main: main.window, little: littleWindows.compactMap(\.window))); return
             }
             if let label = dict["windowManagers"] {
                 CraLog.note(WindowManagers.readout(label, main: main.window, little: littleWindows.compactMap(\.window))); return
@@ -1546,6 +1574,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
             if dict["easelDraw"] != nil, let canvas = (main.currentBrowser as? EaselBrowser)?.canvasView {
                 canvas.sheetView.debugDraw(); return
             }
+            // easelCanvas=<x>,<y>|-: the open easel scrolled to a canvas point; cra.log says its zoom, view and extent (#580).
+            if let target = dict["easelCanvas"], let canvas = (main.currentBrowser as? EaselBrowser)?.canvasView {
+                canvas.debugCanvas(target); return
+            }
+            // easelTextColor=<shade>: the open easel's first text (one is added if there is none) picked and given
+            // that colour from the picker; cra.log says whether the picker showed over it and the text's ink (#658).
+            if let name = dict["easelTextColor"], let canvas = (main.currentBrowser as? EaselBrowser)?.canvasView {
+                CraLog.note("easel text color \(name): " + canvas.sheetView.debugTextColor(name)); return
+            }
             // easelPick=<n>: the open easel's n-th item (from 0) picked; cra.log says what shows over it and its menu.
             if let n = dict["easelPick"].flatMap(Int.init), let canvas = (main.currentBrowser as? EaselBrowser)?.canvasView {
                 canvas.debugPick(n); return
@@ -1773,12 +1810,34 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
             // littleKey=<n>: the nth Little Window (oldest first) picked as Mission Control picks one (#581);
             // littleOrder=<label>: Cra's browser and Little Windows, front to back, as the window server has them.
             if let n = dict["littleKey"].flatMap(Int.init), littleWindows.indices.contains(n) { littleWindows[n].debugPick(); return }
+            // littleFocus=<label> (#646, #641): whether Cra is the active app, which Little Window (oldest first) has
+            // the keys, and how many other apps' windows are over the newest one.
+            if let label = dict["littleFocus"] {
+                var key = NSApp.keyWindow
+                while let parent = key?.parent { key = parent }
+                let lw = littleWindows.filter { !$0.isPeek }
+                let i = lw.firstIndex { $0.window === key }
+                let info = CGWindowListCopyWindowInfo([.optionOnScreenOnly], kCGNullWindowID) as? [[String: Any]] ?? []
+                let over = lw.last?.window.map { String(LittleWindowRaise.othersOver($0.windowNumber, in: info)) } ?? "-"
+                CraLog.note("little focus \(label): active=\(NSApp.isActive ? 1 : 0) key=\(i.map { "little\($0)" } ?? "none") over=\(over) windows=\(lw.count)")
+                return
+            }
             if let label = dict["littleOrder"] {
                 var names: [Int: String] = [:]
                 for (i, m) in mainWindows.enumerated() { if let w = m.window { names[w.windowNumber] = "main\(i)" } }
                 for (i, l) in littleWindows.enumerated() where !l.isPeek { if let w = l.window { names[w.windowNumber] = "little\(i)" } }
                 let order = (NSWindow.windowNumbers(options: []) ?? []).compactMap { names[$0.intValue] }
                 CraLog.note("little order \(label): \(order.joined(separator: " "))")
+                return
+            }
+            // appActivated=1: AppKit's didBecomeActive, as when Cra comes forward (Mission Control's pick of a Little
+            // Window, #581); a background test copy is refused the real thing.
+            if dict["appActivated"] != nil { NotificationCenter.default.post(name: NSApplication.didBecomeActiveNotification, object: NSApp); return }
+            // littleActivation=<label>: whether the newest Little Window is a non-activating panel (its style and AppKit's
+            // own flag, which the WindowServer goes by), and the kind of Space it is on (#581).
+            if let label = dict["littleActivation"], let w = littleWindows.last(where: { !$0.isPeek })?.window {
+                let prevents = (w as? LittleWindow)?.preventsActivation.map { $0 ? "1" : "0" } ?? "?"
+                CraLog.note("little activation \(label): nonactivating=\(w.styleMask.contains(.nonactivatingPanel) ? 1 : 0) prevents=\(prevents) space=\(WindowSpaces.space(of: w))")
                 return
             }
             // littleRow=<text>&typed=<text>: the newest Little Window's ⌘L bar picks the row for that page (#599).
@@ -1982,10 +2041,37 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
                     let space = m.focusedSpace
                     let drawn = m.window?.contentView.flatMap(sidebar(in:)).map { side($0.palette.isDark) } ?? "-"
                     // material: the one-colour sidebar's material, Arc's light or dark one (#455); "-" for other themes.
-                    let material = m.shell.solidBackdrop ? side(!m.shell.solidLightMaterial) : "-"
-                    NSLog("Cra theme shown %@: space=%@ follows=%d theme=%@ shell=%@ sidebar=%@ library=%@ material=%@", label, space.title, space.theme.followsSystem ? 1 : 0,
-                          side(space.theme.shown.isDark), side(m.shell.isDarkTheme), drawn, m.sidebarUI.libraryPage.map { "\($0)" } ?? "-", material)
+                    let material = m.shell.solidBackdrop ? (m.shell.solidDarkGradient && !m.shell.solidLightMaterial ? "dark-gradient" : side(!m.shell.solidLightMaterial)) : "-"
+                    // seeThrough: the window shows the blurred desktop under the sidebar, through the material
+                    // (dark vibrant) or the backdrop layer (light vibrant, one colour), not an opaque fill (#643).
+                    NSLog("Cra theme shown %@: space=%@ follows=%d theme=%@ shell=%@ sidebar=%@ library=%@ material=%@ seeThrough=%d vibrant=%d intensity=%.2f",
+                          label, space.title, space.theme.followsSystem ? 1 : 0,
+                          side(space.theme.shown.isDark), side(m.shell.isDarkTheme), drawn, m.sidebarUI.libraryPage.map { "\($0)" } ?? "-", material,
+                          m.window?.isOpaque == false && !(m.shell.vibrancy.isHidden && m.shell.backdropHost.isHidden) ? 1 : 0,
+                          space.theme.shown.vibrant ? 1 : 0, space.theme.shown.intensity)
                 }
+                return
+            }
+            // commandBarPick=<text>: the browser window's open bar commits its first row whose address holds
+            // <text>, as ↩ on that row does (#645); logs the row's kind.
+            if let text = dict["commandBarPick"] {
+                guard let row = main.commandBar.result.items.first(where: { $0.url?.contains(text) == true }) else {
+                    CraLog.note("command bar pick \(text): none in \(main.commandBar.result.items.count) rows"); return
+                }
+                if case .switchToTab = row.kind { CraLog.note("command bar pick \(text): tab") } else { CraLog.note("command bar pick \(text): other") }
+                main.commandBar.commit(row)
+                return
+            }
+            // libraryMore=<label> (#649): the Library's first download row hovered, its ••• and menu.
+            if let label = dict["libraryMore"] {
+                CraLog.note("library more \(label): " + ((main.shell.sidebarHost as? SidebarView)?.debugLibraryDownloadMore ?? "no sidebar"))
+                return
+            }
+            // libraryShown=<label> (#649): the Library's page on screen, or "closed".
+            // tabIcon=picker|emoji:<e>|symbol:<name>|none (#640): Change Icon… on the selected tab, see testTabIcon.
+            if let step = dict["tabIcon"] { main.testTabIcon(step); return }
+            if let label = dict["libraryShown"] {
+                CraLog.note("library shown \(label): \(main.sidebarUI.libraryPage?.rawValue ?? "closed")")
                 return
             }
             // commandBarRows=<label>: the open command bar's rows, top to bottom, each as kind:address
@@ -2078,7 +2164,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
             // (hidden rows left out), "|" between rows and "──" for a separator: Arc's File menu (#279).
             // marks=1 also puts ✓ before a checked row and " (off)" after a dimmed one (#333);
             // icons=1 puts [icon] before a row with an image; tips=1 puts [tip] before one whose
-            // full title is available as a tooltip (#471).
+            // full title is available as a tooltip (#471). hidden=1 lists the hidden rows too, with
+            // " (hidden)" after each, or " (hidden, keys)" when it still takes its shortcut (#622).
             // spacesMenuChange=add|moveLastFirst|renameFirst|deleteFirst mutates the temporary scenario
             // store, so reopening this lazy menu proves it follows live Space changes (#471).
             if let change = dict["spacesMenuChange"] {
@@ -2118,13 +2205,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
                 let marks = dict["marks"] == "1"
                 let icons = dict["icons"] == "1"
                 let tips = dict["tips"] == "1"
-                let rows: [String] = menu?.items.filter { !$0.isHidden }.map { item -> String in
+                let withHidden = dict["hidden"] == "1"
+                let rows: [String] = menu?.items.filter { withHidden || !$0.isHidden }.map { item -> String in
                     if item.isSeparatorItem { return "──" }
                     let mark = marks && item.state == .on ? "✓" : ""
                     let icon = icons && item.image != nil ? "[icon]" : ""
                     let tip = tips && item.toolTip != nil ? "[tip]" : ""
                     let disabled = marks && !item.isEnabled ? " (off)" : ""
-                    return mark + icon + tip + item.title + disabled
+                    let hidden = item.isHidden ? (item.allowsKeyEquivalentWhenHidden ? " (hidden, keys)" : " (hidden)") : ""
+                    return mark + icon + tip + item.title + disabled + hidden
                 } ?? []
                 CraLog.note("menu rows \(dict["label"] ?? title): \(rows.joined(separator: "|"))")
                 return
@@ -2239,6 +2328,24 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
                 let panes = selected.map { store.paneTabIDs(for: $0.id) } ?? []
                 let urls = panes.count > 1 ? panes.compactMap { store.item($0)?.tab?.url }.joined(separator: " | ") : "none"
                 CraLog.note("split \(label): panes=\(urls) selected=\(selected?.tab?.url ?? "-") downloads=\(DownloadHistory.shared.live.count + DownloadHistory.shared.entries.count)")
+                return
+            }
+            // paneReloadMenu=<label>&pane=<n>: a right-click on pane n's ↻ (pointer over its bar). Logs the
+            // menu's rows, then, once the window has caught up, the focused pane and the pane whose page the
+            // menu's commands reach (BrowserManager.visibleRuntime).
+            if let label = dict["paneReloadMenu"], let n = dict["pane"].flatMap({ Int($0) }) {
+                let cards = main.shell.paneCards
+                guard cards.indices.contains(n), let bar = cards[n].toolbarHost as? PaneToolbarView else {
+                    CraLog.note("pane reload menu \(label): no pane \(n)"); return
+                }
+                let rows = bar.debugRightClickReload()?.items.map { $0.isSeparatorItem ? "-" : $0.title }
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) { [weak main] in
+                    guard let main else { return }
+                    let cards = main.shell.paneCards
+                    let focused = cards.firstIndex { $0.tabID == main.selectedTab?.id }.map(String.init) ?? "-"
+                    let page = cards.firstIndex { $0.tabID == main.browsers.visibleTabID }.map(String.init) ?? "-"
+                    CraLog.note("pane reload menu \(label): menu=\(rows?.joined(separator: " | ") ?? "none") focused=\(focused) page=\(page)")
+                }
                 return
             }
             // paneLengths=<label>: each pane card's length along the split's axis in pane order, the
@@ -2490,8 +2597,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
                 }
                 return
             }
+            // pasteAndGo=<text>: ⌥⌘V with that text in place of the clipboard, which a test copy shares with the Mac (#610).
+            if let text = dict["pasteAndGo"] { pasteAndGo(clipboard: text, in: main); return }
+            // setPasteboard=<text>: what ⌥⌘V reads next, on the CRA_TEST_PASTEBOARD board only (#610).
+            if let text = dict["setPasteboard"], ProcessInfo.processInfo.environment["CRA_TEST_PASTEBOARD"] != nil {
+                Self.pasteboard.clearContents()
+                Self.pasteboard.setString(text, forType: .string)
+                return
+            }
             // themeEditor=1 opens it; themeEditor=intensity:<0…1> or noise:<0…1> moves its slider or
-            // dial as a drag would, and logs how many ticks that played.
+            // dial as a drag would, and logs how many ticks that played; swatch:<page><index>, add:1 and
+            // remove:1 press a swatch, + or −, and log "theme editor pad <n>: wheel=… key=…" (#632).
             if let step = dict["themeEditor"] {
                 let parts = step.split(separator: ":").map(String.init)
                 guard parts.count == 2, let v = Double(parts[1]) else { main.showSpaceStyleEditor(space: store.focusedSpace); return }
@@ -2546,6 +2662,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
             if let name = dict["urlFieldPress"] { main.debugURLFieldPress(name); return }
             // The URL field edited in place (#344): a click on it, then typing and Return or Escape.
             if let step = dict["urlFieldEdit"] { main.debugURLFieldEdit(step); return }
+            // The sidebar header's address row (#648): "sidebar address <label>: url=… back=… forward=…",
+            // and a press on its back, forward or reload.
+            if let label = dict["sidebarAddress"] {
+                CraLog.note("sidebar address \(label): " + ((main.shell.sidebarHost as? SidebarView)?.debugAddressRow ?? "none"))
+                return
+            }
+            if let key = dict["sidebarAddressPress"] {
+                let pressed = (main.shell.sidebarHost as? SidebarView)?.debugPressAddressRow(key) == true
+                CraLog.note("sidebar address press \(key): \(pressed ? "pressed" : "not pressed")")
+                return
+            }
             if let step = dict["commandBarNotice"] { main.debugCommandBarNotice(step); return }
             if let step = dict["commandBarScope"] { main.debugCommandBarScope(step); return }
             // Arc's translate UI (#310): what shows, and a press on its parts.
@@ -2595,6 +2722,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
             // floatingSidebar=1 out, =0 away, =hold out and kept there whatever the pointer does (#424).
             // =release lets the pointer decide again without sending it away; =state:<step> logs it (#531).
             if let f = dict["floatingSidebar"], f.hasPrefix("state") { main.debugFloatingSidebarState(String(f.dropFirst(6))); return }
+            // floatingSidebar=still<label> (#635): whether the edge strip waits for the pointer to move.
+            if dict["floatingSidebar"] == "stillreset" { main.floatingSidebar?.debugPointerMoved(); return }
+            if let f = dict["floatingSidebar"], f.hasPrefix("still") {
+                CraLog.note("floating sidebar \(f): waits=\(main.floatingSidebar?.stillPointer == nil ? 0 : 1)")
+                return
+            }
             if dict["floatingSidebar"] == "release" { main.floatingSidebar?.heldOut = false; return }
             // extensionPopup=<step>: whether an extension's popup is up and where it hangs (#531).
             if let step = dict["extensionPopup"] { main.debugExtensionPopup(step); return }
@@ -2629,6 +2762,21 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
                     RunLoop.main.perform(inModes: [.eventTracking, .default]) { menu.cancelTrackingWithoutAnimation() }
                 }
                 NSLog("Cra menu shown: waiting")
+                return
+            }
+            // pagePixel=<label>&x=<css px>&y=<css px>: the current page's colour there as drawn, a one-pixel
+            // DevTools capture, logged as sRGB r/g/b (boost-tint, #602).
+            if let label = dict["pagePixel"], let x = dict["x"].flatMap(Double.init), let y = dict["y"].flatMap(Double.init) {
+                let params = "{\"format\":\"png\",\"clip\":{\"x\":\(x),\"y\":\(y),\"width\":1,\"height\":1,\"scale\":1}}"
+                main.currentBrowser?.sendDevToolsMethod("Page.captureScreenshot", params: params) { result, error in
+                    guard let json = result?.data(using: .utf8),
+                          let object = try? JSONSerialization.jsonObject(with: json) as? [String: Any],
+                          let base64 = object["data"] as? String, let png = Data(base64Encoded: base64),
+                          let pixel = NSBitmapImageRep(data: png)?.converting(to: .sRGB, renderingIntent: .default)?.colorAt(x: 0, y: 0)
+                    else { CraLog.note("Cra page pixel \(label): none \(error ?? "")"); return }
+                    func byte(_ v: CGFloat) -> Int { Int((v * 255).rounded()) }
+                    CraLog.note("Cra page pixel \(label): \(byte(pixel.redComponent))/\(byte(pixel.greenComponent))/\(byte(pixel.blueComponent))")
+                }
                 return
             }
             if let method = dict["cdp"] {
@@ -2845,6 +2993,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
                 main.testDropLink(url, name: dict["name"], row: dict["before"] ?? dict["onto"], onto: dict["onto"] != nil)
                 return
             }
+            // dropFile=<path>: that file let go in the middle of the shown page, as from the Finder (#593).
+            if let path = dict["dropFile"], let container = main.currentBrowser?.containerView {
+                DebugFileDrop.drop(path, on: container)
+                return
+            }
             // dropSplit=<text>[&link=1][&name=<link text>]&x=<0…1>&y=<0…1>: the tab whose URL holds the
             // text (or a page's link to it) let go over the panes, at that fraction from their top left (#419).
             if let text = dict["dropSplit"] {
@@ -2937,6 +3090,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
     func validateMenuItem(_ item: NSMenuItem) -> Bool {
         if item.action == #selector(pasteAsPlainText(_:)) { return pageTakingPasteAndMatchStyle != nil }
         if let id = item.representedObject as? String, let title = flippingTitle(id), item.title != title { item.title = title }
+        // The menu bar's Tabs rows can act only when there is something to act on (CraCore TabsMenu, #622).
+        if let id = item.representedObject as? String, item.menu === tabsMenu, let state = tabsMenuState(id) {
+            if let title = state.title, item.title != title { item.title = title }
+            return state.enabled
+        }
         switch item.representedObject as? String {
         case "collapsePinned": return !main.isStandalone
         // A Little Window in front answers for itself (#333).
@@ -3041,11 +3199,19 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
                 return nil
             }
             guard let self, event.modifierFlags.intersection([.command, .control]).isEmpty == false,
-                  let window = event.window, window.windowController is MainWindowController || window === self.main.window else { return event }
-            if self.undoClosedTab(event) { return nil }
-            guard let action = self.bindings.action(for: event) else { return event }
-            // Let the menu bar take it first (normal path); only act when it cannot.
-            if NSApp.mainMenu?.performKeyEquivalent(with: event) == true { return nil }
+                  let window = event.window else { return event }
+            // The command bar's own panel keeps its keys (its field's ⌘A, ⌘Z…) but ⌘W, which goes to the
+            // bar's window: in a window with no tab the File menu hides Close Tab and the panel has no close
+            // button of its own, so ⌘W went nowhere (#644).
+            let fromBar = window === self.main?.openCommandPanel
+            guard window.windowController is MainWindowController || window === self.main.window || fromBar else { return event }
+            if !fromBar, self.undoClosedTab(event) { return nil }
+            guard let action = self.bindings.action(for: event), !fromBar || action.id == "closeTab" else { return event }
+            // Let the menu bar take it first (normal path); only act when it cannot. A row the menu hides
+            // still matches its key and runs nothing: Close Tab with no tab selected, where ⌘W is the
+            // window's (FileMenu.shows, #644).
+            let rowHidden = !FileMenu.shows(action.id, tabSelected: self.store.selectedTabID != nil)
+            if !rowHidden, NSApp.mainMenu?.performKeyEquivalent(with: event) == true { return nil }
             self.perform(action.id)
             return nil
         }
@@ -3126,10 +3292,34 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
         return nil
     }
 
+    /// The clipboard ⌥⌘V reads: the Mac's, or with CRA_TEST_PASTEBOARD a named one of the test copy's own,
+    /// so a scenario never touches what the user copied (cra://debug?setPasteboard=).
+    static let pasteboard: NSPasteboard = ProcessInfo.processInfo.environment["CRA_TEST_PASTEBOARD"]
+        .map { NSPasteboard(name: NSPasteboard.Name($0)) } ?? .general
+
+    /// ⌥⌘V: the clipboard as a new tab, an address or a search, or a paste where you type (#610).
+    private func pasteAndGo(clipboard: String?, in main: MainWindowController) {
+        // The key window's field, or with none (Cra in the background) the shown page's.
+        let window = NSApp.keyWindow ?? main.currentBrowser?.hostWindow ?? main.window
+        switch PasteAndGo.outcome(typing: textFieldHasKey(in: window), clipboard: clipboard) {
+        case .paste:
+            CraLog.note("paste and go: pasted into the field")
+            NSApp.sendAction(#selector(NSText.paste(_:)), to: nil, from: nil)
+        case .open(let text):
+            CraLog.note("paste and go: \(SuggestionEngine.looksLikeURL(text) ? "address" : "search")")
+            main.sidebarActions.openTyped(text)
+        case .nothing:
+            CraLog.note("paste and go: nothing to open")
+            NSSound.beep()
+        }
+    }
+
     /// A text field, or a page input, has the key: ⌥← moves by word there, and ⌘Z undoes text
     /// rather than the last closed tab. Chromium's page view reports its ui::TextInputType (0 = none).
-    private func textFieldHasKey(_ event: NSEvent) -> Bool {
-        let responder = (event.window ?? NSApp.keyWindow)?.firstResponder
+    private func textFieldHasKey(_ event: NSEvent) -> Bool { textFieldHasKey(in: event.window ?? NSApp.keyWindow) }
+
+    private func textFieldHasKey(in window: NSWindow?) -> Bool {
+        let responder = window?.firstResponder
         if responder is NSText { return true }
         if let view = responder as? NSView, NSStringFromClass(type(of: view)) == "RenderWidgetHostViewCocoa",
            view.responds(to: NSSelectorFromString("textInputType")),
@@ -3272,6 +3462,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
         // A Use Both press the page left alone comes back by OnKeyEvent or, redispatched by Chromium,
         // through the menu bar: either way it ends here, so the page didn't keep it (#374).
         useBoth.pageLeft(id)
+        // A Tabs row dimmed in the menu does nothing from its shortcut or the command bar either, and
+        // isn't counted as used (#622).
+        if tabsMenuState(id)?.enabled == false { return }
         if let dialog = NSApp.keyWindow as? DialogPanel, ["closeTab", "closeWindow"].contains(id) {
             dialog.close()
             return
@@ -3330,10 +3523,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
         case "deleteSpace": if !main.isStandalone { confirmDeleteSpace(store.focusedSpace) }
         case "manageSpaces": if !main.isStandalone { main.showManageSpaces() }
         case "closeTab":
-            // Arc: "Close current tab or window". With the command bar open, ⌘W closes the bar, as
-            // Escape does, and the tab behind it stays (#497).
-            if main.commandBar.isOpen { main.commandBar.close() }
-            else if current != nil { main.closeCurrentTab() } else { main.window?.performClose(nil) }
+            // Arc: "Close current tab or window". With the command bar open over a tab, ⌘W closes the bar,
+            // as Escape does, and the tab stays (#497); a window with no tab closes, bar and all (#644).
+            let target = FileMenu.closeTab(commandBarOpen: main.commandBar.isOpen, tabSelected: current != nil)
+            CraLog.note("close tab: \(target.rawValue)")
+            switch target {
+            case .commandBar: main.commandBar.close()
+            case .tab: main.closeCurrentTab()
+            case .window: main.window?.performClose(nil)
+            }
         case "closeWindow": main.window?.performClose(nil)
         case "reopenClosedTab":
             guard !main.isIncognito else { break }  // incognito tabs leave nothing to restore
@@ -3364,6 +3562,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
                 main.showToast("Copied URL as Markdown")
             }
         case "copyURLQuote": main.copyURLAsQuote()
+        case "pasteAndGo":
+            // Read on the press: the user asked for the paste, so macOS lets it through or asks once.
+            pasteAndGo(clipboard: Self.pasteboard.string(forType: .string), in: main)
         case "savePageAs": main.savePageAs()
         case "captureFullPage": main.captureFullPage()
         case "capturePortrait": main.capturePortrait()
@@ -3425,7 +3626,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
             let normal = useNormalWindow()
             _ = store.createTab(url: HistoryPage.url, select: true)
             normal.showWindow(nil)
-        case "viewDownloads": main.showLibrary(.downloads)
+        // View Downloads (⇧⌘J) is a show/hide toggle like Open Library, as in Arc (LibraryShortcut, #649). The other
+        // pages' commands (no key of their own) show their page: the command bar and scripts ask for a page.
+        case "viewDownloads": main.toggleLibrary(.downloads)
         case "viewMedia": main.showLibrary(.media)
         case "viewEasels": main.showLibrary(.easels)
         case "viewBoosts": main.showLibrary(.boosts)
@@ -3618,6 +3821,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
 
     // MARK: Menus (Arc's layout)
 
+    /// The menu bar's Tabs menu, as last built: its decided rows follow CraCore TabsMenu (#622).
+    private weak var tabsMenu: NSMenu?
+
+    /// Whether a Tabs row can act now, and its title: the same answer for the menu and the action (#622).
+    private func tabsMenuState(_ id: String) -> TabsMenu.RowState? {
+        guard TabsMenu.decides(id) else { return nil }
+        return TabsMenu.state(of: id, main.tabsMenuFacts(littleWindowInFront: keyLittleWindow != nil))
+    }
+
     private func item(_ id: String) -> NSMenuItem {
         guard let a = bindings.action(id) else { return NSMenuItem() }
         let m = NSMenuItem(title: a.name, action: #selector(menuAction(_:)), keyEquivalent: "")
@@ -3673,6 +3885,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
         edit.addItem(std("Cut", #selector(NSText.cut(_:)), "x"))
         edit.addItem(std("Copy", #selector(NSText.copy(_:)), "c"))
         edit.addItem(item("copyURL")); edit.addItem(item("copyURLMarkdown")); edit.addItem(item("copyURLQuote"))
+        edit.addItem(item("pasteAndGo"))
         edit.addItem(std("Paste", #selector(NSText.paste(_:)), "v"))
         edit.addItem(std("Paste and Match Style", #selector(pasteAsPlainText(_:)), "v", [.command, .shift]))
         edit.addItem(std("Delete", #selector(NSText.delete(_:))))
@@ -3720,17 +3933,24 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
         menubar.addItem(submenu: spacesMenu.makeMenu(), title: "Spaces")
 
         let tabs = NSMenu(title: "Tabs")
-        // Arc: New Tab…, Pin Tab, Open in <space> (only while a Little Window or Peek is in front), New Folder… (#279).
-        for id in TabsMenu.head {
+        tabsMenu = tabs
+        // Arc's three groups (#622); Open in <space> shows only while a Little Window or Peek is in front (#279).
+        for (i, section) in TabsMenu.sections.enumerated() {
+            if i > 0 { tabs.addItem(.separator()) }
+            for id in section {
+                let row = item(id)
+                if id == "newFolder" { row.title = "New Folder…" }
+                tabs.addItem(row)
+            }
+        }
+        // The rows Cra had and Arc keeps out of its menu; hidden, they still take their shortcuts (⌃⇥, ⌘1–⌘9,
+        // any set in Settings ▸ Shortcuts) through the menu bar.
+        for id in TabsMenu.hidden {
             let row = item(id)
-            if id == "newFolder" { row.title = "New Folder…" }
+            row.isHidden = true
+            row.allowsKeyEquivalentWhenHidden = true
             tabs.addItem(row)
         }
-        for id in ["nextTab", "previousTab", "revealTab", "recentTab", "clearToday", "resetSpaceTabs"] { tabs.addItem(item(id)) }
-        tabs.addItem(.separator())
-        for id in ["favoriteTab", "renameTab", "duplicateTab", "resetTab", "muteTab"] { tabs.addItem(item(id)) }
-        tabs.addItem(.separator())
-        for n in 1...9 { tabs.addItem(item("item\(n)")) }
         menubar.addItem(submenu: tabs, title: "Tabs")
 
         let archive = NSMenu(title: "Archive")

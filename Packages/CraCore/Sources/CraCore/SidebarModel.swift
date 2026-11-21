@@ -912,10 +912,13 @@ public struct WindowPrefs: Codable, Equatable {
     }
     /// Last Little Window size (Arc: LittleBrowserWindow_size).
     public var littleWindowSize: String?
+    /// The sidebar as it was last hidden or shown (⌘S, a drag of its edge), in any window: what a new
+    /// window opens with, incognito and Blank Windows too. Arc's sidebarViewPreferences.sidebarMode (#644).
+    public var sidebarVisibleInNewWindows = true
 
     public init(sidebarWidth: Double = 328, expandedFolders: Set<UUID> = [], collapsedPinnedSpaces: Set<UUID> = [],
                 favoritesEmptyStateDismissed: Set<UUID> = [], peekedFolders: [UUID: [UUID]] = [:],
-                windows: [WindowSession] = [WindowSession()], littleWindowSize: String? = nil) {
+                windows: [WindowSession] = [WindowSession()], littleWindowSize: String? = nil, sidebarVisibleInNewWindows: Bool = true) {
         self.sidebarWidth = sidebarWidth
         self.expandedFolders = expandedFolders
         self.collapsedPinnedSpaces = collapsedPinnedSpaces
@@ -923,6 +926,7 @@ public struct WindowPrefs: Codable, Equatable {
         self.peekedFolders = peekedFolders
         self.windows = windows
         self.littleWindowSize = littleWindowSize
+        self.sidebarVisibleInNewWindows = sidebarVisibleInNewWindows
     }
 }
 
@@ -931,6 +935,10 @@ public struct HistoryEntry: Codable, Equatable {
     public var title: String
     public var lastVisit: Date
     public var visitCount: Int
+    /// The profiles the page was visited in (CommandBarProfileScope.key), so the command bar of a
+    /// space on one profile doesn't suggest what was browsed on another (#609). nil for an entry
+    /// saved before Cra kept them: its profile isn't known, and it is suggested everywhere as before.
+    public var profiles: [String]? = nil
 
     public init(url: String, title: String, lastVisit: Date, visitCount: Int) {
         self.url = url
@@ -1092,6 +1100,9 @@ extension WindowPrefs {
                                      sidebarVisible: try legacy.decodeIfPresent(Bool.self, forKey: .sidebarVisible) ?? true)]
         }
         littleWindowSize = try c.decodeIfPresent(String.self, forKey: .littleWindowSize)
+        // Files from before #644 carry no choice: the first saved window's sidebar stands in for it.
+        sidebarVisibleInNewWindows = try c.decodeIfPresent(Bool.self, forKey: .sidebarVisibleInNewWindows)
+            ?? windows.first?.sidebarVisible ?? true
     }
 }
 
@@ -1185,5 +1196,12 @@ public enum WebsiteAppearance: String, Codable, CaseIterable, Sendable {
         case .light: 1
         case .dark: 2
         }
+    }
+
+    /// The choice made in Chromium's own Mode (chrome://settings/appearance), which is this same
+    /// setting (#630); nil for a value Cra doesn't know.
+    public init?(chromiumMode: Int) {
+        guard let appearance = Self.allCases.first(where: { $0.chromiumMode == chromiumMode }) else { return nil }
+        self = appearance
     }
 }
