@@ -52,6 +52,11 @@ final class SidebarView: NSView {
     private var libraryHost: LibraryView?
     /// Scenarios (#649): the Library's first download row hovered, its ••• and menu.
     var debugLibraryDownloadMore: String { libraryHost?.debugDownloadMore() ?? "no library" }
+    /// cra://debug?libraryRail=<page>: see LibraryRailView.debug.
+    func debugLibraryRail(page: LibraryPage, hover: Bool?, press: Bool?, done: @escaping (String) -> Void) {
+        guard let libraryHost else { return done("no library") }
+        libraryHost.debugRail(page: page, hover: hover, press: press, done: done)
+    }
     /// Arc's Create a Space page, over the space's column while one is being made.
     private var creationHost: SpaceCreationView?
     var debugSpaceCreation: String { creationHost?.debugLine ?? "none" }
@@ -1756,7 +1761,7 @@ final class SpaceCellView: NSView, ArcTooltipTarget {
         guard let i = store.spaceOrder.firstIndex(of: spaceID), i < 9 else { return [] }
         return KeyBindingRegistry.shared.action("space\(i + 1)")?.primary?.caps ?? []
     }
-    var badge: String? { store.profile(store.space(spaceID)?.profileID)?.name ?? "Default" }
+    var badge: String? { store.profileName(store.space(spaceID)?.profileID) }
     // Arc 1.171: ~0.62 s after the pointer stops (two 120 Hz recordings, 3 Nov 2026), sooner
     // than a control's tip. Cra's panel takes ~0.07 s more to reach the screen.
     var idleDelay: TimeInterval { 0.55 }

@@ -120,7 +120,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
             // One tint, as the stylesheet's filters were: the last boost's wins.
             return (boosts.map { $0.stylesheet(engineTints: engineTints) }.joined(separator: "\n"),
                     boosts.map(\.js).filter { !$0.isEmpty }.joined(separator: ";\n"),
-                    boosts.compactMap(\.tintMatrixString).last)
+                    boosts.compactMap(\.tint?.engineString).last)
         }
         BoostStore.changed = { [weak self] host in for m in self?.mainWindows ?? [] { m.browsers.reapplyBoosts(host: host) } }
         mainWindows = store.prefs.windows.map { MainWindowController(app: self, session: $0) }
@@ -350,6 +350,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
         // A profile that loaded since the last pass gets the kept-active sites in Chromium's list, and
         // an edit on chrome://settings/performance comes back to Settings (#458).
         ChromeKeepActiveSites.apply(store: store)
+        // …and its name, as Cra shows it (#666).
+        ChromiumProfileNames.apply(store: store)
         for w in mainWindows {
             w.browsers.freezeIdleTabs(hiddenLongerThan: freezeAfter)
             w.releaseHiddenFrames(now: composition.clock.now)
@@ -383,6 +385,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
                        apply: CraCEFRuntime.setFingerprintingProtectionEnabled)
         // Settings ▸ Tabs ▸ "Always keep these sites active" (#458), for Chromium's own freezing too.
         observeChanges(of: { [store] in store.settings.keepActiveSites }) { [store] _ in ChromeKeepActiveSites.apply(store: store) }
+        // Chromium calls each profile what Cra does, after a rename too (#666).
+        store.onProfileNamesChanged = { [store] in ChromiumProfileNames.apply(store: store) }
+        ChromiumProfileNames.apply(store: store)
     }
 
     /// Chromium's secure DNS setting (Settings > Privacy, chrome://settings/security), left on
@@ -390,7 +395,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
     /// change (#110), and the Settings row follows it (#133).
     private func logSecureDNS() {
         var last: String?
-        CraCEFRuntime.setSecureDNSChangeHandler {
+        CraCEFRuntime.setSecureDNSChangeHandler { [store] in
+            // Called first once Chromium is ready: Default has loaded, so it takes its name now (#666).
+            ChromiumProfileNames.apply(store: store)
             let setting = SecureDNSSetting.shared
             setting.refresh()
             guard let line = setting.inEffect?.line else { return }
@@ -1244,6 +1251,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
             // httpsOnly=1|0: Settings ▸ Privacy's HTTPS-only switch, flipped while pages are open: Chromium takes the
             // change at once (#36: it crashed doing so once onboarding ended).
             // chromePref=<name>: the Default profile's Chrome pref as Chromium holds it now, as JSON (#625).
+            // renameProfile=<name>[&profile=<id>]: Settings ▸ Profiles' rename, of Default unless an id is given (#666).
+            if let name = dict["renameProfile"] {
+                let id = dict["profile"].flatMap(UUID.init(uuidString:))
+                store.renameProfile(id, to: name)
+                CraLog.note("profile renamed: \(store.profileName(id))")
+                return
+            }
             if let name = dict["chromePref"] {
                 CraLog.note("chrome pref \(name): " + (CraCEFRuntime.preference(name, forProfile: nil) ?? "none"))
                 return
@@ -1597,6 +1611,20 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
             if let on = dict["libraryHover"] {
                 guard let library = main.sidebarUI.libraryAnchor as? LibraryButtonView else { CraLog.note("library glyph: none"); return }
                 library.debugHover(on == "1") { CraLog.note("library glyph: \($0)") }
+                return
+            }
+            // libraryRail=<page>[&hover=1|0][&press=1|0]&as=<label>: the pointer on that page's tile of the
+            // Library's rail or gone, the button down or up; a second later cra.log says, under that label,
+            // which frame its icon rests on and in how many it got there since it was picked, and the tile's
+            // colours and wash.
+            if let name = dict["libraryRail"] {
+                guard let page = LibraryPage(rawValue: name), let sidebar = main.shell.sidebarHost as? SidebarView else {
+                    CraLog.note("library rail: none"); return
+                }
+                let label = dict["as"] ?? ""
+                sidebar.debugLibraryRail(page: page, hover: dict["hover"].map { $0 == "1" }, press: dict["press"].map { $0 == "1" }) {
+                    CraLog.note("library rail \(label): \($0)")
+                }
                 return
             }
             // easelTileHover=1|0: the pointer over Library ▸ Easels' first tile, or gone; cra.log says
@@ -1958,8 +1986,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
                     w.refreshTarget()   // as when it takes focus
                     let state: LittleWindowState = w.state
                     space = store.space(state.targetSpaceID)?.title ?? "-"
-                    let named: BrowserProfile? = store.profile(state.profileID)
-                    profile = named?.name ?? "Default"
+                    profile = store.profileName(state.profileID)
                     shown = " \(w.debugCard) \(w.debugReadout)"
                     // The window server's order, front to back.
                     let info = CGWindowListCopyWindowInfo([.optionOnScreenOnly], kCGNullWindowID) as? [[String: Any]] ?? []
@@ -2062,6 +2089,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
                 main.commandBar.commit(row)
                 return
             }
+            // commandBarReturn=<label>: Return in the browser window's open bar, on the selected row (#667).
+            if let label = dict["commandBarReturn"] {
+                CraLog.note("command bar return \(label): \(main.commandBar.isOpen ? "pressed" : "no bar")")
+                main.commandBar.commit()
+                return
+            }
             // libraryMore=<label> (#649): the Library's first download row hovered, its ••• and menu.
             if let label = dict["libraryMore"] {
                 CraLog.note("library more \(label): " + ((main.shell.sidebarHost as? SidebarView)?.debugLibraryDownloadMore ?? "no sidebar"))
@@ -2090,8 +2123,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
                         }
                         return "\(kind):\(row.url ?? row.title)"
                     }
-                    NSLog("Cra command bar rows %@: open=%d mode=%@ selected=%d %@", name, bar.isOpen ? 1 : 0,
-                          bar.mode == .newTab ? "newTab" : "editURL", bar.selectedIndex, rows.joined(separator: " | "))
+                    // completion=: the grey text the bar completes to, "-" for none (#667).
+                    NSLog("Cra command bar rows %@: open=%d mode=%@ selected=%d %@ completion=%@", name, bar.isOpen ? 1 : 0,
+                          bar.mode == .newTab ? "newTab" : "editURL", bar.selectedIndex, rows.joined(separator: " | "),
+                          bar.result.inlineCompletion ?? "-")
                 }
                 line(label, main.commandBar)
                 for l in littleWindows where l.commandBar.isOpen { line("\(label) \(l.isPeek ? "peek" : "little")", l.commandBar) }
@@ -2930,6 +2965,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
             // splitMenu=<n>[&label=][&run=<row>]: the n-th split row's menu, from the top (#600).
             if let n = dict["splitMenu"].flatMap(Int.init) {
                 main.testTabMenu(n, label: dict["label"] ?? "\(n)", run: dict["run"], split: true)
+                return
+            }
+            // folderMenu=<n>[&label=][&run=<row>]: the n-th visible folder's menu (#662).
+            if let n = dict["folderMenu"].flatMap(Int.init) {
+                main.testTabMenu(n, label: dict["label"] ?? "\(n)", run: dict["run"], folder: true)
                 return
             }
             // favoriteMenu=<n>[&label=][&run=<row>]: the n-th favorite tile's menu, see testFavoriteMenu (#387).

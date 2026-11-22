@@ -406,12 +406,14 @@ public struct SidebarDocument: Codable, Equatable {
     public var items: [SidebarItem]
     /// Profiles besides Default (missing in files from before profiles).
     public var profiles: [BrowserProfile]?
+    /// The Default profile's name once renamed (ProfileNames, #666); missing while it is "Default".
+    public var defaultProfileName: String?
     /// Arc's favorites per profile (topApps{profile}), with AppSettings.sharedFavorites on: the
     /// list each profile's spaces show. A list outlives its spaces, as in Arc (#154).
     public var profileFavorites: [ProfileFavorites]?
 
     public init(version: Int = 1, spaceOrder: [UUID], spaces: [Space], favoritesContainerID: UUID? = nil, items: [SidebarItem],
-                profiles: [BrowserProfile]? = nil, profileFavorites: [ProfileFavorites]? = nil) {
+                profiles: [BrowserProfile]? = nil, profileFavorites: [ProfileFavorites]? = nil, defaultProfileName: String? = nil) {
         self.version = version
         self.spaceOrder = spaceOrder
         self.spaces = spaces
@@ -419,6 +421,7 @@ public struct SidebarDocument: Codable, Equatable {
         self.items = items
         self.profiles = profiles
         self.profileFavorites = profileFavorites
+        self.defaultProfileName = defaultProfileName
     }
 
     public static func fresh() -> SidebarDocument {
@@ -939,6 +942,10 @@ public struct HistoryEntry: Codable, Equatable {
     /// space on one profile doesn't suggest what was browsed on another (#609). nil for an entry
     /// saved before Cra kept them: its profile isn't known, and it is suggested everywhere as before.
     public var profiles: [String]? = nil
+    /// How often the address was entered in the command bar (typed, or an Open URL or visited-page row
+    /// picked; not a search), as Chromium's typed_count: ⌘T completes a site's name to the address typed
+    /// most on it (TypedCompletion, #667). nil for never, so older files load and save as they were.
+    public var typedCount: Int? = nil
 
     public init(url: String, title: String, lastVisit: Date, visitCount: Int) {
         self.url = url
