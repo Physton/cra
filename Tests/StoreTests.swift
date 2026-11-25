@@ -1,4 +1,5 @@
 import AppKit
+import Compression
 import CryptoKit
 import Foundation
 import Observation
@@ -23,13 +24,26 @@ enum StoreTests {
         setenv("CRA_YAB_DIR", URL(fileURLWithPath: #filePath).deletingLastPathComponent().appendingPathComponent("Fixtures/Yab").path, 1)
 
         try arcImport()
+        try arcKeepsAnyAddress()
         try importedTabsKeepTheirOwnIcons()
+        try arcIconsBeyondTheSidebarCache()
         try diaImport()
+        try diaIconsFromItsDatabase()
         try ardiaImport()
         try yabImport()
+        try yabOwnIcons()
+        pinPickerReadsTheImportsIconStores()
+        iconFilesAreDecodedSmall()
+        faviconDatabaseLookup()
+        try chromiumAndFirefoxPlansBringIcons()
+        try yabKeepsAnyAddress()
         chromiumProfile()
+        try firefoxImport()
+        try zenImport()
+        try safariImport()
         deletedBrowserStillImports()
         protectedBrowserAsksForFullDiskAccess()
+        importListReadsNothingInsideABrowsersFolder()
         signedInChromeProfileImports()
         chromiumManifestV2Import()
         zenFaviconSize()
@@ -56,6 +70,7 @@ enum StoreTests {
         gitLabProfileChangeKeepsNavigatedPages()
         stampsUseTheClock()
         visitsRememberTheirProfile()
+        historyFromBeforeProfilesTakesThemFromChromium()
         persistenceFaults()
         incognitoStaysOffDisk()
         chromePagesLeaveIncognito()
@@ -135,7 +150,7 @@ enum StoreTests {
         expect(home.today.count == 3, "Today tabs come over")
         expect(work.pinned.isEmpty && work.today.count == 1 && work.today[0].isFolder && work.today[0].children.count == 2,
                "a split view is flattened into a folder of its tabs")
-        expect(plan.archive.map(\.pageTitle) == ["Old two", "Old one"], "archived tabs are newest first")
+        expect(plan.archive.map(\.pageTitle) == ["Old two", "Old one"], "archived tabs are newest first, about:blank and blob: ones left out")
         expect(plan.archive.map(\.reason) == [.manual, .auto] && plan.archive.map(\.spaceTitle) == ["Work", "Home"],
                "archive entries keep their reason and space")
         expect(plan.settings.sidebarWidth == 280, "the sidebar width comes from StorableWindows.json")
@@ -148,6 +163,35 @@ enum StoreTests {
         expect(composition.store.integrityProblems().isEmpty, "the imported sidebar is sound")
         arcLinkRoutes(store: composition.store)
         arcProfiles(plan: plan, store: composition.store)
+    }
+
+    // promise: #742
+    /// Arc import keeps a tab whatever its address, as it always has, and leaves out what every
+    /// importer leaves out: a blank or new tab page and a blob:.
+    private static func arcKeepsAnyAddress() throws {
+        let fixture = URL(fileURLWithPath: #filePath).deletingLastPathComponent().appendingPathComponent("Fixtures/Arc/StorableSidebar.json")
+        var root = try JSONSerialization.jsonObject(with: Data(contentsOf: fixture)) as! [String: Any]
+        var sidebar = root["sidebar"] as! [String: Any]
+        var containers = sidebar["containers"] as! [[String: Any]]
+        let main = containers.firstIndex { $0["spaces"] != nil }!
+        var items = containers[main]["items"] as! [Any]
+        let tabs = ["file:///Users/me/notes.html", "javascript:void(document.title)", "chrome://extensions/",
+                    "about:blank", "chrome://newtab/", "blob:https://example.com/5f1c"]
+        let ids = tabs.indices.map { "work-t\($0)" }
+        for (id, url) in zip(ids, tabs) {
+            items += [id, ["id": id, "parentID": "work-today", "childrenIds": [String](), "isUnread": false, "originatingDevice": "FIXTURE",
+                           "createdAt": 800000000.0, "data": ["tab": ["savedURL": url, "savedTitle": id]]] as [String: Any]]
+        }
+        let today = items.firstIndex { ($0 as? String) == "work-today" }! + 1
+        var container = items[today] as! [String: Any]
+        container["childrenIds"] = (container["childrenIds"] as! [String]) + ids
+        items[today] = container
+        containers[main]["items"] = items
+        sidebar["containers"] = containers
+        root["sidebar"] = sidebar
+        let plan = try ArcImporter.plan(sidebar: JSONSerialization.data(withJSONObject: root))
+        expect(plan.spaces[1].today.compactMap(\.url) == Array(tabs.prefix(3)),
+               "Arc's Today tabs come over whatever their address; about:blank, a new tab page and blob: left out")
     }
 
     // promise: #673
@@ -215,6 +259,36 @@ enum StoreTests {
                "a tab imported with no icon shows its host's until its page loads")
         expect(saved(tab("https://other.example.com/")?.tab?.faviconKey) == other.data, "a tab alone on its host keeps its icon too")
         expect(store.integrityProblems().isEmpty, "the imported sidebar is sound")
+    }
+
+    /// Arc keeps icons beyond SidebarItemsFaviconCache: an archived tab's in ArchiveItemsFaviconCache
+    /// (md5 of its id, Tests/Fixtures/Arc), and every page it loaded in its profiles' Favicons databases.
+    @MainActor
+    private static func arcIconsBeyondTheSidebarCache() throws {
+        let cached = try Data(contentsOf: ArcImporter.supportDir.appendingPathComponent("ArchiveItemsFaviconCache/8a8bb7cd343aa2ad99b7d762030857a2"))
+        let plan = try ArcImporter.plan()
+        let old1 = plan.archive.first { $0.url == "https://example.com/old/1" }, old2 = plan.archive.first { $0.url == "https://example.com/old/2" }
+        expect(old1?.faviconPath.flatMap { try? Data(contentsOf: URL(fileURLWithPath: $0)) } == cached, "an archived tab comes with the icon Arc cached for it")
+        expect(old2 != nil && old2?.faviconPath == nil, "an archived tab Arc cached no icon for comes without one")
+
+        let store = AppComposition(clock: ManualScheduler()).store
+        store.apply(plan, includeArchive: true, includeSettings: false)
+        let archived = store.archive.first { $0.item.tab?.url == "https://example.com/old/1" }?.item
+        expect(archived?.tab?.faviconKey == archived.map { FaviconKey.key(site: "example.com", tabID: $0.id) },
+               "an archived tab's icon goes under its own key, the one the Library's row reads")
+        expect(savedFavicon(archived?.tab?.faviconKey) == cached, "and it is the icon Arc had for it")
+
+        // Arc's Favicons database, for the tabs Arc's sidebar cache has no file for.
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent("cra-arc-icons-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let userData = root.appendingPathComponent("User Data", isDirectory: true)
+        makeChromiumUserData(userData, bookmarks: [], icons: [("http://example.com/", 20)])
+        let withDatabase = try ArcImporter.plan(favicons: userData)
+        func all(_ items: [ImportedItem]) -> [ImportedItem] { items.flatMap { $0.isFolder ? all($0.children) : [$0] } }
+        let home = withDatabase.spaces.first { $0.title == "Home" }.map { all($0.pinned) + all($0.today) } ?? []
+        let uncached = home.first { $0.url == "https://example.com/today/1" }, news = home.first { $0.url == "https://example.com/news" }
+        expect(pixelsWide(uncached?.faviconPath) == 20, "a tab Arc cached no icon for takes its host's from Arc's Favicons database")
+        expect(news?.faviconPath != nil && news?.faviconPath == ArcImporter.faviconFile(forItemID: "home-p1"), "a tab Arc cached an icon for keeps that one")
     }
 
     // promise: #258
@@ -315,6 +389,26 @@ enum StoreTests {
         expect(mode(target) == 0o600 && mode(target.deletingLastPathComponent()) == 0o700, "owner only, like Chromium's own")
     }
 
+    /// Dia's plan brings each tab's icon from its profiles' Favicons databases, here a copy of the
+    /// fixture's sidebar beside a Favicons made for the test.
+    @MainActor
+    private static func diaIconsFromItsDatabase() throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent("cra-dia-icons-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let userData = root.appendingPathComponent("User Data", isDirectory: true)
+        makeChromiumUserData(userData, bookmarks: [], icons: [("https://example.com/", 21)])
+        let fixture = DiaImporter.userData.appendingPathComponent("Profile 1", isDirectory: true)
+        let profile = userData.appendingPathComponent("Profile 1", isDirectory: true)
+        try FileManager.default.createDirectory(at: profile, withIntermediateDirectories: true)
+        for name in ["tabs.db", "tabs.db-wal"] {
+            try FileManager.default.copyItem(at: fixture.appendingPathComponent(name), to: profile.appendingPathComponent(name))
+        }
+        let plan = try DiaImporter.plan(secret: "cra-test-secret", userData: userData)
+        let home = plan.spaces.first { $0.title == "Home" }
+        expect(home?.favorites.first?.url == "https://example.com/mail" && pixelsWide(home?.favorites.first?.faviconPath) == 21,
+               "a Dia tab comes with its host's icon from Dia's Favicons database")
+    }
+
     /// Dia 1.55's encrypted sidebar (Tests/Fixtures/Dia, rebuilt by its make-fixture.py with the
     /// Safe Storage secret "cra-test-secret").
     @MainActor
@@ -331,14 +425,25 @@ enum StoreTests {
         let reading = home.pinned[1]
         expect(reading.isFolder && reading.children.count == 2 && reading.children[1].isFolder
                && reading.children[1].children.compactMap(\.url) == ["https://example.com/read/deep"], "folders nest")
-        expect(home.today.compactMap(\.url) == ["https://example.com/open", "https://example.com/left", "https://example.com/right"],
-               "open tabs come over, a split as its tabs, a new tab page left out")
+        expect(home.today.compactMap(\.url) == ["https://example.com/open", "https://example.com/left", "https://example.com/right",
+                                                "file:///Users/me/notes.html", "javascript:void(document.title)", "chrome://settings/"],
+               "open tabs come over whatever their address, a split as its tabs; a new tab page, about:blank and blob: left out")
         expect(work.pinned.count == 1 && work.pinned[0].customTitle == "Tools" && work.pinned[0].children.compactMap(\.url) == ["https://example.com/ci"],
                "edits still in the -wal come over")
 
         expect((try? DiaImporter.plan(secret: "wrong")) == nil,
                "a secret that opens no sidebar database fails instead of importing Dia's stale older files")
         expect((try? DiaImporter.plan())?.spaces.contains { $0.title == "Home" } == false, "without the secret nothing comes from the database")
+        let legacy = try DiaImporter.plan()
+        expect(legacy.favorites.compactMap(\.url) == ["https://example.com/mail", "chrome://settings/"],
+               "Dia's older files: favorites whatever their address, about:blank and a new tab page left out")
+        expect(legacy.spaces.first { $0.title == "Dia" }?.today.compactMap(\.url)
+               == ["https://example.com/open", "file:///Users/me/notes.html", "javascript:void(document.title)", "chrome://settings/"],
+               "Dia's older open tabs whatever their address; about:blank, a new tab page and blob: left out")
+        expect(legacy.spaces.first { $0.title == "Reading" }?.pinned.compactMap(\.url)
+               == ["https://example.com/read", "file:///Users/me/notes.html", "javascript:void(document.title)"],
+               "a bookmarks bar folder keeps its file: and javascript: bookmarks, about:blank and blob: left out")
+        expect(!legacy.spaces.contains { $0.title == "Blank" }, "a folder of only blank bookmarks is left out")
 
         let clock = ManualScheduler()
         let composition = AppComposition(clock: clock)
@@ -346,7 +451,7 @@ enum StoreTests {
         expect(result.spaces == 2 && result.folders == 3, "applying adds both spaces and their folders")
         let homeSpace = composition.store.orderedSpaces.first { $0.title == "Home" }
         let open = homeSpace.map { composition.store.tabs(under: $0.todayContainerID) } ?? []
-        expect(open.count == 3 && open.allSatisfy { $0.tab?.timeLastActiveAt == clock.now },
+        expect(open.count == 6 && open.allSatisfy { $0.tab?.timeLastActiveAt == clock.now },
                "open tabs count as active at the import, so auto-archive doesn't take weeks-old Dia tabs at once")
         expect(composition.store.integrityProblems().isEmpty, "the imported sidebar is sound")
     }
@@ -373,8 +478,12 @@ enum StoreTests {
                "unpinned tabs of every window come over, an empty new tab left out, an unpinned group flattened")
         expect(personal.profile == nil && personal.emoji == "" && personal.theme?.accent == "#C07A98",
                "the first profile stays on Default; no icon is a dot; its swatch becomes the theme")
-        expect(work.favorites.compactMap(\.url) == ["https://tasks.example.com/"] && work.today.compactMap(\.url) == ["https://design.example.com/"],
-               "a Top Apps folder's tiles come over as favorites")
+        expect(work.favorites.compactMap(\.url) == ["https://tasks.example.com/"], "a Top Apps folder's tiles come over as favorites")
+        expect(work.today.compactMap(\.url) == ["https://design.example.com/", "file:///Users/me/notes.html",
+                                                "javascript:void(document.title)", "chrome://settings/"],
+               "open tabs come over whatever their address; about:blank and blob: left out")
+        expect(work.pinned.compactMap(\.url) == ["https://status.example.com/now"] && work.pinned.first?.pageTitle == "Status now",
+               "a tab pinned with a new tab page comes over pinned, at the page it shows and that page's title")
         expect(work.profile == ImportedProfile(folder: "Profile p-work", name: "Work") && work.emoji == "💼",
                "a profile signs in on Chromium's \"Profile <id>\" folder")
         expect(side.pinned.count == 1 && side.pinned[0].pageTitle == "Talk" && side.pinned[0].children.compactMap(\.url) == ["https://chat.example.com/"],
@@ -395,14 +504,17 @@ enum StoreTests {
         for id in result.spaceIDs { store.deleteSpace(id) }
     }
 
+    // promise: #734
     /// Yab (X request, 18 Nov): spaces.json plus one session file per space
     /// (Tests/Fixtures/Yab). Tiles are favorites, kept tabs the pinned section in their folders,
-    /// the rest Today; a space without tiles of its own shows the shared ones. A space with
-    /// sign-ins of its own is on the Chromium folder its receipt names.
+    /// the rest Today. With "pins in every space" on, a space that signs in where the first one does
+    /// shows the shared tiles and a space with sign-ins of its own keeps its own (PR #734, Yab's
+    /// SharedPins.showsShared). A space with sign-ins of its own is on the Chromium folder its
+    /// receipt names.
     @MainActor
     private static func yabImport() throws {
         expect(YabImporter.isAvailable, "spaces.json counts as Yab data")
-        let plan = try YabImporter.plan()
+        let plan = try YabImporter.plan(supportDir: YabImporter.supportDir, pinsInEverySpace: nil)
         expect(plan.source == "Yab" && plan.spaces.map(\.title) == ["Personal", "Work"], "Yab's spaces come over in its order")
         let personal = plan.spaces[0], work = plan.spaces[1]
         expect(personal.favorites.compactMap(\.url) == ["https://mail.example.com/"] && personal.favorites[0].pageTitle == "Inbox",
@@ -415,7 +527,8 @@ enum StoreTests {
         expect(personal.today.compactMap(\.url) == ["https://news.example.com/"], "today's tabs come over, about:blank left out")
         expect(personal.emoji == "🏠" && personal.profile == nil && personal.theme?.accent == "#8DB6E6",
                "an emoji icon, the shared sign-ins on Default, a swatch as the theme")
-        expect(work.favorites.compactMap(\.url) == ["https://calendar.example.com/"], "a space without tiles of its own gets the shared ones")
+        expect(work.favorites.compactMap(\.url) == ["https://docs.example.com/"],
+               "pins in every space unset is Yab's In Each Space for a Mac in use: each space keeps its own tiles")
         expect(work.pinned.compactMap(\.url) == ["https://wiki.example.com/"] && work.today.compactMap(\.url) == ["https://design.example.com/"],
                "each space reads its own session file")
         expect(work.profile == ImportedProfile(folder: "space-9C6B1E52-3D1F-4C2B-8E37-5A0F1D2C3B4A", name: "Work"),
@@ -424,7 +537,13 @@ enum StoreTests {
                "an Icon-tab symbol and a colour of its own with grain")
         let shared = try YabImporter.plan(supportDir: YabImporter.supportDir, pinsInEverySpace: true)
         expect(shared.spaces[0].favorites.compactMap(\.url) == ["https://calendar.example.com/"],
-               "with pins in every space on, every space shows the shared tiles")
+               "with pins in every space on, a space that signs in where the first one does shows the shared tiles")
+        expect(shared.spaces[1].favorites.compactMap(\.url) == ["https://docs.example.com/"],
+               "with pins in every space on, a space with sign-ins of its own keeps its own tiles, not the shared ones")
+        let apart = try YabImporter.plan(supportDir: YabImporter.supportDir, pinsInEverySpace: false)
+        expect(apart.spaces[0].favorites.compactMap(\.url) == ["https://mail.example.com/"]
+               && apart.spaces[1].favorites.compactMap(\.url) == ["https://docs.example.com/"],
+               "with pins in every space off, each space keeps its own tiles and none gets the shared ones")
 
         let yab = ImportSource.allCases.first { $0.id == "yab" }, ardia = ImportSource.allCases.first { $0.id == "ardia" }
         expect(yab?.isAvailable == true && ardia?.isAvailable == true, "both are listed in the picker from their data alone")
@@ -445,23 +564,367 @@ enum StoreTests {
         expect(composition.store.integrityProblems().isEmpty, "the imported sidebar is sound")
     }
 
+    /// Yab keeps icons of its own (Tests/Fixtures/Yab/icons): per page, listed in pages.json as
+    /// "<host><path>" and stored as pages/<hash>.png, else per host as <host>.png.
+    @MainActor
+    private static func yabOwnIcons() throws {
+        // A copy of the fixture with a second tab on news.example.com, at the page with an icon of its own.
+        let fixture = YabImporter.supportDir
+        let copy = FileManager.default.temporaryDirectory.appendingPathComponent("cra-yab-icons-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.copyItem(at: fixture, to: copy)
+        setenv("CRA_YAB_DIR", copy.path, 1)
+        defer { setenv("CRA_YAB_DIR", fixture.path, 1); try? FileManager.default.removeItem(at: copy) }
+        let session = copy.appendingPathComponent("session.json")
+        guard var root = try JSONSerialization.jsonObject(with: Data(contentsOf: session)) as? [String: Any], var tabs = root["tabs"] as? [[String: Any]] else {
+            return expect(false, "the Yab fixture's session.json reads")
+        }
+        tabs.append(["id": "i", "url": "https://news.example.com/sport", "title": "Sport"])
+        root["tabs"] = tabs
+        try JSONSerialization.data(withJSONObject: root).write(to: session)
+
+        let icons = YabImporter.supportDir.appendingPathComponent("icons", isDirectory: true)
+        func shrunk(_ file: String) -> Data? { (try? Data(contentsOf: icons.appendingPathComponent(file))).flatMap { FaviconCache.png($0) } }
+        func icon(_ item: ImportedItem?) -> Data? { item?.faviconPath.flatMap { try? Data(contentsOf: URL(fileURLWithPath: $0)) } }
+        let plan = try YabImporter.plan(pinsInEverySpace: nil)
+        let personal = plan.spaces[0], work = plan.spaces[1]
+        let news = personal.today.first { $0.url == "https://news.example.com/" }, sport = personal.today.first { $0.url == "https://news.example.com/sport" }
+        expect(icon(sport) != nil && icon(sport) == shrunk("pages/5f0a1c2e3d4b5a6978695a4b.png"), "a tab on a page Yab has an icon for gets that page's icon")
+        expect(icon(news) != nil && icon(news) == shrunk("news.example.com.png"), "a tab on another page of the host gets the host's icon")
+        expect(icon(personal.favorites.first) != nil && icon(personal.favorites.first) == shrunk("mail.example.com.png"), "a tile gets its host's icon")
+        expect(work.today.first?.url == "https://design.example.com/" && work.today.first?.faviconPath == nil,
+               "a host with no icon file and no Favicons row gets none")
+
+        let store = AppComposition(clock: ManualScheduler()).store
+        let space = store.apply(plan, includeArchive: false, includeSettings: false).spaceIDs[0]
+        let today = (store.space(space)?.todayContainerID).map(store.tabs(under:)) ?? []
+        let newsTab = today.first { $0.tab?.url == "https://news.example.com/" }, sportTab = today.first { $0.tab?.url == "https://news.example.com/sport" }
+        expect(icon(news) != icon(sport) && savedFavicon(newsTab?.tab?.faviconKey) == icon(news) && savedFavicon(sportTab?.tab?.faviconKey) == icon(sport),
+               "two tabs on one host keep their different icons after the import")
+    }
+
+    /// The onboarding pin picker shows each site's icon from the stores the import reads: Yab's own
+    /// icons/ folder before its Favicons databases.
+    private static func pinPickerReadsTheImportsIconStores() {
+        let found = ImportSource.allCases.first { $0.id == "yab" }?.favicons(hosts: ["mail.example.com", "design.example.com"]) ?? [:]
+        expect(found["mail.example.com"] != nil, "a site Yab has an icon file for shows it in the pin picker")
+        expect(found["design.example.com"] == nil, "a site with no icon anywhere shows none")
+    }
+
+    /// Icon files come from other browsers' stores and, for unit 2, from sites: a bitmap is shrunk
+    /// without being decoded at the size it claims, so a 20000 px PNG of a few KB costs nothing.
+    private static func iconFilesAreDecodedSmall() {
+        let start = Date()
+        let bomb = FaviconCache.png(hugePNG(side: 20000))
+        expect(Date().timeIntervalSince(start) < 1, "a PNG claiming 20000 px is handled at once, not decoded at that size")
+        expect(bomb.flatMap(NSBitmapImageRep.init(data:)).map { $0.pixelsWide <= 64 } ?? true, "and gives at most a 64 px icon")
+
+        let rep = NSBitmapImageRep(bitmapDataPlanes: nil, pixelsWide: 256, pixelsHigh: 128, bitsPerSample: 8, samplesPerPixel: 4, hasAlpha: true,
+                                   isPlanar: false, colorSpaceName: .deviceRGB, bytesPerRow: 0, bitsPerPixel: 0)
+        let wide = rep?.representation(using: .png, properties: [:]).flatMap { FaviconCache.png($0) }.flatMap(NSBitmapImageRep.init(data:))
+        expect(wide?.pixelsWide == 64 && wide?.pixelsHigh == 32, "a 256 px bitmap icon is shrunk to 64 px, keeping its shape")
+        let svg = #"<svg xmlns="http://www.w3.org/2000/svg" width="3000" height="2000"><rect width="3000" height="2000" fill="orange"/></svg>"#
+        let drawn = FaviconCache.png(Data(svg.utf8)).flatMap(NSBitmapImageRep.init(data:))
+        expect(drawn != nil && (drawn?.pixelsWide ?? .max) <= 64, "an SVG, which ImageIO can't read, is drawn at 64 px")
+    }
+
+    /// A black 1-bit PNG `side` px square, a few KB of zlib: a decoder that trusts its size allocates GBs.
+    private static func hugePNG(side: Int) -> Data {
+        func be32(_ v: UInt32) -> Data { withUnsafeBytes(of: v.bigEndian) { Data($0) } }
+        func crc32(_ d: Data) -> UInt32 {
+            var c: UInt32 = 0xFFFF_FFFF
+            for byte in d {
+                c ^= UInt32(byte)
+                for _ in 0..<8 { c = c & 1 == 1 ? (c >> 1) ^ 0xEDB8_8320 : c >> 1 }
+            }
+            return ~c
+        }
+        func chunk(_ type: String, _ body: Data) -> Data { let t = Data(type.utf8) + body; return be32(UInt32(body.count)) + t + be32(crc32(t)) }
+        let raw = side * (1 + (side + 7) / 8)  // every row: filter byte 0, then zero bits
+        let deflated = ((try? (Data(count: raw) as NSData).compressed(using: .zlib)) as Data?) ?? Data()
+        // zlib wraps the deflate stream: a header, and an Adler-32 that for zeros is (n mod 65521) << 16 | 1.
+        let zlib = Data([0x78, 0x01]) + deflated + be32(UInt32(raw % 65521) << 16 | 1)
+        let header = be32(UInt32(side)) + be32(UInt32(side)) + Data([1, 0, 0, 0, 0])
+        return Data([0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A]) + chunk("IHDR", header) + chunk("IDAT", zlib) + chunk("IEND", Data())
+    }
+
+    /// Chromium's Favicons and Firefox's favicons.sqlite hold icons by page address. A tab finds its
+    /// host's under http or https, on any port, with www. added or dropped, but never a sibling's.
+    private static func faviconDatabaseLookup() {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent("cra-favicon-db-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let rows: [(page: String, side: Int)] = [
+            ("http://plain.example.com/page", 11), ("https://ported.example.com:8443/", 12), ("https://bare.example.com/", 13),
+            ("https://www.prefixed.example.com/", 14), ("https://mail.example.com/", 15), ("https://look.example.com.evil.test/", 17),
+            ("https://wide.example.com/a", 16), ("https://wide.example.com/b", 32),
+        ]
+        let hosts = ["plain.example.com", "ported.example.com", "www.bare.example.com", "prefixed.example.com", "drive.example.com",
+                     "look.example.com", "wide.example.com"]
+        let chromium = root.appendingPathComponent("Chromium", isDirectory: true), firefox = root.appendingPathComponent("Firefox", isDirectory: true)
+        makeChromiumUserData(chromium, bookmarks: [], icons: rows)
+        makeFirefoxData(firefox, bookmarks: [], icons: rows)
+        for (name, found) in [("Chromium", ChromiumImporter.favicons(userData: chromium, hosts: hosts)), ("Firefox", FirefoxImporter.favicons(root: firefox, hosts: hosts))] {
+            let side = found.mapValues { NSBitmapImageRep(data: $0)?.pixelsWide ?? 0 }
+            expect(side["plain.example.com"] == 11, "\(name): a page loaded over http gives its host an icon")
+            expect(side["ported.example.com"] == 12, "\(name): so does a page on a port")
+            expect(side["www.bare.example.com"] == 13, "\(name): a www. host finds the bare host's icon")
+            expect(side["prefixed.example.com"] == 14, "\(name): a bare host finds the www. host's icon")
+            expect(side["drive.example.com"] == nil, "\(name): a host never takes a sibling subdomain's icon")
+            expect(side["look.example.com"] == nil, "\(name): nor that of a longer host that starts with it")
+            expect(side["wide.example.com"] == 32, "\(name): the widest icon of the host wins")
+        }
+    }
+
+    /// Chrome-family and Firefox imports bring each tab's icon from the profile's favicon database.
+    private static func chromiumAndFirefoxPlansBringIcons() throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent("cra-favicon-plans-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let pages = ["https://plain.example.com/", "https://drive.example.com/"], icons: [(page: String, side: Int)] = [("http://plain.example.com/page", 11)]
+        let chromium = root.appendingPathComponent("Chromium", isDirectory: true), firefox = root.appendingPathComponent("Firefox", isDirectory: true)
+        makeChromiumUserData(chromium, bookmarks: pages, icons: icons)
+        makeFirefoxData(firefox, bookmarks: pages, icons: icons)
+        let plans = [("Chrome", try ChromiumImporter.plan(browser: "Chrome", userData: chromium)), ("Firefox", try FirefoxImporter.plan(browser: "Firefox", root: firefox))]
+        for (name, plan) in plans {
+            let items = plan.spaces.first?.pinned ?? []
+            expect(pixelsWide(items.first { $0.url == pages[0] }?.faviconPath) == 11, "\(name): a bookmark comes with its host's icon from the profile's database")
+            expect(items.count == 2 && items[1].faviconPath == nil, "\(name): a bookmark on a host the database has no icon for comes without one")
+        }
+        // The import preview caches icons by path: another browser's plan must not overwrite them.
+        let other = root.appendingPathComponent("Other", isDirectory: true)
+        makeChromiumUserData(other, bookmarks: pages, icons: [("https://plain.example.com/", 12)])
+        let second = try ChromiumImporter.plan(browser: "Brave", userData: other)
+        expect(pixelsWide(second.spaces.first?.pinned.first?.faviconPath) == 12 && pixelsWide(plans[0].1.spaces.first?.pinned.first?.faviconPath) == 11,
+               "a second browser's plan leaves the first one's icon files alone")
+    }
+
+    /// A Chrome-family "User Data" folder whose Default profile has `bookmarks` on its bar and an icon
+    /// `side` px wide in its Favicons for each page of `icons`.
+    private static func makeChromiumUserData(_ userData: URL, bookmarks: [String], icons: [(page: String, side: Int)]) {
+        let profile = userData.appendingPathComponent("Default", isDirectory: true)
+        try? FileManager.default.createDirectory(at: profile, withIntermediateDirectories: true)
+        try? Data("{}".utf8).write(to: profile.appendingPathComponent("Preferences"))
+        let bar = bookmarks.enumerated().map { ["type": "url", "name": "Mark \($0.offset)", "url": $0.element] }
+        try? JSONSerialization.data(withJSONObject: ["roots": ["bookmark_bar": ["type": "folder", "children": bar]]])
+            .write(to: profile.appendingPathComponent("Bookmarks"))
+        var sql = """
+            CREATE TABLE icon_mapping(id INTEGER PRIMARY KEY, page_url LONGVARCHAR NOT NULL, icon_id INTEGER, page_url_type INTEGER DEFAULT 0);
+            CREATE INDEX icon_mapping_page_url_idx ON icon_mapping(page_url);
+            CREATE TABLE favicons(id INTEGER PRIMARY KEY, url LONGVARCHAR NOT NULL, icon_type INTEGER DEFAULT 1);
+            CREATE TABLE favicon_bitmaps(id INTEGER PRIMARY KEY, icon_id INTEGER NOT NULL, last_updated INTEGER DEFAULT 0, image_data BLOB,
+              width INTEGER DEFAULT 0, height INTEGER DEFAULT 0, last_requested INTEGER DEFAULT 0);
+            """
+        for (i, icon) in icons.enumerated() {
+            sql += """
+                INSERT INTO favicons VALUES (\(i + 1), 'https://icons.test/\(i + 1).png', 1);
+                INSERT INTO icon_mapping(page_url, icon_id) VALUES ('\(icon.page)', \(i + 1));
+                INSERT INTO favicon_bitmaps(icon_id, image_data, width, height) VALUES (\(i + 1), \(squarePNG(icon.side)), \(icon.side), \(icon.side));
+                """
+        }
+        writeSQLite(profile.appendingPathComponent("Favicons"), sql)
+    }
+
+    /// A Firefox data folder whose default profile has `bookmarks` on its toolbar and an icon `side`
+    /// px wide in its favicons.sqlite for each page of `icons`.
+    private static func makeFirefoxData(_ root: URL, bookmarks: [String], icons: [(page: String, side: Int)]) {
+        let profile = root.appendingPathComponent("Profiles/test.default", isDirectory: true)
+        try? FileManager.default.createDirectory(at: profile, withIntermediateDirectories: true)
+        try? Data("[Profile0]\nName=default\nIsRelative=1\nPath=Profiles/test.default\nDefault=1\n".utf8).write(to: root.appendingPathComponent("profiles.ini"))
+        var places = """
+            CREATE TABLE moz_places (id INTEGER PRIMARY KEY, url LONGVARCHAR, title LONGVARCHAR);
+            CREATE TABLE moz_bookmarks (id INTEGER PRIMARY KEY, type INTEGER, fk INTEGER, parent INTEGER, position INTEGER,
+              title LONGVARCHAR, dateAdded INTEGER, guid TEXT);
+            INSERT INTO moz_bookmarks VALUES (1, 2, NULL, 0, 0, '', 0, 'root________'), (2, 2, NULL, 1, 0, 'toolbar', 0, 'toolbar_____');
+            """
+        for (i, url) in bookmarks.enumerated() {
+            places += "INSERT INTO moz_places VALUES (\(i + 1), '\(url)', ''); INSERT INTO moz_bookmarks VALUES (\(i + 3), 1, \(i + 1), 2, \(i), 'Mark \(i)', 0, 'mark\(i)');"
+        }
+        writeSQLite(profile.appendingPathComponent("places.sqlite"), places)
+        var sql = """
+            CREATE TABLE moz_icons (id INTEGER PRIMARY KEY, icon_url TEXT NOT NULL, fixed_icon_url_hash INTEGER NOT NULL, width INTEGER NOT NULL DEFAULT 0,
+              root INTEGER NOT NULL DEFAULT 0, color INTEGER, expire_ms INTEGER NOT NULL DEFAULT 0, data BLOB);
+            CREATE TABLE moz_pages_w_icons (id INTEGER PRIMARY KEY, page_url TEXT NOT NULL, page_url_hash INTEGER NOT NULL);
+            CREATE TABLE moz_icons_to_pages (page_id INTEGER NOT NULL, icon_id INTEGER NOT NULL, expire_ms INTEGER NOT NULL DEFAULT 0,
+              PRIMARY KEY (page_id, icon_id)) WITHOUT ROWID;
+            """
+        for (i, icon) in icons.enumerated() {
+            sql += """
+                INSERT INTO moz_icons(id, icon_url, fixed_icon_url_hash, width, data) VALUES (\(i + 1), 'https://icons.test/\(i + 1).png', \(i + 1), \(icon.side), \(squarePNG(icon.side)));
+                INSERT INTO moz_pages_w_icons VALUES (\(i + 1), '\(icon.page)', \(i + 1));
+                INSERT INTO moz_icons_to_pages(page_id, icon_id) VALUES (\(i + 1), \(i + 1));
+                """
+        }
+        writeSQLite(profile.appendingPathComponent("favicons.sqlite"), sql)
+    }
+
+    /// A square PNG `side` px wide, as an SQL blob literal.
+    private static func squarePNG(_ side: Int) -> String {
+        let image = NSImage(size: NSSize(width: side, height: side), flipped: false) { r in NSColor.orange.setFill(); r.fill(); return true }
+        return "X'" + (FaviconCache.png(image) ?? Data()).map { String(format: "%02x", $0) }.joined() + "'"
+    }
+
+    private static func writeSQLite(_ file: URL, _ sql: String) {
+        var db: OpaquePointer?
+        sqlite3_open(file.path, &db)
+        defer { sqlite3_close(db) }
+        expect(sqlite3_exec(db, sql, nil, nil, nil) == SQLITE_OK, "the test's database \(file.lastPathComponent) is written")
+    }
+
+    /// The icon a key has in Cra's Favicons folder.
+    @MainActor
+    private static func savedFavicon(_ key: String?) -> Data? {
+        key.flatMap { try? Data(contentsOf: AppPaths.favicons.appendingPathComponent(FaviconCache.fileName($0))) }
+    }
+
+    /// How many pixels wide the image in a file is.
+    private static func pixelsWide(_ path: String?) -> Int? {
+        path.flatMap { try? Data(contentsOf: URL(fileURLWithPath: $0)) }.flatMap(NSBitmapImageRep.init(data:))?.pixelsWide
+    }
+
+    // promise: #742
+    /// Yab import keeps a tab whatever its address, and a kept tab pinned with a page that can't be
+    /// imported comes over pinned, at the page it shows. A copy of Tests/Fixtures/Yab with such tabs.
+    private static func yabKeepsAnyAddress() throws {
+        let fm = FileManager.default
+        let dir = fm.temporaryDirectory.appendingPathComponent("cra-yab-\(UUID().uuidString)", isDirectory: true)
+        defer { try? fm.removeItem(at: dir) }
+        try fm.copyItem(at: URL(fileURLWithPath: #filePath).deletingLastPathComponent().appendingPathComponent("Fixtures/Yab"), to: dir)
+        let session = dir.appendingPathComponent("session.json")
+        var root = try JSONSerialization.jsonObject(with: Data(contentsOf: session)) as! [String: Any]
+        let rows = root["tabs"] as! [[String: Any]]
+        let kept: [[String: Any]] = [
+            ["id": "k", "url": "file:///Users/me/notes.html", "title": "Notes", "kept": true],
+            ["id": "s", "url": "https://status.example.com/now", "title": "Status now", "kept": true, "home": "about:newtab", "homeTitle": "New Tab"],
+        ]
+        let open = ["javascript:void(document.title)", "chrome://settings/", "chrome://newtab/", "blob:https://news.example.com/5f1c"]
+            .enumerated().map { ["id": "o\($0.offset)", "url": $0.element, "title": $0.element] as [String: Any] }
+        root["tabs"] = rows.filter { $0["kept"] as? Bool == true || $0["pin"] != nil } + kept + rows.filter { $0["kept"] == nil && $0["pin"] == nil } + open
+        try JSONSerialization.data(withJSONObject: root).write(to: session)
+
+        let personal = try YabImporter.plan(supportDir: dir, pinsInEverySpace: nil).spaces[0]
+        expect(personal.pinned.compactMap(\.url).contains("file:///Users/me/notes.html"), "a kept tab on a file on disk comes over")
+        expect(personal.pinned.last?.url == "https://status.example.com/now" && personal.pinned.last?.pageTitle == "Status now",
+               "a kept tab pinned with a new tab page comes over pinned, at the page it shows and that page's title")
+        expect(personal.today.compactMap(\.url) == ["https://news.example.com/", "javascript:void(document.title)", "chrome://settings/"],
+               "today's tabs come over whatever their address; about:blank, a new tab page and blob: left out")
+    }
+
     /// Chrome-family profiles (Tests/Fixtures/Chromium/Default): the last session's open tabs,
     /// bookmarks and which extensions are turned off.
     private static func chromiumProfile() {
         let profile = URL(fileURLWithPath: #filePath).deletingLastPathComponent().appendingPathComponent("Fixtures/Chromium/Default")
         let tabs = ChromiumImporter.openTabs(profile: profile)
-        expect(tabs.map(\.url) == ["https://example.com/one", "https://example.com/two-b"],
-               "open tabs: the selected navigation of each, closed tabs and chrome:// pages left out, in window order")
-        expect(tabs.map(\.pageTitle) == ["One", "Two, then Ü"], "titles come from the session's UTF-16 strings")
+        expect(tabs.map(\.url) == ["https://example.com/one", "https://example.com/two-b", "file:///Users/me/notes.html",
+                                   "javascript:void(document.title)", "chrome://settings/"],
+               "open tabs: the selected navigation of each, whatever its address, in window order; closed tabs, a new tab page, about:blank and blob: left out")
+        expect(tabs.prefix(2).map(\.pageTitle) == ["One", "Two, then Ü"], "titles come from the session's UTF-16 strings")
         let marks = ChromiumImporter.bookmarks(profile: profile)
-        expect(marks.bar.map(\.pageTitle) == ["Docs", "Reading"] && marks.bar[1].children.map(\.url) == ["https://example.com/read"],
-               "the bookmarks bar keeps folders with web pages, drops empty folders and file: links")
+        expect(marks.bar.map(\.pageTitle) == ["Docs", "Reading", "Local", "Tools"] && marks.bar[1].children.map(\.url) == ["https://example.com/read"],
+               "the bookmarks bar keeps file: links and folders with something in them, drops empty folders")
+        expect(marks.bar[2].url == "file:///etc/hosts", "a file: bookmark comes over")
+        expect(marks.bar[3].children.map(\.url) == ["javascript:void(document.title)", "chrome://settings/"],
+               "a folder of a bookmarklet and a browser page comes over with both")
         expect(marks.other.map(\.url) == ["https://example.com/other"], "other and mobile bookmarks come after")
         expect(ChromiumImporter.parseSession(Data("SNSS".utf8) + Data([4, 0, 0, 0]) + Data(repeating: 1, count: 16)).isEmpty,
                "an encrypted session (version 4) gives nothing rather than garbage")
         expect(ExtensionImporter.disabledIDs(inProfile: profile).contains("bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb")
                && !ExtensionImporter.disabledIDs(inProfile: profile).contains("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"),
                "an extension with disable_reasons is off, one in state 1 is on")
+    }
+
+    // promise: #742
+    /// Firefox (a profile made here, as Firefox writes it): bookmarks from places.sqlite and open
+    /// tabs from the session store come over whatever their address. Left out: a blank or new tab
+    /// page, a blob: and the place: queries Firefox keeps as smart bookmarks.
+    private static func firefoxImport() throws {
+        let root = try firefoxRoot()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let plan = try FirefoxImporter.plan(browser: "Firefox", root: root)
+        let marks = plan.spaces.first?.pinned ?? []
+        expect(marks.map(\.pageTitle) == ["News", "Notes", "Bookmarklet", "Settings", "Tools"],
+               "toolbar bookmarks come over whatever their address; place:, about:blank and blob: left out, and a folder of only place: ones")
+        expect(marks.compactMap(\.url) == ["https://example.com/news", "file:///Users/me/notes.html", "javascript:void(document.title)", "about:preferences"],
+               "each at its own address")
+        expect(marks.last?.children.compactMap(\.url) == ["javascript:alert(1)"], "a folder of a bookmarklet comes over")
+        expect(plan.spaces.first?.today.compactMap(\.url) == ["https://example.com/news", "file:///Users/me/notes.html",
+                                                              "javascript:void(document.title)", "about:preferences"],
+               "open tabs come over whatever their address; about:blank, about:newtab, about:home and blob: left out")
+    }
+
+    // promise: #742
+    /// Zen (a profile made here): tabs come over whatever their address, and a pinned tab whose
+    /// pinned page is a new tab page comes over pinned, at the page it shows.
+    private static func zenImport() throws {
+        let root = try firefoxRoot()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let plan = try ZenImporter.plan(root: root)
+        let home = plan.spaces.first
+        expect(home?.today.compactMap(\.url) == ["file:///Users/me/notes.html", "javascript:void(document.title)", "about:preferences"],
+               "Zen's tabs come over whatever their address; about:blank, about:newtab and blob: left out")
+        expect(home?.pinned.compactMap(\.url) == ["https://status.example.com/now"] && home?.pinned.first?.pageTitle == "Status now",
+               "a tab pinned with a new tab page comes over pinned, at the page it shows and that page's title")
+    }
+
+    // promise: #742
+    /// Safari's exported Bookmarks.html (Tests/Fixtures/Safari): bookmarks come over whatever
+    /// their address, and a folder of only blank ones is left out.
+    private static func safariImport() throws {
+        let folder = URL(fileURLWithPath: #filePath).deletingLastPathComponent().appendingPathComponent("Fixtures/Safari")
+        let pinned = try SafariImporter.read(folder).plan.spaces.first?.pinned ?? []
+        expect(pinned.map(\.pageTitle) == ["News", "Notes", "Bookmarklet", "Open in Safari", "Tools"],
+               "Favorites and folders come over whatever their address; about:blank and blob: left out, and a folder of only about:blank")
+        expect(pinned.compactMap(\.url) == ["https://example.com/news", "file:///Users/me/notes.html", "javascript:void(document.title)",
+                                            "x-safari-https://example.com/"], "each at its own address")
+    }
+
+    /// A Firefox root as Firefox and Zen write it: profiles.ini, then one profile with
+    /// places.sqlite, Firefox's session store and Zen's sidebar file, each with tabs and
+    /// bookmarks at every kind of address.
+    private static func firefoxRoot() throws -> URL {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent("cra-firefox-\(UUID().uuidString)", isDirectory: true)
+        let profile = root.appendingPathComponent("abc.default-release", isDirectory: true)
+        try FileManager.default.createDirectory(at: profile, withIntermediateDirectories: true)
+        try Data("[Profile0]\nName=default-release\nIsRelative=1\nPath=abc.default-release\nDefault=1\n".utf8)
+            .write(to: root.appendingPathComponent("profiles.ini"))
+        var db: OpaquePointer?
+        sqlite3_open(profile.appendingPathComponent("places.sqlite").path, &db)
+        sqlite3_exec(db, """
+            CREATE TABLE moz_places (id INTEGER PRIMARY KEY, url TEXT, title TEXT);
+            CREATE TABLE moz_bookmarks (id INTEGER PRIMARY KEY, type INTEGER, fk INTEGER, parent INTEGER, position INTEGER,
+                                        title TEXT, guid TEXT, dateAdded INTEGER);
+            INSERT INTO moz_places VALUES (1, 'https://example.com/news', 'News'), (2, 'file:///Users/me/notes.html', 'Notes'),
+                (3, 'javascript:void(document.title)', ''), (4, 'about:preferences', ''), (5, 'place:sort=8&maxResults=10', ''),
+                (6, 'about:blank', ''), (7, 'blob:https://example.com/5f1c', ''), (8, 'place:type=6', ''), (9, 'javascript:alert(1)', '');
+            INSERT INTO moz_bookmarks VALUES (1, 2, NULL, 0, 0, '', 'root________', 0), (3, 2, NULL, 1, 0, 'toolbar', 'toolbar_____', 0),
+                (10, 1, 1, 3, 0, 'News', 'b10', 0), (11, 1, 2, 3, 1, 'Notes', 'b11', 0), (12, 1, 3, 3, 2, 'Bookmarklet', 'b12', 0),
+                (13, 1, 4, 3, 3, 'Settings', 'b13', 0), (14, 1, 5, 3, 4, 'Most Visited', 'b14', 0), (15, 1, 6, 3, 5, 'Blank', 'b15', 0),
+                (16, 1, 7, 3, 6, 'Download', 'b16', 0), (17, 2, NULL, 3, 7, 'Smart', 'b17', 0), (18, 1, 8, 17, 0, 'Recent Tags', 'b18', 0),
+                (19, 2, NULL, 3, 8, 'Tools', 'b19', 0), (20, 1, 9, 19, 0, 'Alert', 'b20', 0);
+            """, nil, nil, nil)
+        sqlite3_close(db)
+        func entry(_ url: String) -> [String: Any] { ["entries": [["url": url, "title": url]], "index": 1, "zenWorkspace": "s1"] }
+        let addresses = ["https://example.com/news", "file:///Users/me/notes.html", "javascript:void(document.title)", "about:preferences",
+                         "about:blank", "about:newtab", "about:home", "blob:https://example.com/5f1c"]
+        try mozLz4(["windows": [["tabs": addresses.map(entry)]]]).write(to: profile.appendingPathComponent("sessionstore.jsonlz4"))
+        var pinned = entry("https://status.example.com/now")
+        pinned["entries"] = [["url": "https://status.example.com/now", "title": "Status now"]]
+        pinned["pinned"] = true
+        pinned["_zenPinnedInitialState"] = ["entry": ["url": "about:newtab", "title": "New Tab"]]
+        let zenTabs = [pinned] + ["file:///Users/me/notes.html", "javascript:void(document.title)", "about:preferences",
+                                  "about:blank", "about:newtab", "blob:https://example.com/5f1c"].map(entry)
+        try mozLz4(["spaces": [["uuid": "s1", "name": "Home", "position": 0]], "tabs": zenTabs, "folders": [Any]()])
+            .write(to: profile.appendingPathComponent("zen-sessions.jsonlz4"))
+        return root
+    }
+
+    /// Firefox's mozLz4: "mozLz40\0", the size as a little-endian uint32, one raw LZ4 block.
+    private static func mozLz4(_ object: Any) throws -> Data {
+        let json = try JSONSerialization.data(withJSONObject: object)
+        var block = Data(count: json.count + json.count / 255 + 64)
+        let n = block.withUnsafeMutableBytes { out in json.withUnsafeBytes { src in
+            compression_encode_buffer(out.bindMemory(to: UInt8.self).baseAddress!, out.count,
+                                      src.bindMemory(to: UInt8.self).baseAddress!, json.count, nil, COMPRESSION_LZ4_RAW)
+        } }
+        var size = UInt32(json.count).littleEndian
+        return Data("mozLz40\0".utf8) + Data(bytes: &size, count: 4) + block.prefix(n)
     }
 
     /// A browser someone has already deleted still leaves its profile behind, and the import
@@ -506,6 +969,36 @@ enum StoreTests {
         let missing = ImportSource(id: "brave", name: "Brave", bundleID: "app.cra.tests.not-installed", kind: .chromium,
                                    dataDir: root.deletingLastPathComponent().appendingPathComponent("cra-none-\(UUID().uuidString)"))
         expect(!missing.isAvailable && !missing.needsFullDiskAccess, "a browser never used is neither offered nor asks")
+    }
+
+    // promise: #757
+    /// The import list decides from a browser's own folder being there, never from what's inside:
+    /// reading inside Chrome's folder on first launch made macOS show "Data Access Blocked … tried
+    /// to access your data from other apps" before anything was picked (#757). A folder with
+    /// nothing readable in it is offered; reading it waits until it's picked.
+    private static func importListReadsNothingInsideABrowsersFolder() {
+        let fm = FileManager.default
+        let root = fm.temporaryDirectory.appendingPathComponent("cra-757-\(UUID().uuidString)", isDirectory: true)
+        try? fm.createDirectory(at: root, withIntermediateDirectories: true)
+        try? fm.setAttributes([.posixPermissions: 0o000], ofItemAtPath: root.path)
+        defer {
+            try? fm.setAttributes([.posixPermissions: 0o700], ofItemAtPath: root.path)
+            try? fm.removeItem(at: root)
+        }
+        let chrome = ImportSource(id: "chrome", name: "Chrome", bundleID: "app.cra.tests.not-installed", kind: .chromium, dataDir: root)
+        try? fm.setAttributes([.posixPermissions: 0o700], ofItemAtPath: root.path)
+        expect(chrome.isAvailable, "an empty Chrome folder that's there is offered: whether it holds a profile shows once it's picked")
+        try? fm.setAttributes([.posixPermissions: 0o000], ofItemAtPath: root.path)
+        expect(chrome.isAvailable, "and so is one macOS won't let Cra read")
+        let arcHome = fm.temporaryDirectory.appendingPathComponent("cra-757-arc-\(UUID().uuidString)", isDirectory: true)
+        try? fm.createDirectory(at: arcHome, withIntermediateDirectories: true)
+        defer { try? fm.removeItem(at: arcHome) }
+        let arc = ImportSource(id: "arc", name: "Arc", bundleID: "app.cra.tests.not-installed", kind: .arc,
+                               dataDir: arcHome.appendingPathComponent("User Data"), ownFolder: arcHome)
+        expect(arc.isAvailable, "Arc is offered from its own folder, not from StorableSidebar.json inside it")
+        let gone = ImportSource(id: "brave", name: "Brave", bundleID: "app.cra.tests.not-installed", kind: .chromium,
+                                dataDir: root.appendingPathComponent("never-made"))
+        expect(!gone.isAvailable, "a browser whose folder isn't there is listed dimmed")
     }
 
     /// Chrome signed in to a Google account keeps the bookmarks saved there in AccountBookmarks,
@@ -1168,6 +1661,58 @@ enum StoreTests {
         expect(suggested(nil) == ["https://example.com/home", "https://example.com/both"], "Default's bar: \(suggested(nil))")
         expect(store.history["https://example.com/both"]?.profiles == ["default", work.id.uuidString], "each profile once, in visit order")
         expect(store.history["https://example.com/both"]?.visitCount == 3, "visits still count across profiles")
+    }
+
+    // promise: #729
+    /// history.json from before #609 has no profiles, so every profile's ⌘T suggested it. At launch each
+    /// such entry takes the profiles whose Chromium History has its page: Work's page is suggested on
+    /// Work only, Default's on Default only; one no History has stays on every profile. A History that
+    /// can't be read changes nothing.
+    @MainActor
+    private static func historyFromBeforeProfilesTakesThemFromChromium() {
+        func old(_ url: String) -> HistoryEntry {
+            HistoryEntry(url: url, title: "Old", lastVisit: Date(timeIntervalSince1970: 1_700_000_000), visitCount: 2)
+        }
+        let urls = ["https://example.com/work-only", "https://example.com/home-only", "https://example.com/expired"]
+        JSONStore<[HistoryEntry]>("history.json").saveNow(urls.map(old))
+        let store = AppComposition(clock: ManualScheduler()).store
+        let work = store.createProfile(name: "Work")
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent("cra-chromium-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        func history(_ folder: String, _ pages: [String]) {
+            let dir = root.appendingPathComponent(folder, isDirectory: true)
+            try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+            var db: OpaquePointer?
+            sqlite3_open(dir.appendingPathComponent("History").path, &db)
+            sqlite3_exec(db, "CREATE TABLE urls (id INTEGER PRIMARY KEY, url LONGVARCHAR, title LONGVARCHAR)", nil, nil, nil)
+            for p in pages { sqlite3_exec(db, "INSERT INTO urls (url, title) VALUES ('\(p)', '')", nil, nil, nil) }
+            sqlite3_close(db)
+        }
+        func attribute() {
+            var finished = false
+            store.attributeHistoryProfiles(chromium: root) { finished = true }
+            let deadline = Date().addingTimeInterval(10)
+            while !finished && Date() < deadline { RunLoop.main.run(until: Date().addingTimeInterval(0.01)) }
+            expect(finished, "the attribution finishes")
+        }
+        func suggested(_ profile: UUID?) -> Set<String> {
+            Set(store.history.values.filter { urls.contains($0.url) && CommandBarProfileScope.suggests($0, on: profile) }.map(\.url))
+        }
+        expect(urls.allSatisfy { store.history[$0]?.profiles == nil }, "entries from before #609 load with no profile")
+
+        // Work's History is there but isn't a Chromium History: nothing changes.
+        try? FileManager.default.createDirectory(at: root.appendingPathComponent(work.directoryName), withIntermediateDirectories: true)
+        try? Data("not a database".utf8).write(to: root.appendingPathComponent(work.directoryName).appendingPathComponent("History"))
+        history("Default", ["https://example.com/home-only"])
+        attribute()
+        expect(urls.allSatisfy { store.history[$0]?.profiles == nil }, "an unreadable History changes nothing")
+
+        try? FileManager.default.removeItem(at: root.appendingPathComponent(work.directoryName))
+        history(work.directoryName, ["https://example.com/work-only", "https://example.com/other"])
+        attribute()
+        expect(suggested(work.id) == ["https://example.com/work-only", "https://example.com/expired"], "Work's bar: \(suggested(work.id))")
+        expect(suggested(nil) == ["https://example.com/home-only", "https://example.com/expired"], "Default's bar: \(suggested(nil))")
+        expect(store.history["https://example.com/work-only"]?.visitCount == 2, "the entry keeps its visits")
     }
 
     /// A file that can't be read or written says so (a fault) instead of failing silently.

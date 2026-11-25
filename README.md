@@ -15,7 +15,8 @@
   <a href="https://apps.apple.com/app/id6834101298">iPhone (App Store)</a> ·
   <a href="https://crabrowser.app">crabrowser.app</a> ·
   <a href="https://crabrowser.app/release-notes">What's new</a> ·
-  <a href="https://crabrowser.app/help">Help</a>
+  <a href="https://crabrowser.app/help">Help</a> ·
+  <a href="https://discord.gg/nQMSBTgFRy">Discord</a>
 </p>
 
 <p align="center">
@@ -138,8 +139,8 @@ anonymous daily usage stats and crash reports, never the sites you visit
 requests to more than 22,000 ad and tracker domains.
 
 Pages run in Chromium's sandbox with site isolation, passwords and cookies are encrypted
-with a key in your Keychain, and new Chromium releases are checked daily and shipped as
-signed updates. [crabrowser.app/security](https://crabrowser.app/security) says what is
+with a key in your Keychain, and Chrome's security fixes are checked hourly and shipped
+as signed updates. [crabrowser.app/security](https://crabrowser.app/security) says what is
 and isn't covered. To report a vulnerability, see [SECURITY.md](SECURITY.md).
 
 ## Support Cra

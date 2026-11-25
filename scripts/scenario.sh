@@ -47,6 +47,9 @@
 #                               import leaves an extension
 #   profile <folder>            its contents copied into the data folder before launch: files an
 #                               older Cra left (Tests/Fixtures/CEFProfile, Cra on CEF's cookies)
+#   hold-fds                    Cra starts with descriptors 3 and 4 already open (/dev/null), as a launcher that leaks
+#                               them, or macOS's own files opened before Chromium starts, leave them: where Chrome's
+#                               --remote-debugging-pipe has to go (#752)
 #   home                        a throwaway home folder, so downloads stay out of ~/Downloads
 #   crash-report <file>         copied into the throwaway home's Library/Logs/DiagnosticReports
 #                               before launch, as macOS leaves one (needs home)
@@ -62,6 +65,9 @@
 #                               (requires screen), as Cra comes forward for it as for a mouse (#659)
 #   click toolbar-empty double  a real double click the same way on the focused page's toolbar where no button is (#685)
 #   click page-top double       the same 5 pt into the focused page's top (#685)
+#   click sidebar-empty         a real click the same way on the docked sidebar's empty space, under its rows (#722)
+#   click row <id> [move]       a real click the same way on the middle of the sidebar row for that item; with `move`
+#                               the pointer only moves there, as a hand rests it on the row (#743)
 #   bare-helper <suffix>        runs the engine's "Cra Helper (<suffix>)" with no arguments, as macOS launches the
 #                               Alerts helper for a notification click after it quit; fails unless it exits 0 in 10 s
 #   replace-app [chrome]        Cra.app replaced while Cra runs, as `brew upgrade --greedy` does: a scenario with this
@@ -426,10 +432,13 @@ while read -r _ f; do cp -R "$(expand "$f")/." "$DATA/"; done < <(grep '^profile
 while read -r _ f; do mkdir -p "$DATA/home/Library/Logs/DiagnosticReports" && cp "$(expand "$f")" "$DATA/home/Library/Logs/DiagnosticReports/"; done < <(grep '^crash-report ' "$FILE")
 for i in "${!app_env[@]}"; do app_env[$i]="$(expand "${app_env[$i]}")"; done
 
+# hold-fds: this shell holds 3 and 4 open while it starts Cra, so Cra inherits them (#752).
+grep -q '^hold-fds' "$FILE" && exec 3</dev/null 4</dev/null
 CRA_DATA_DIR="$DATA" CRA_COMMAND_FILE="$CMD" CRA_HITCH_LOG="$HITCH" CRA_TEST_BACKGROUND=1 CRA_WEBKIT_HOSTS=localhost \
   CRA_ARC_DIR="$FIXTURES/Arc" CRA_FLAGS="${CRA_FLAGS:-}" \
   "${app_env[@]}" "$EXE" ${app_args[@]+"${app_args[@]}"} >"$OUT/stdout.log" 2>&1 &
 PID=$!
+grep -q '^hold-fds' "$FILE" && exec 3<&- 4<&-
 PIDS+=("$PID")
 
 cleanup() {
@@ -575,9 +584,12 @@ while IFS= read -r raw || [ -n "$raw" ]; do
         little-close) ask="littleClose=point"; mark="little close point:" ;;
         toolbar-empty) ask="toolbarDoubleClick=point"; mark="toolbar empty point:" ;;
         page-top) ask="pageTop=point"; mark="page top point:" ;;
+        sidebar-empty) ask="sidebarEmpty=point"; mark="sidebar empty point:" ;;
+        row) ask="rowPoint=${3:-}"; mark="row point:" ;;
         *) problem "click: unknown target ${2:-}"; continue ;;
       esac
       count=1; [ "${3:-}" = "double" ] && count=2
+      [ "${2:-}" = row ] && [ "${4:-}" = "move" ] && count=0
       [ -x "$OUT/click" ] || clang -fobjc-arc -framework AppKit "$ROOT/scripts/hid-click/click.m" -o "$OUT/click" 2>"$OUT/click-build.log"
       [ -x "$OUT/click" ] || { problem "the click helper did not build (click-build.log)"; continue; }
       seen=$(cat "$DATA"/cra*.log 2>/dev/null | grep -c "$mark")
@@ -623,7 +635,7 @@ while IFS= read -r raw || [ -n "$raw" ]; do
       fi
       rm -rf "$APP" && mv "$next" "$APP"
       echo "  Cra.app replaced by $version${2:+ on another Chrome}" ;;
-    fresh|requires|port|seed|env|arg|extension|profile|home|crash-report) ;;
+    fresh|requires|port|seed|env|arg|extension|profile|home|crash-report|hold-fds) ;;
     *) problem "unknown scenario line: $line" ;;
   esac
 done < "$FILE"
