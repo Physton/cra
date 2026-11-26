@@ -51,6 +51,7 @@
 #include "base/version_info/version_info.h"
 #include "chrome/app/chrome_command_ids.h"
 #include "chrome/browser/browser_process.h"
+#include "chrome/browser/external_protocol/external_protocol_handler.h"
 #include "chrome/browser/ui/browser_commands.h"
 #include "chrome/grit/generated_resources.h"
 #include "components/renderer_context_menu/render_view_context_menu_base.h"
@@ -208,6 +209,7 @@ extern "C" int CraEngineMain(int argc, const char** argv);
 - (void)devToolsOpened:(BrowserWindowInterface*)devtools;
 - (void)devToolsClosed:(BrowserWindowInterface*)devtools;
 - (void)devToolsShowsPanel:(NSString*)panel;
+- (void)devToolsFrontendWantsKeys;
 - (void)devToolsFrontendDocked:(BOOL)docked;
 - (void)devToolsFrontendPageBounds:(NSRect)bounds;
 - (void)makeChromeActiveTab;
@@ -730,7 +732,9 @@ void MakeHostWindow(NSWindow* window) {
 }
 
 // The DevTools frontend of a page of Cra's: the panel it shows, on load and on every switch, so ⌥⌘J and Network
-// tell a switch from a close (GitHub #138), as the CEF bridge's frontend hooks report it.
+// tell a switch from a close (GitHub #138), as the CEF bridge's frontend hooks report it. And when the element
+// picker lets go (an element picked on the page, or Esc), the frontend asks for the keys: the click that picked
+// left them with the page, and the arrows and DevTools' shortcuts are for the element just picked.
 const char kDevToolsPanelScript[] =
     "(function(){if(window.__craPanel)return;window.__craPanel=1;"
     "function find(root,sel){var r=root.querySelector(sel);if(r)return r;var all=root.querySelectorAll('*');"
@@ -738,18 +742,25 @@ const char kDevToolsPanelScript[] =
     "var now=null,n=0,w=setInterval(function(){var e=find(document,'#tab-elements'),tabs=e&&e.parentNode;"
     "if(tabs){clearInterval(w);var report=function(){var t=tabs.querySelector('.tabbed-pane-header-tab.selected');"
     "var p=t&&t.id.indexOf('tab-')==0?t.id.slice(4):null;if(p&&p!==now){now=p;console.log('__cra_devtools_panel:'+p);}};"
-    "report();new MutationObserver(report).observe(tabs,{attributes:true,subtree:true,attributeFilter:['class']});return;}"
-    "if(++n>200)clearInterval(w);},150);})();";
+    "report();new MutationObserver(report).observe(tabs,{attributes:true,subtree:true,attributeFilter:['class']});"
+    "picker(0);return;}if(++n>200)clearInterval(w);},150);"
+    // The picker's action is registered a moment after the tabs show.
+    "function picker(k){import('./ui/legacy/legacy.js').then(function(UI){var r=UI.ActionRegistry.ActionRegistry.instance();"
+    "if(!r.hasAction('elements.toggle-element-search')){if(k<50)setTimeout(function(){picker(k+1);},100);return;}"
+    "r.getAction('elements.toggle-element-search').addEventListener('Toggled',function(e){"
+    "if(!e.data)console.log('__cra_devtools_keys');});});}})();";
 
 // The frontend docked in Cra's card, as on CEF (Sources/CraCEF/CraCEF.mm, kCraDevToolsHooks): Chrome's DevTools window
 // is never shown and stays undocked (patches/cra-devtools.patch), while the frontend loads with can_dock=true, so
 // it draws the page's place, its splitter, its close button and its dock menu. Its embedder calls for docking come
 // back here as console messages instead of going to Chrome: setIsDocked (acknowledged at once; Cra lays the window
-// out), setInspectedPageBounds (where Cra puts the page) and closeWindow (the close button).
+// out), setInspectedPageBounds (where Cra puts the page), closeWindow (the close button) and bringToFront (the
+// frontend asks for the keys: Chrome would activate its never-shown window).
 const char kDevToolsDockScript[] =
     "(function(){var h=window.InspectorFrontendHost;if(!h||h.__craDock)return;h.__craDock=1;"
     "if(!/[?&]can_dock=true/.test(location.search))return;"
     "h.closeWindow=function(){console.log('__cra_devtools_close');};"
+    "h.bringToFront=function(){console.log('__cra_devtools_keys');};"
     "var sent=false;"
     "h.setInspectedPageBounds=function(b){sent=true;try{console.log('__cra_devtools_bounds:'+JSON.stringify("
     "{x:b.x,y:b.y,width:b.width,height:b.height}));}catch(e){}};"
@@ -782,10 +793,13 @@ class DevToolsFrontendObserver : public content::WebContentsObserver {
                                 const std::optional<std::u16string>& stack) override {
     constexpr std::u16string_view kPanel = u"__cra_devtools_panel:";
     constexpr std::u16string_view kClose = u"__cra_devtools_close";
+    constexpr std::u16string_view kKeys = u"__cra_devtools_keys";
     constexpr std::u16string_view kDocked = u"__cra_devtools_docked:";
     constexpr std::u16string_view kBounds = u"__cra_devtools_bounds:";
     if (message.starts_with(kPanel) && message.size() > kPanel.size()) {
       [page_ devToolsShowsPanel:base::SysUTF16ToNSString(message.substr(kPanel.size()))];
+    } else if (message == kKeys) {
+      [page_ devToolsFrontendWantsKeys];
     } else if (message == kClose) {
       // Later: closing destroys this observer's WebContents.
       CraBrowser* page = page_;
@@ -1541,6 +1555,10 @@ class StrayWindows : public BrowserCollectionObserver, public TabStripModelObser
       // frontend takes focus (a click in it), and Cra's window, where the frontend is, lost the keys. Chromium then
       // dropped mouse moves (no splitter cursor, no hover) and the next click only made Cra's window key again.
       MakeHostWindow(window);
+      // Out of Mission Control and ⌘`: on screen, though never seen (Mission Control showed one empty window per page
+      // that had DevTools, GitHub #778). Only DevTools': a profile's page host is the parent of extension popups,
+      // which Cra finds by that chain, and keeps the collection behaviour it had.
+      window.collectionBehavior |= NSWindowCollectionBehaviorTransient | NSWindowCollectionBehaviorIgnoresCycle;
       Later(base::BindOnce(&StrayWindows::TakeDevTools, base::Unretained(this), browser->GetWeakPtr()));
       return;
     }
@@ -1813,6 +1831,35 @@ NSView* __weak g_last_press_view = nil;
 NSEventModifierFlags g_last_press_modifiers = 0;
 NSTimeInterval g_last_press_time = -1;
 BOOL (^g_app_link_handler)(CraBrowser*, NSString*, BOOL) = nil;
+// The app link the handler is asked about while it runs (GitHub #785): the origin that started it, whether Chrome may
+// remember "Always allow" for that origin, and whether it already did for this scheme
+// (protocol_handler.allowed_origin_protocol_pairs, as Chrome's ExternalProtocolDialog keeps it).
+std::optional<url::Origin>& AppLinkOrigin() {
+  static auto* origin = new std::optional<url::Origin>();
+  return *origin;
+}
+bool g_app_link_rememberable = false;
+bool g_app_link_allowed = false;
+
+// Asks Cra's app about `url` from `page`, with what Chrome knows about the origin that started it.
+bool AskAppLink(CraBrowser* page, content::WebContents* contents, const GURL& url, bool user_gesture,
+                const std::optional<url::Origin>& origin) {
+  if (!g_app_link_handler) {
+    return false;
+  }
+  const url::Origin* initiator = origin && !origin->opaque() ? &*origin : nullptr;
+  AppLinkOrigin() = initiator ? std::optional<url::Origin>(*initiator) : std::nullopt;
+  g_app_link_rememberable = ExternalProtocolHandler::MayRememberAllowDecisionsForThisOrigin(initiator);
+  Profile* profile = Profile::FromBrowserContext(contents->GetBrowserContext());
+  g_app_link_allowed = g_app_link_rememberable && profile &&
+                       ExternalProtocolHandler::GetBlockState(url.GetScheme(), initiator, profile) ==
+                           ExternalProtocolHandler::DONT_BLOCK;
+  bool handled = g_app_link_handler(page, NS(url.spec()), user_gesture);
+  AppLinkOrigin().reset();
+  g_app_link_rememberable = false;
+  g_app_link_allowed = false;
+  return handled;
+}
 
 void NoteLastPress(NSEvent* event) {
   BOOL click = event.type == NSEventTypeLeftMouseUp;
@@ -1890,7 +1937,8 @@ bool LinkOpen(content::WebContents* source, const GURL& gurl, WindowOpenDisposit
     return false;
   }
   NSString* url = NS(gurl.spec());
-  if (g_app_link_handler && g_app_link_handler(page, url, user_gesture)) {
+  // A link or window.open: the page that asked is the origin that started it.
+  if (AskAppLink(page, source, gurl, user_gesture, source->GetPrimaryMainFrame()->GetLastCommittedOrigin())) {
     return true;
   }
   if (OpensLittleWindow(page, url, disposition, user_gesture) || OpensSplitPane(page, url, disposition, user_gesture)) {
@@ -1908,7 +1956,10 @@ bool LinkOpen(content::WebContents* source, const GURL& gurl, WindowOpenDisposit
 
 // Another app's address, or Cra's cra-boost:, from a page of Cra's: Cra's app asks about it (AppLinkPrompt). cra:
 // is Cra's own scripting scheme, which a page never drives.
-bool ExternalProtocol(content::WebContents* contents, const GURL& url, bool user_gesture) {
+bool ExternalProtocol(content::WebContents* contents,
+                      const GURL& url,
+                      bool user_gesture,
+                      const std::optional<url::Origin>& initiating_origin) {
   CraBrowser* page = BrowserFor(contents);
   if (!page) {
     return false;
@@ -1916,7 +1967,7 @@ bool ExternalProtocol(content::WebContents* contents, const GURL& url, bool user
   if (url.SchemeIs("cra")) {
     return true;
   }
-  return g_app_link_handler && g_app_link_handler(page, NS(url.spec()), user_gesture);
+  return AskAppLink(page, contents, url, user_gesture, initiating_origin);
 }
 
 // A page of Cra's own navigation, before its request goes out (the CEF bridge's OnBeforeBrowse): a clicked link
@@ -2732,6 +2783,12 @@ static TabSharingInfoBarDelegate* ShareInsteadBar(content::WebContents* contents
   }
 }
 
+- (void)devToolsFrontendWantsKeys {
+  if (_hasDevTools && [_delegate respondsToSelector:@selector(browserDevToolsWantsKeys:)]) {
+    [_delegate browserDevToolsWantsKeys:self];
+  }
+}
+
 - (void)devToolsShowsPanel:(NSString*)panel {
   if ([_delegate respondsToSelector:@selector(browser:devToolsShowsPanel:)]) {
     [_delegate browser:self devToolsShowsPanel:panel];
@@ -3526,6 +3583,16 @@ static extensions::MenuItem* CraFindMenuItem(const extensions::MenuItem::OwnedLi
   manager->ExecuteCommand(context, _contents, nullptr, content::ContextMenuParams(), item->id());
   return YES;
 }
+// "Always allow <origin> to open links of this type": kept in the page's profile as Chrome's external protocol dialog
+// keeps it (protocol_handler.allowed_origin_protocol_pairs), so that origin opens the app without asking (#785).
+- (void)allowAppLinkScheme:(NSString*)scheme fromOrigin:(NSString*)origin {
+  url::Origin allowed = url::Origin::Create(GURL(base::SysNSStringToUTF8(origin)));
+  if (!_contents || allowed.opaque() || !ExternalProtocolHandler::MayRememberAllowDecisionsForThisOrigin(&allowed)) {
+    return;
+  }
+  ExternalProtocolHandler::SetBlockState(base::SysNSStringToUTF8(scheme), allowed, ExternalProtocolHandler::DONT_BLOCK,
+                                         Profile::FromBrowserContext(_contents->GetBrowserContext()));
+}
 - (BOOL)uninstallExtension:(NSString*)extensionID {
   if (!_contents) {
     return NO;
@@ -4118,6 +4185,15 @@ class RendererReuseOnExit : public content::RenderProcessHostObserver {
 + (void)setAppLinkHandler:(BOOL (^)(CraBrowser*, NSString*, BOOL))handler {
   cra::g_app_link_handler = [handler copy];
 }
++ (NSString*)appLinkInitiatingOrigin {
+  return cra::AppLinkOrigin() ? NS(cra::AppLinkOrigin()->Serialize()) : nil;
+}
++ (BOOL)appLinkOriginIsRememberable {
+  return cra::g_app_link_rememberable;
+}
++ (BOOL)appLinkAllowedWithoutAsking {
+  return cra::g_app_link_allowed;
+}
 + (void)setViewSourceHandler:(void (^)(CraBrowser*, NSString*))handler {
   g_view_source_handler = [handler copy];
 }
@@ -4313,6 +4389,12 @@ views::View* PageHostBrowserView(BrowserWindowInterface* browser) {
                          ? nullptr
                          : g_browser_process->profile_manager()->GetProfileByPath(ProfileDir(profilePath));
   cra::SearchHistory(profile, text, maxCount, completion);
+}
++ (BOOL)deleteHistoryURL:(NSString*)url profilePath:(NSString*)profilePath {
+  Profile* profile = (!g_ready || g_quitting)
+                         ? nullptr
+                         : g_browser_process->profile_manager()->GetProfileByPath(ProfileDir(profilePath));
+  return cra::DeleteHistoryURL(profile, url);
 }
 + (NSInteger)loadStateOfProfile:(NSString*)profilePath {
   if (!g_ready || g_quitting) {

@@ -1,3 +1,4 @@
+import CraCEF
 import Foundation
 
 enum SuggestionKind: Equatable {
@@ -10,6 +11,7 @@ enum SuggestionKind: Equatable {
     case command(String)
     case switchSpace(UUID)
     case moveToSpace(UUID)
+    case revealFolder(UUID)
     case moveToFolder(UUID)
 }
 
@@ -27,6 +29,17 @@ struct Suggestion: Identifiable, Equatable {
     /// Matched only as scattered letters ("pota" in "grænselandsPOrTAl"): listed after the
     /// search engine's suggestions, which Arc shows instead of such matches.
     var loose = false
+    /// A search engine's suggestion that is an address (a `.history` row the user may never have visited).
+    var fromSearchEngine = false
+    /// A site the user may never have been to, whose icon is not asked for (SiteIconQueue): anything but
+    /// one of the user's tabs, archived tabs or visited pages.
+    var isPresetSite: Bool {
+        switch kind {
+        case .switchToTab, .archived: return false
+        case .history: return fromSearchEngine
+        default: return true
+        }
+    }
     var tabID: UUID? {
         if case .switchToTab(let id) = kind { return id }
         return nil
@@ -65,7 +78,7 @@ final class SuggestionEngine {
 
     /// `spaceShown` is the space the bar's window shows, which "Switch to" leaves out: a Little
     /// Window's own target (#316); nil, the focused space.
-    func suggestions(for rawQuery: String, mode: CommandBarMode, currentTabID: UUID?, spaceShown: UUID? = nil) -> SuggestionResult {
+    func suggestions(for rawQuery: String, mode: CommandBarMode, currentTabID: UUID?, spaceShown: UUID? = nil, folderSpace: UUID? = nil) -> SuggestionResult {
         let query = rawQuery.trimmingCharacters(in: .whitespaces)
         let q = query.lowercased()
         var result = SuggestionResult(query: query)
@@ -105,7 +118,7 @@ final class SuggestionEngine {
 
         // Arc's order: the row that supplies the inline completion comes first,
         // then what you typed, then everything else.
-        let completion = incognito ? inlineCompletion(q, candidates: items)
+        var completion = incognito ? inlineCompletion(q, candidates: items)
             : typedCompletion(q, items: &items) ?? inlineCompletion(q, candidates: items)
         if let completion, let idx = items.firstIndex(where: { $0.id == completion.candidateID }) {
             let c = items.remove(at: idx)
@@ -117,6 +130,19 @@ final class SuggestionEngine {
             items.insert(typed, at: 1)
         } else {
             items.insert(typed, at: 0)
+        }
+        if case .newTab = mode, let folderSpace, let space = store.space(folderSpace) {
+            // The bar shows `maxRows` rows: a folder named as typed comes first, and otherwise at most one
+            // whose name has a word starting with the query, so a letter or two never pushes the tabs out.
+            let folders = searchableFolders(in: space)
+            let named = folders.filter { $0.title.lowercased() == q }
+            let begins = folders.filter { f in
+                f.title.lowercased() != q && f.title.lowercased().split(whereSeparator: { !$0.isLetter && !$0.isNumber }).contains { $0.hasPrefix(q) }
+            }
+            let ranked = named + begins.prefix(1)
+            let exact = !named.isEmpty
+            items.insert(contentsOf: ranked, at: exact ? 0 : min(items.count, 2))
+            if exact { completion = nil }
         }
         if store.settings.searchSuggestions {
             let at = items.firstIndex(where: \.loose) ?? items.count
@@ -199,6 +225,25 @@ final class SuggestionEngine {
         /// The visited pages whose address was entered in the bar, for TypedCompletion (#667), with their entries.
         var typedPages: [TypedCompletion.Page] = []
         var typedEntries: [String: HistoryEntry] = [:]
+    }
+
+    private var folderRows: (space: UUID, rows: [Suggestion])?
+
+    private func searchableFolders(in space: Space) -> [Suggestion] {
+        if let folderRows, folderRows.space == space.id { return folderRows.rows }
+        var rows: [Suggestion] = []
+        func collect(in parent: UUID) {
+            for folder in store.children(of: parent) where folder.isFolder && !folder.isTabGroup {
+                rows.append(Suggestion(id: "reveal:\(folder.id)", kind: .revealFolder(folder.id),
+                                       title: folder.displayTitle, subtitle: "Folder", url: nil, symbol: "folder",
+                                       trailing: "Show in Sidebar", score: 0))
+                collect(in: folder.id)
+            }
+        }
+        collect(in: space.pinnedContainerID)
+        collect(in: space.todayContainerID)
+        folderRows = (space.id, rows)
+        return rows
     }
 
     private var index: SearchIndex?
@@ -292,15 +337,31 @@ final class SuggestionEngine {
         return i
     }
 
+    /// Arc's Delete Suggestion (#779): a visited page's row leaves the bar's profile's history, Cra's and Chromium's.
+    /// false for a row that isn't a visited page's (CraCore SuggestionDeletion).
+    @discardableResult
+    func delete(_ s: Suggestion) -> Bool {
+        guard !incognito, let url = SuggestionDeletion.page(rowID: s.id) else { return false }
+        store.deleteHistoryPage(url, profile: barProfile)
+        let deleted = CraCEFRuntime.deleteHistoryURL(url, profilePath: store.profilePath(profile: barProfile))
+        CraLog.note("command bar deleted a visited page\(deleted ? "" : " (Chromium's history not loaded)")")
+        chromium.forget(url)
+        index = nil
+        indexGeneration &+= 1
+        return true
+    }
+
     /// The window's space changed under the open bar (#721): the index holds the old space's tabs when the
     /// bar searches only the window's space, so the next listing reads them again.
     func spaceChanged() {
+        folderRows = nil
         index = nil
         indexGeneration &+= 1
     }
 
     /// The command bar opened or closed: what it searches may have changed since.
     func resetIndex() {
+        folderRows = nil
         index = nil
         indexGeneration &+= 1
         enginesRead = nil
@@ -371,7 +432,7 @@ final class SuggestionEngine {
             }
             guard !urls.contains(url) else { return nil }
             return Suggestion(id: "sugg:\(url)", kind: .history, title: r.text, subtitle: "", url: url,
-                              faviconKey: FaviconKey.key(for: url), symbol: "globe", trailing: nil, score: 0)
+                              faviconKey: FaviconKey.key(for: url), symbol: "globe", trailing: nil, score: 0, fromSearchEngine: true)
         }
     }
 

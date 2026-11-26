@@ -68,6 +68,8 @@
 #   click sidebar-empty         a real click the same way on the docked sidebar's empty space, under its rows (#722)
 #   click row <id> [move]       a real click the same way on the middle of the sidebar row for that item; with `move`
 #                               the pointer only moves there, as a hand rests it on the row (#743)
+#   click bar-delete <text>     a real click the same way on the ✕ of the open command bar's row whose address holds
+#                               <text>, after selecting that row (#779)
 #   bare-helper <suffix>        runs the engine's "Cra Helper (<suffix>)" with no arguments, as macOS launches the
 #                               Alerts helper for a notification click after it quit; fails unless it exits 0 in 10 s
 #   replace-app [chrome]        Cra.app replaced while Cra runs, as `brew upgrade --greedy` does: a scenario with this
@@ -78,7 +80,7 @@
 #   requires screen
 #   port <n>                   serve ${PAGE} on a fixed port (snapshots show the address)
 # The fixture server answers an address with ?delay=<s> (or &delay=<s>) that many seconds late, and /auth with an
-# HTTP sign-in (401 Basic) until the browser sends a user name and password.
+# HTTP sign-in (401 Basic) until the browser sends a user name and password, and /redirect?to=<path> with a 302 there.
 # ${FIXTURES}, ${ORIGIN} (that server's http://127.0.0.1:<port>, which also answers a POST with 204,
 # logs it to server.log and keeps its body in posts/), ${PAGE} (Tests/Fixtures/Pages/page.html from a local server, so it has a host
 # for developer mode and tab sleep), ${WEBKIT} (that server as http://localhost:<port>, a host the
@@ -294,7 +296,7 @@ class Server(http.server.ThreadingHTTPServer):
 class Handler(http.server.SimpleHTTPRequestHandler):
     # ?delay=<s> anywhere in the address: the answer (a page, or a 404) comes that many seconds late.
     def do_GET(self):
-        import base64, html, re, time
+        import base64, html, re, time, urllib.parse
         # /auth: a page behind a user name and password (HTTP Basic), as a router or an intranet asks for one:
         # 401 until the browser sends credentials, then a page titled with the user it signed in as.
         if self.path.startswith("/auth"):
@@ -313,6 +315,13 @@ class Handler(http.server.SimpleHTTPRequestHandler):
             self.send_header("Content-Length", str(len(body)))
             self.end_headers()
             self.wfile.write(body)
+            return
+        # /redirect?to=<path>: a 302 to that path on this server, as a link shortener or a sign-in hop answers.
+        if self.path.startswith("/redirect"):
+            to = re.search(r"[?&]to=([^&]+)", self.path)
+            self.send_response(302)
+            self.send_header("Location", urllib.parse.unquote(to.group(1)) if to else "/page.html")
+            self.end_headers()
             return
         m = re.search(r"[?&]delay=([0-9.]+)", self.path)
         if m:
@@ -586,6 +595,7 @@ while IFS= read -r raw || [ -n "$raw" ]; do
         page-top) ask="pageTop=point"; mark="page top point:" ;;
         sidebar-empty) ask="sidebarEmpty=point"; mark="sidebar empty point:" ;;
         row) ask="rowPoint=${3:-}"; mark="row point:" ;;
+        bar-delete) ask="commandBarDelete=${3:-}"; mark="command bar delete point:" ;;
         *) problem "click: unknown target ${2:-}"; continue ;;
       esac
       count=1; [ "${3:-}" = "double" ] && count=2
@@ -641,6 +651,11 @@ while IFS= read -r raw || [ -n "$raw" ]; do
 done < "$FILE"
 
 # Invariants.
+# A data file Cra can't read is set aside and Cra starts fresh, so a seed that doesn't decode runs the scenario on
+# a setup it never meant (#621's other-profile scenarios ran on Default only until 25 Nov 2026).
+if grep -q "unreadable, set aside as \.corrupt" "$DATA"/cra*.log "$OUT/stdout.log" 2>/dev/null; then
+  problem "a data file didn't load: $(grep -ho '[A-Za-z.-]* unreadable, set aside' "$DATA"/cra*.log "$OUT/stdout.log" 2>/dev/null | head -1)"
+fi
 if alive; then
   send "cra://debug?checkStore=1"; sleep 1
   rss=$(ps -o rss= -p "$PID" | tr -d ' ')

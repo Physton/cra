@@ -888,6 +888,7 @@ private final class LibraryListView: NSView, NSTextFieldDelegate, NSTableViewDat
                 app.openPeek(url: Easel(id: e.id).url, over: main)
                 CraLog.note("easel opens in Peek")
             }
+            v.share = { [weak self, actions] e in EaselShare.share(e.id, over: self?.window, toast: actions.showToast) }
             v.delete = { [weak self] e in self?.deleteEasel(e) }
             v.show(entries, ink: colors.isDark ? .white : .black)
             return v
@@ -944,7 +945,7 @@ private final class LibraryListView: NSView, NSTextFieldDelegate, NSTableViewDat
         }?.faviconKey
         if let i = favicons.image(forKey: key) { return i }
         // Never shown in a tab here: fetch the site's own icon, then draw the row again.
-        SiteIconLoader.shared.load(host: b.host, into: favicons) { [weak self] in self?.table.reloadData() }
+        SiteIconLoader.shared.want(.init(url: "https://\(b.host)/", iconKey: b.host, incognito: false), into: favicons) { [weak self] in self?.table.reloadData() }
         return nil
     }
 }

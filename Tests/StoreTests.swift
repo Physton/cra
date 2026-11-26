@@ -22,6 +22,7 @@ enum StoreTests {
         setenv("CRA_DIA_DIR", URL(fileURLWithPath: #filePath).deletingLastPathComponent().appendingPathComponent("Fixtures/Dia").path, 1)
         setenv("CRA_ARDIA_DIR", URL(fileURLWithPath: #filePath).deletingLastPathComponent().appendingPathComponent("Fixtures/Ardia").path, 1)
         setenv("CRA_YAB_DIR", URL(fileURLWithPath: #filePath).deletingLastPathComponent().appendingPathComponent("Fixtures/Yab").path, 1)
+        setenv("CRA_PHI_DIR", URL(fileURLWithPath: #filePath).deletingLastPathComponent().appendingPathComponent("Fixtures/Phi").path, 1)
 
         try arcImport()
         try arcKeepsAnyAddress()
@@ -30,6 +31,22 @@ enum StoreTests {
         try diaImport()
         try diaIconsFromItsDatabase()
         try ardiaImport()
+        try phiImport()
+        try arcImportReport()
+        try arcSpacesOnOneProfileCountTheirFavoritesOnce()
+        try arcArchiveBeyondItsLimitIsListed()
+        try arcTabThatIsNoLiveItemIsListed()
+        try diaImportReport()
+        try ardiaImportReport()
+        try yabImportReport()
+        try yabFavoritesCountAsYabHoldsThem()
+        try arcCraAddressesAreListed()
+        diaSidebarCraAddressesAreListed()
+        try diaLegacyLeftOutAreListed()
+        chromiumImportReport()
+        firefoxImportReport()
+        zenImportReport()
+        try safariImportReport()
         try yabImport()
         try yabOwnIcons()
         pinPickerReadsTheImportsIconStores()
@@ -48,6 +65,7 @@ enum StoreTests {
         chromiumManifestV2Import()
         zenFaviconSize()
         autoArchive()
+        autoArchiveCounts()
         longAutoArchive()
         profileAutoArchive()
         tabSleepCadence()
@@ -87,6 +105,7 @@ enum StoreTests {
         closeSuccessor()
         favoritesEmptyState()
         sharedFavorites()
+        removedFavoriteComesBackOnUndo()
         profileTabsSpaceBySpace()
         newDocumentApps()
         themePreview()
@@ -95,6 +114,7 @@ enum StoreTests {
         try arcLiveFolderImportsLive()
         try arcSpaceWithoutAnIconImportsAsADot()
         try arcSpaceIconTabGlyphImports()
+        try arcStubContainerBeforeTheSpaces()
         littleWindowProfile()
         tidyTabs()
         tidyExistingGroupIdentity()
@@ -163,6 +183,7 @@ enum StoreTests {
         expect(composition.store.integrityProblems().isEmpty, "the imported sidebar is sound")
         arcLinkRoutes(store: composition.store)
         arcProfiles(plan: plan, store: composition.store)
+        arcSiteProfiles(plan: plan, store: composition.store)
     }
 
     // promise: #742
@@ -304,6 +325,24 @@ enum StoreTests {
         expect(to("work.example.com") == .littleWindow(space: work), "a Little Arc in Work opens a Little Window in Work")
         expect(to("example.com/standup") == .space(home) && to("meet.google.com") == .mostRecentSpace, "space routes keep their space")
         expect(store.settings.defaultLinkDestination == .littleWindowInUse, "Little Arc as the default stays in the space in use")
+    }
+
+    // promise: #768
+    /// Arc's domainToProfilePreferences: the profile picked for each site in a Little Arc comes over on the
+    /// Cra profile its folder became.
+    @MainActor
+    private static func arcSiteProfiles(plan: ImportPlan, store: SidebarStore) {
+        let work = store.orderedSpaces.first { $0.title == "Work" }!, home = store.orderedSpaces.first { $0.title == "Home" }!
+        let client = store.profiles.first { $0.name == "Client" }
+        let sites = store.prefs.siteProfiles
+        expect(plan.settings.siteProfiles.map { "\($0.site) \($0.folder)" } == ["example.com Default", "other.example.com Profile 9", "work.example.com Profile 2"],
+               "the profile picked for each site in a Little Arc comes from the fixture's preferences, not this Mac's Arc")
+        expect(sites.profile(for: "https://work.example.com/a") == RememberedProfile(id: client?.id)
+               && sites.profile(for: "https://www.example.com/") == RememberedProfile(id: nil),
+               "each site keeps its Little Arc profile, on the Cra profile its folder became")
+        expect(sites.profile(for: "https://other.example.com/") == nil, "a site on a profile no imported space is on follows the window used last")
+        expect(sites.space(for: "https://work.example.com/", lastUsed: home.id, in: store.orderedSpaces) == work.id,
+               "so a Little Window on it opens in Work")
     }
 
     // promise: #131
@@ -456,6 +495,473 @@ enum StoreTests {
         expect(composition.store.integrityProblems().isEmpty, "the imported sidebar is sound")
     }
 
+    // MARK: Import reports
+
+    /// After an import the tabs, favorites and archive tiles each read "N of M" of their own kind,
+    /// on the base each showed before the import, so the numbers match. Arc's profile leaves
+    /// nothing out, and a second import of it counts what Cra already has as copied, not as skipped.
+    @MainActor
+    private static func arcImportReport() throws {
+        let plan = try ArcImporter.plan()
+        let store = AppComposition(clock: ManualScheduler()).store
+        let first = store.apply(plan, includeArchive: true, includeSettings: false)
+        let pinnedAndToday = plan.spaces.reduce(0) { $0 + $1.itemCount }
+        expect(first.report[.tabs] == ImportReport(.tabs, copied: pinnedAndToday) && first.report[.tabs].summary == "\(pinnedAndToday) of \(pinnedAndToday) tabs",
+               "the tabs tile counts the pinned and Today tabs, as before the import")
+        let download = ImportSkip(title: "Download", url: "blob:https://example.com/5f1c", reason: .onlyInItsBrowser, kind: .archive)
+        expect(first.report[.archive] == ImportReport(.archive, copied: 2, skipped: [download]) && first.report[.archive].summary == "2 of 3 tabs",
+               "the archive tile counts the archive, its blob: tab listed")
+        // Work's profile has no favorites of its own, so it shows Default's: Arc holds two favorites.
+        expect(plan.spaces.allSatisfy { $0.favorites.count == 2 } && first.report[.favorites] == ImportReport(.favorites, copied: 2),
+               "a space borrowing another profile's favorites counts them in that list, once, as Arc holds them")
+        let again = store.apply(plan, includeArchive: true, includeSettings: false)
+        expect(again.archived == 0, "the second import finds the archive already in Cra")
+        expect(again.report == first.report, "and counts it as copied: the same N of N, nothing listed")
+        for id in first.spaceIDs + again.spaceIDs { store.deleteSpace(id) }
+
+        // Favorites that belong to no space go to the focused one, where the second import finds them.
+        var favorites = ImportPlan(source: "Arc")
+        favorites.favorites = plan.spaces[0].favorites
+        _ = store.apply(favorites, includeArchive: false, includeSettings: false)
+        let twice = store.apply(favorites, includeArchive: false, includeSettings: false)
+        expect(twice.tabs == 0 && twice.report[.favorites] == ImportReport(.favorites, copied: favorites.favorites.count),
+               "favorites Cra already has count as copied, not as skipped")
+    }
+
+    /// Two Arc spaces on one profile share its favorites: the favorites tile counts the profile's
+    /// two, not two per space.
+    @MainActor
+    private static func arcSpacesOnOneProfileCountTheirFavoritesOnce() throws {
+        let fixture = URL(fileURLWithPath: #filePath).deletingLastPathComponent().appendingPathComponent("Fixtures/Arc/StorableSidebar.json")
+        var root = try JSONSerialization.jsonObject(with: Data(contentsOf: fixture)) as! [String: Any]
+        var sidebar = root["sidebar"] as! [String: Any]
+        var containers = sidebar["containers"] as! [[String: Any]]
+        let main = containers.firstIndex { $0["spaces"] != nil }!
+        var spaces = containers[main]["spaces"] as! [Any]
+        let work = spaces.firstIndex { ($0 as? String) == "work" }! + 1
+        var space = spaces[work] as! [String: Any]
+        space["profile"] = ["default": true]
+        spaces[work] = space
+        containers[main]["spaces"] = spaces
+        sidebar["containers"] = containers
+        root["sidebar"] = sidebar
+        let plan = try ArcImporter.plan(sidebar: JSONSerialization.data(withJSONObject: root))
+        expect(plan.spaces.map(\.profile) == [nil, nil] && plan.spaces.allSatisfy { $0.favorites.compactMap(\.url) == ["https://example.com/mail", "https://example.com/calendar"] },
+               "both spaces are on Default and carry its favorites")
+        expect(plan.report(includeArchive: false)[.favorites].summary == "2 of 2 favorites", "the tile reads the profile's two")
+        let store = AppComposition(clock: ManualScheduler()).store
+        let result = store.apply(plan, includeArchive: false, includeSettings: false)
+        expect(result.report[.favorites] == ImportReport(.favorites, copied: 2), "and so does the import")
+        for id in result.spaceIDs { store.deleteSpace(id) }
+    }
+
+    /// Cra takes Arc's newest 1500 archived tabs; the older ones are listed, and only when the
+    /// archive comes over.
+    @MainActor
+    private static func arcArchiveBeyondItsLimitIsListed() throws {
+        let sidebar = try Data(contentsOf: URL(fileURLWithPath: #filePath).deletingLastPathComponent().appendingPathComponent("Fixtures/Arc/StorableSidebar.json"))
+        let entries: [[String: Any]] = (0...1500).map { i in
+            ["sidebarItem": ["id": "old-\(i)", "data": ["tab": ["savedURL": "https://example.com/old/\(i)", "savedTitle": "Old \(i)"]]],
+             "reason": "auto", "archivedAt": 700000000.0 + Double(i)]
+        }
+        let plan = try ArcImporter.plan(sidebar: sidebar, archive: JSONSerialization.data(withJSONObject: ["items": entries]))
+        expect(plan.archive.count == 1500 && plan.archiveSkipped == [ImportSkip(title: "Old 0", url: "https://example.com/old/0", reason: .olderArchive(limit: 1500), kind: .archive)],
+               "the oldest archived tab past 1500 is listed as left out")
+        var archiveOnly = ImportPlan(source: "Arc")
+        archiveOnly.archiveSkipped = plan.archiveSkipped
+        let store = AppComposition(clock: ManualScheduler()).store
+        expect(!store.apply(archiveOnly, includeArchive: false, includeSettings: false).report[.archive].isShown,
+               "without the archive its skipped tabs aren't listed")
+        let archiveKept = store.apply(archiveOnly, includeArchive: true, includeSettings: false).report
+        expect(archiveKept[.archive].isShown && archiveKept[.archive].skipped == plan.archiveSkipped && archiveKept[.archive].skipped.first?.kind == .archive,
+               "with the archive and no space picked, they are on the archive tile")
+    }
+
+    /// A tab someone put in Arc's GitHub live folder by hand stands for no pull request: the live
+    /// folder refills itself and leaves it out, and the list says so.
+    @MainActor
+    private static func arcTabThatIsNoLiveItemIsListed() throws {
+        let fixture = URL(fileURLWithPath: #filePath).deletingLastPathComponent().appendingPathComponent("Fixtures/Arc/StorableSidebar.json")
+        var root = try JSONSerialization.jsonObject(with: Data(contentsOf: fixture)) as! [String: Any]
+        var sidebar = root["sidebar"] as! [String: Any]
+        var containers = sidebar["containers"] as! [[String: Any]]
+        let main = containers.firstIndex { $0["spaces"] != nil }!
+        var items = containers[main]["items"] as! [Any]
+        func item(_ id: String, children: [String] = [], data: [String: Any]) -> [Any] {
+            [id, ["id": id, "childrenIds": children, "createdAt": 800000000.0, "data": data] as [String: Any]]
+        }
+        let pr = "https://github.com/example/app/pull/1"
+        items += item("work-prs", children: ["work-pr1", "work-notes", "work-group"],
+                      data: ["list": ["automaticLiveFolderData": ["dataSource": ["github": [String: Any]()]]]])
+        items += item("work-pr1", data: ["tab": ["savedURL": pr, "savedTitle": "Pull 1", "liveItemID": ["url": ["_0": pr]]]])
+        items += item("work-notes", data: ["tab": ["savedURL": "https://example.com/notes", "savedTitle": "Notes"]])
+        items += item("work-group", children: ["work-deep"], data: ["list": [String: Any]()])
+        items += item("work-deep", data: ["tab": ["savedURL": "https://example.com/deep", "savedTitle": "Deep"]])
+        let pinned = items.firstIndex { ($0 as? String) == "work-pinned" }! + 1
+        var container = items[pinned] as! [String: Any]
+        container["childrenIds"] = ["work-prs"]
+        items[pinned] = container
+        containers[main]["items"] = items
+        sidebar["containers"] = containers
+        root["sidebar"] = sidebar
+        let plan = try ArcImporter.plan(sidebar: JSONSerialization.data(withJSONObject: root))
+
+        let store = AppComposition(clock: ManualScheduler()).store
+        let result = store.apply(plan, includeArchive: false, includeSettings: false)
+        let tabs = plan.spaces.reduce(0) { $0 + $1.itemCount }
+        expect(result.report[.tabs].skipped == [ImportSkip(title: "Notes", url: "https://example.com/notes", reason: .notALiveItem),
+                                                ImportSkip(title: "Deep", url: "https://example.com/deep", reason: .notALiveItem)],
+               "the hand-added tab, and the tab in a hand-added folder, are listed as no item of the live folder")
+        expect(result.report[.tabs].total == tabs && result.report[.tabs].copied == tabs - 2, "and count in the total only")
+        for id in result.spaceIDs { store.deleteSpace(id) }
+    }
+
+    /// Dia's archive takes web pages only (Tests/Fixtures/Dia/StorableAutoArchive.json has a
+    /// chrome:// one): the page is listed when the archive comes over.
+    @MainActor
+    private static func diaImportReport() throws {
+        let plan = try DiaImporter.plan(secret: "cra-test-secret")
+        expect(plan.archive.map(\.url) == ["https://example.com/archived"]
+               && plan.archiveSkipped == [ImportSkip(title: "Settings", url: "chrome://settings/", reason: .notAWebPage, kind: .archive)],
+               "a chrome:// page in Dia's archive is left out and listed; its blank and new tab pages were never tabs")
+        let store = AppComposition(clock: ManualScheduler()).store
+        let without = store.apply(plan, includeArchive: false, includeSettings: false)
+        expect(!without.report[.archive].isShown
+               && without.report[.tabs].skipped == [ImportSkip(title: "Odd 4", url: "blob:https://example.com/5f1c", reason: .onlyInItsBrowser)],
+               "without the archive, only the sidebar's blob: tab is listed")
+        let with = store.apply(plan, includeArchive: true, includeSettings: false)
+        expect(with.report[.archive] == ImportReport(.archive, copied: 1, skipped: plan.archiveSkipped)
+               && with.report[.archive].summary == "1 of 2 tabs", "with it, the archive tile lists its chrome:// page")
+        expect(with.report[.tabs] == without.report[.tabs], "and the tabs tile stays as it was")
+        var noSpaces = plan
+        noSpaces.spaces = []
+        expect(plan.report(includeArchive: true)[.archive].isShown && noSpaces.report(includeArchive: true)[.archive].skipped == plan.archiveSkipped,
+               "with every space left out, the archive tile still shows its skipped page")
+        for id in without.spaceIDs + with.spaceIDs { store.deleteSpace(id) }
+    }
+
+    /// A skip for a tab or bookmark at Cra's own cra: address, which an import leaves behind (#742).
+    private static func cra(_ title: String, _ url: String, _ kind: ImportKind = .tabs) -> ImportSkip {
+        ImportSkip(title: title, url: url, reason: .craAddress, kind: kind)
+    }
+
+    /// Ardia's cra: tab and blob: tab (Tests/Fixtures/Ardia) are listed; its empty new tab and blank
+    /// page were never tabs, and its other addresses come over (#742).
+    @MainActor
+    private static func ardiaImportReport() throws {
+        let plan = try ArdiaImporter.plan()
+        let download = ImportSkip(title: "Download", url: "blob:https://design.example.com/5f1c", reason: .onlyInItsBrowser)
+        expect(plan.spaces.map(\.skipped) == [[cra("Cra Settings", "cra://settings")], [download], []],
+               "Ardia's cra: tab and blob: tab are listed in their spaces, nothing else")
+        let store = AppComposition(clock: ManualScheduler()).store
+        let result = store.apply(plan, includeArchive: false, includeSettings: false)
+        let tabs = plan.spaces.reduce(0) { $0 + $1.itemCount }
+        expect(result.report[.tabs].copied == tabs && result.report[.tabs].summary == "\(tabs) of \(tabs + 2) tabs", "two short of the total")
+        var picked = plan
+        picked.spaces.removeFirst()
+        let others = store.apply(picked, includeArchive: false, includeSettings: false)
+        expect(others.report[.tabs].skipped == [download], "a space not picked lists nothing of its own")
+        for id in result.spaceIDs + others.spaceIDs { store.deleteSpace(id) }
+    }
+
+    /// Yab's about:blank tab (Tests/Fixtures/Yab/session.json) is a blank page, never a tab: nothing
+    /// is listed.
+    private static func yabImportReport() throws {
+        let plan = try YabImporter.plan(supportDir: YabImporter.supportDir, pinsInEverySpace: false)
+        expect(plan.spaces.allSatisfy(\.skipped.isEmpty), "Yab's blank page is not listed")
+    }
+
+    /// The favorites tile counts favorites as the source holds them: two Yab
+    /// spaces that each own a github.com tile bring two, the shared tiles every space shows bring
+    /// theirs once. Both spaces here sign in on one Chromium profile.
+    private static func yabFavoritesCountAsYabHoldsThem() throws {
+        let fm = FileManager.default
+        let dir = fm.temporaryDirectory.appendingPathComponent("cra-yab-\(UUID().uuidString)", isDirectory: true)
+        defer { try? fm.removeItem(at: dir) }
+        try fm.createDirectory(at: dir, withIntermediateDirectories: true)
+        let work = "4D3C2B1A-0000-4000-8000-0000000000AA"
+        func write(_ name: String, _ json: Any) throws { try JSONSerialization.data(withJSONObject: json).write(to: dir.appendingPathComponent(name)) }
+        let tiles: [[String: Any]] = [["id": "g", "url": "https://github.com/", "title": "GitHub", "pin": "G"],
+                                      ["id": "c", "url": "cra://settings", "title": "Cra Settings", "pin": "C"]]
+        try write("spaces.json", [["id": YabImporter.firstID, "name": "Personal"], ["id": work, "name": "Work"]])
+        try write("session.json", ["tabs": tiles + [["id": "n", "url": "https://news.example.com/", "title": "News"]]])
+        try write("session-\(work).json", ["tabs": tiles + [["id": "d", "url": "https://design.example.com/", "title": "Design"]]])
+        try write("session-\(YabImporter.sharedPinsID).json", ["tabs": tiles])
+        let settings = cra("Cra Settings", "cra://settings", .favorites)
+
+        let own = try YabImporter.plan(supportDir: dir, pinsInEverySpace: false).report(includeArchive: false)[.favorites]
+        expect(own.copied == 2 && own.skipped == [settings, settings], "each space's own tiles count for that space: 2 GitHub tiles, 2 rows")
+        let shared = try YabImporter.plan(supportDir: dir, pinsInEverySpace: true).report(includeArchive: false)[.favorites]
+        expect(shared.copied == 1 && shared.skipped == [settings], "the shared tiles count once, though every space shows them")
+    }
+
+    /// Arc's cra: tab, favorite and archived tab are listed, each on its own tile.
+    private static func arcCraAddressesAreListed() throws {
+        let fixture = URL(fileURLWithPath: #filePath).deletingLastPathComponent().appendingPathComponent("Fixtures/Arc/StorableSidebar.json")
+        var root = try JSONSerialization.jsonObject(with: Data(contentsOf: fixture)) as! [String: Any]
+        var sidebar = root["sidebar"] as! [String: Any]
+        var containers = sidebar["containers"] as! [[String: Any]]
+        let main = containers.firstIndex { $0["spaces"] != nil }!
+        var items = containers[main]["items"] as! [Any]
+        func add(_ id: String, _ url: String, _ title: String, to container: String) {
+            items += [id, ["id": id, "childrenIds": [String](), "createdAt": 800000000.0, "data": ["tab": ["savedURL": url, "savedTitle": title]]] as [String: Any]]
+            let at = items.firstIndex { ($0 as? String) == container }! + 1
+            var c = items[at] as! [String: Any]
+            c["childrenIds"] = (c["childrenIds"] as? [String] ?? []) + [id]
+            items[at] = c
+        }
+        add("home-cra", "cra://settings", "Cra Settings", to: "home-today")
+        add("fav-cra", "cra://downloads", "Downloads", to: "fav")
+        containers[main]["items"] = items
+        sidebar["containers"] = containers
+        root["sidebar"] = sidebar
+        let archive = ["items": [["sidebarItem": ["id": "old-cra", "data": ["tab": ["savedURL": "cra://history", "savedTitle": "History"]]],
+                                  "reason": "auto", "archivedAt": 700000000.0]]]
+        let plan = try ArcImporter.plan(sidebar: JSONSerialization.data(withJSONObject: root), archive: JSONSerialization.data(withJSONObject: archive))
+        let report = plan.report(includeArchive: true)
+        expect(report[.tabs].skipped == [cra("Cra Settings", "cra://settings")], "a cra: tab is listed on the tabs tile")
+        expect(plan.skipped.isEmpty && report[.favorites].skipped.map(\.url) == ["cra://downloads"] && report[.favorites].total == 3,
+               "a cra: favorite on the favorites tile, once, though Home and Work both show Default's Top Apps")
+        expect(report[.archive].skipped == [cra("History", "cra://history", .archive)], "a cra: archived tab on the archive tile")
+        expect(plan.selecting(spaces: [1], favorites: true).report(includeArchive: false)[.favorites].skipped.map(\.url) == ["cra://downloads"]
+               && !plan.selecting(spaces: [], favorites: true).report(includeArchive: false)[.favorites].isShown,
+               "it shows with a space that shows its list, and not with none picked")
+
+        // Work's profile with Top Apps of its own, holding the same cra: favorite: Arc holds two.
+        let work: [String: Any] = ["custom": ["_0": ["directoryBasename": "Profile 2", "machineID": "fixture-machine"]]]
+        items += ["fav2", ["id": "fav2", "childrenIds": ["fav2-cra"], "createdAt": 800000000.0,
+                           "data": ["itemContainer": ["containerType": ["topApps": ["_0": work]]]]] as [String: Any]]
+        items += ["fav2-cra", ["id": "fav2-cra", "childrenIds": [String](), "createdAt": 800000000.0,
+                               "data": ["tab": ["savedURL": "cra://downloads", "savedTitle": "Downloads"]]] as [String: Any]]
+        containers[main]["items"] = items
+        sidebar["containers"] = containers
+        root["sidebar"] = sidebar
+        let two = try ArcImporter.plan(sidebar: JSONSerialization.data(withJSONObject: root), archive: nil).report(includeArchive: false)[.favorites]
+        expect(two.skipped.map(\.url) == ["cra://downloads", "cra://downloads"], "a left-out favorite counts once per Top Apps container")
+    }
+
+    /// Dia's sidebar database (a plain one made here, in tabs.db's schema): a cra: tab is listed, a
+    /// cra: favorite on the favorites tile.
+    private static func diaSidebarCraAddressesAreListed() {
+        let file = FileManager.default.temporaryDirectory.appendingPathComponent("cra-dia-\(UUID().uuidString).db")
+        defer { try? FileManager.default.removeItem(at: file) }
+        var db: OpaquePointer?
+        sqlite3_open(file.path, &db)
+        sqlite3_exec(db, """
+            CREATE TABLE spaces (id TEXT PRIMARY KEY, title TEXT, creation_date DATE, theme TEXT);
+            CREATE TABLE nodes (id INTEGER PRIMARY KEY, kind TEXT, entity_id TEXT, parent_id INTEGER, "order" INTEGER, deleted_at DATETIME, space_id TEXT);
+            CREATE TABLE tabs (id TEXT PRIMARY KEY, node_id INTEGER, creation_date DATE);
+            CREATE TABLE tab_groups (id TEXT PRIMARY KEY, node_id INTEGER, title TEXT);
+            CREATE TABLE content_panes (id TEXT PRIMARY KEY, node_id INTEGER, custom_title TEXT);
+            CREATE TABLE web_contents (id INTEGER PRIMARY KEY, content_pane_id TEXT, url TEXT, title TEXT);
+            INSERT INTO spaces VALUES ('home', 'Home', '2026-10-01 08:00:00.000', 'neutral');
+            INSERT INTO nodes VALUES (1, 'window', 'w', NULL, 0, NULL, 'home'), (2, 'tab', 't-2', 1, 0, NULL, 'home'), (3, 'content_pane', 'p-3', 2, 0, NULL, 'home'),
+                (4, 'tab', 't-4', 1, 1, NULL, 'home'), (5, 'content_pane', 'p-5', 4, 0, NULL, 'home'),
+                (6, 'favorites', 'f', NULL, 1, NULL, 'home'), (7, 'tab', 't-7', 6, 0, NULL, 'home'), (8, 'content_pane', 'p-8', 7, 0, NULL, 'home');
+            INSERT INTO content_panes VALUES ('p-3', 3, NULL), ('p-5', 5, NULL), ('p-8', 8, NULL);
+            INSERT INTO web_contents (content_pane_id, url, title) VALUES ('p-3', 'https://example.com/open', 'Open'),
+                ('p-5', 'cra://settings', 'Cra Settings'), ('p-8', 'cra://downloads', 'Downloads');
+            """, nil, nil, nil)
+        sqlite3_close(db)
+        let spaces = SQLiteSnapshot(copying: file).map(DiaSidebar.spaces(in:)) ?? []
+        expect(spaces.first?.today.compactMap(\.url) == ["https://example.com/open"], "Dia's web page comes over")
+        expect(spaces.first?.skipped == [cra("Downloads", "cra://downloads", .favorites), cra("Cra Settings", "cra://settings")],
+               "its cra: favorite and cra: tab are listed, each on its own tile")
+    }
+
+    /// Dia's files from before 1.55 (a copy of Tests/Fixtures/Dia with cra: entries added): its open
+    /// tabs and favorites, and its bookmarks bar, list what they leave out, each on its tile.
+    private static func diaLegacyLeftOutAreListed() throws {
+        let fm = FileManager.default
+        let dir = fm.temporaryDirectory.appendingPathComponent("cra-dia-\(UUID().uuidString)", isDirectory: true)
+        defer { try? fm.removeItem(at: dir) }
+        try fm.copyItem(at: URL(fileURLWithPath: #filePath).deletingLastPathComponent().appendingPathComponent("Fixtures/Dia"), to: dir)
+        func tab(_ url: String, _ title: String) -> [String: Any] {
+            ["contents": [["variant": ["webContent": ["_0": ["url": url, "title": title]]]]], "creationDate": 800000000.0]
+        }
+        let containers = dir.appendingPathComponent("StorableProfileContainers.json")
+        var root = try JSONSerialization.jsonObject(with: Data(contentsOf: containers)) as! [String: Any]
+        var list = root["containers"] as! [[String: Any]]
+        list[0]["tabs"] = (list[0]["tabs"] as! [Any]) + [tab("cra://downloads", "Downloads")]
+        list[1]["tabs"] = (list[1]["tabs"] as! [Any]) + [tab("cra://settings", "Cra Settings")]
+        root["containers"] = list
+        try JSONSerialization.data(withJSONObject: root).write(to: containers)
+        let bookmarksFile = dir.appendingPathComponent("User Data/Profile 1/Bookmarks")
+        var bookmarks = try JSONSerialization.jsonObject(with: Data(contentsOf: bookmarksFile)) as! [String: Any]
+        var roots = bookmarks["roots"] as! [String: Any], bar = roots["bookmark_bar"] as! [String: Any]
+        var kids = bar["children"] as! [[String: Any]]
+        kids[0]["children"] = (kids[0]["children"] as! [Any]) + [["type": "url", "name": "History", "url": "cra://history"]]
+        kids.append(["type": "url", "name": "Extensions", "url": "cra://extensions"])
+        bar["children"] = kids
+        roots["bookmark_bar"] = bar
+        bookmarks["roots"] = roots
+        try JSONSerialization.data(withJSONObject: bookmarks).write(to: bookmarksFile)
+
+        let plan = try DiaImporter.plan(supportDir: dir, userData: dir.appendingPathComponent("User Data"))
+        let download = ImportSkip(title: "Download", url: "blob:https://example.com/5f1c", reason: .onlyInItsBrowser)
+        let all = plan.report(includeArchive: false)
+        expect(all[.favorites].skipped == [cra("Downloads", "cra://downloads", .favorites), cra("Extensions", "cra://extensions", .favorites)]
+               && Set(all[.tabs].skipped.map(\.url)) == ["blob:https://example.com/5f1c", "cra://settings", "cra://history"] && all[.tabs].skipped.count == 4,
+               "a favorite and the bar's own bookmark go on the favorites tile, open tabs and folders' bookmarks on the tabs tile")
+        let dia = plan.spaces.firstIndex { $0.title == "Dia" }, reading = plan.spaces.firstIndex { $0.title == "Reading" }
+        expect(dia.map { plan.spaces[$0].skipped } == [download, cra("Cra Settings", "cra://settings")]
+               && reading.map { plan.spaces[$0].skipped } == [download, cra("History", "cra://history")],
+               "the open tabs' rows go with the Dia space, a folder's with the space it becomes")
+        let nothing = plan.selecting(spaces: [], favorites: false).report(includeArchive: false)
+        expect(!nothing[.tabs].isShown && !nothing[.favorites].isShown, "with no space and no favorites picked, nothing is listed")
+    }
+
+    /// Chrome's file: bookmark and its other addresses come over (#742); its new tab page and closed
+    /// tab were never tabs. A cra: bookmark or tab is listed. A session or Bookmarks file that can't
+    /// be read is one row.
+    @MainActor
+    private static func chromiumImportReport() {
+        let fixtures = URL(fileURLWithPath: #filePath).deletingLastPathComponent().appendingPathComponent("Fixtures/Chromium")
+        let plan = (try? ChromiumImporter.plan(browser: "Chrome", userData: fixtures)) ?? ImportPlan(source: "Chrome")
+        let download = ImportSkip(title: "Download", url: "blob:https://example.com/5f1c", reason: .onlyInItsBrowser)
+        expect(plan.spaces.count == 1 && plan.spaces.first?.skipped == [download, download],
+               "Chrome's blob: bookmark and blob: tab are listed; its new tab page, blank page and closed tab are not")
+
+        // SNSS version 1: one tab at a cra: address. Pickles: uint32 payload size, then 4-byte aligned fields.
+        func pickle(_ fields: [Data]) -> Data { let body = fields.reduce(Data(), +); return le32(UInt32(body.count)) + body }
+        func le32(_ v: UInt32) -> Data { withUnsafeBytes(of: v.littleEndian) { Data($0) } }
+        func string(_ s: String) -> Data { let d = Data(s.utf8); return le32(UInt32(d.count)) + d + Data(count: (4 - d.count % 4) % 4) }
+        func string16(_ s: String) -> Data {
+            let units = Array(s.utf16), d = units.reduce(Data()) { $0 + withUnsafeBytes(of: $1.littleEndian) { Data($0) } }
+            return le32(UInt32(units.count)) + d + Data(count: (4 - d.count % 4) % 4)
+        }
+        func command(_ id: UInt8, _ body: Data) -> Data { withUnsafeBytes(of: UInt16(body.count + 1).littleEndian) { Data($0) } + Data([id]) + body }
+        let session = Data("SNSS".utf8) + le32(1)
+            + command(6, pickle([le32(7), le32(0), string("cra://settings"), string16("Cra Settings")]))
+            + command(7, le32(7) + le32(0))
+        var rows: [ImportSkip] = []
+        _ = ChromiumImporter.parseSession(session, file: "Session_8") { rows.append($0) }
+        expect(rows == [cra("Cra Settings", "cra://settings")], "a cra: tab in the session is listed")
+        rows = []
+        _ = ChromiumImporter.parseSession(Data("SNSS".utf8) + Data([4, 0, 0, 0]) + Data(repeating: 1, count: 16), file: "Session_9") { rows.append($0) }
+        expect(rows == [.unreadable("Open tabs", file: "Session_9")], "an encrypted session is one row")
+
+        let fm = FileManager.default
+        let root = fm.temporaryDirectory.appendingPathComponent("cra-unreadable-\(UUID().uuidString)", isDirectory: true)
+        defer { try? fm.removeItem(at: root) }
+        try? fm.createDirectory(at: root.appendingPathComponent("Default"), withIntermediateDirectories: true)
+        try? fm.createDirectory(at: root.appendingPathComponent("Profile 1"), withIntermediateDirectories: true)
+        try? Data(#"{"roots":{"bookmark_bar":{"children":[{"type":"url","name":"Docs","url":"https://docs.example.com/"},{"type":"url","name":"Cra Settings","url":"cra://settings"}]}}}"#.utf8)
+            .write(to: root.appendingPathComponent("Profile 1/Bookmarks"))
+        let bookmarks = root.appendingPathComponent("Default/Bookmarks")
+        try? Data("{not json".utf8).write(to: bookmarks)
+        let broken = (try? ChromiumImporter.plan(browser: "Chrome", userData: root)) ?? ImportPlan(source: "Chrome")
+        expect(broken.spaces.map(\.skipped) == [[cra("Cra Settings", "cra://settings")]], "a cra: bookmark is listed in its profile's space")
+        expect(broken.skipped == [.unreadable("Bookmarks", file: bookmarks.path)],
+               "a damaged Bookmarks file is one row, kept though the profile brings no space")
+        var noSpaces = broken
+        noSpaces.spaces = []
+        expect(noSpaces.report(includeArchive: false)[.tabs].isShown, "with no space to import, the tabs tile still shows, for the row")
+        let result = AppComposition(clock: ManualScheduler()).store.apply(noSpaces, includeArchive: false, includeSettings: false)
+        expect(result.report[.tabs].skipped == broken.skipped && result.report[.tabs].summary == "No tabs", "the row shows without a count")
+    }
+
+    /// A Firefox or Zen profile in a temporary folder: profiles.ini and the given files.
+    private static func firefoxProfile(_ files: [String: Data]) -> (root: URL, profile: URL) {
+        let fm = FileManager.default
+        let root = fm.temporaryDirectory.appendingPathComponent("cra-firefox-\(UUID().uuidString)", isDirectory: true)
+        let profile = root.appendingPathComponent("abc.default-release", isDirectory: true)
+        try? fm.createDirectory(at: profile.appendingPathComponent("sessionstore-backups"), withIntermediateDirectories: true)
+        try? Data("[Profile0]\nName=default-release\nIsRelative=1\nPath=abc.default-release\nDefault=1\n".utf8)
+            .write(to: root.appendingPathComponent("profiles.ini"))
+        fm.createFile(atPath: profile.appendingPathComponent("places.sqlite").path, contents: Data())
+        for (name, data) in files { try? data.write(to: profile.appendingPathComponent(name)) }
+        return (root, profile)
+    }
+
+    /// Firefox's cra: and place: bookmarks and cra: and blob: tabs are listed; a session store that
+    /// can't be read is one row.
+    private static func firefoxImportReport() {
+        let session = (try? mozLz4(["windows": [["tabs": [
+            ["entries": [["url": "https://example.com/open", "title": "Open"]], "index": 1],
+            ["entries": [["url": "cra://history", "title": "History"]], "index": 1],
+            ["entries": [["url": "blob:https://example.com/5f1c", "title": "Download"]], "index": 1],
+        ]]]])) ?? Data()
+        let (root, profile) = firefoxProfile(["sessionstore.jsonlz4": session])
+        defer { try? FileManager.default.removeItem(at: root) }
+        var db: OpaquePointer?
+        sqlite3_open(profile.appendingPathComponent("places.sqlite").path, &db)
+        sqlite3_exec(db, """
+            CREATE TABLE moz_places(id INTEGER PRIMARY KEY, url TEXT, title TEXT);
+            CREATE TABLE moz_bookmarks(id INTEGER PRIMARY KEY, type INTEGER, fk INTEGER, parent INTEGER, position INTEGER, title TEXT, dateAdded INTEGER, guid TEXT);
+            INSERT INTO moz_places VALUES (1, 'https://example.com/docs', 'Docs'), (2, 'cra://settings', NULL), (3, 'place:sort=8&maxResults=10', NULL);
+            INSERT INTO moz_bookmarks VALUES (1, 2, NULL, 0, 0, '', 0, 'root________'), (2, 2, NULL, 1, 0, 'toolbar', 0, 'toolbar_____'),
+                (3, 1, 1, 2, 0, 'Docs', 0, 'b1'), (4, 1, 2, 2, 1, 'Cra Settings', 0, 'b2'), (5, 1, 3, 2, 2, 'Most Visited', 0, 'b3');
+            """, nil, nil, nil)
+        sqlite3_close(db)
+        let plan = (try? FirefoxImporter.plan(browser: "Firefox", root: root)) ?? ImportPlan(source: "Firefox")
+        expect(plan.spaces.first?.pinned.map(\.url) == ["https://example.com/docs"] && plan.spaces.first?.today.map(\.url) == ["https://example.com/open"],
+               "Firefox's web pages come over")
+        expect(plan.spaces.first?.skipped == [cra("Cra Settings", "cra://settings"),
+                                              ImportSkip(title: "Most Visited", url: "place:sort=8&maxResults=10", reason: .onlyInItsBrowser),
+                                              cra("History", "cra://history"),
+                                              ImportSkip(title: "Download", url: "blob:https://example.com/5f1c", reason: .onlyInItsBrowser)],
+               "its cra: bookmark, place: query, cra: tab and blob: tab are listed")
+
+        let (brokenRoot, brokenProfile) = firefoxProfile(["sessionstore.jsonlz4": Data("mozLz40\0garbage".utf8)])
+        defer { try? FileManager.default.removeItem(at: brokenRoot) }
+        var rows: [ImportSkip] = []
+        _ = FirefoxImporter.openTabs(profile: brokenProfile) { rows.append($0) }
+        expect(rows == [.unreadable("Open tabs", file: brokenProfile.appendingPathComponent("sessionstore.jsonlz4").path)],
+               "a session store that can't be read is one row")
+    }
+
+    /// Zen's cra: tab is listed, its cra: Essential on the favorites tile; its empty and glance tabs
+    /// were never tabs.
+    private static func zenImportReport() {
+        let sidebar = (try? mozLz4(["spaces": [["uuid": "s1", "name": "Home", "position": 0], ["uuid": "s2", "name": "Work", "position": 1]], "folders": [], "tabs": [
+            ["zenWorkspace": "s2", "entries": [["url": "https://example.com/b", "title": "B"]], "index": 1],
+            ["zenWorkspace": "s1", "entries": [["url": "https://example.com/a", "title": "A"]], "index": 1],
+            ["zenWorkspace": "s1", "entries": [["url": "cra://downloads", "title": "Downloads"]], "index": 1],
+            ["zenWorkspace": "s1", "zenEssential": true, "entries": [["url": "cra://settings", "title": "Cra Settings"]], "index": 1],
+            ["zenWorkspace": "s1", "zenIsEmpty": true, "entries": [["url": "about:blank", "title": ""]], "index": 1],
+            ["zenWorkspace": "s1", "zenIsGlance": true, "entries": [["url": "cra://history", "title": "History"]], "index": 1],
+        ]])) ?? Data()
+        let (root, _) = firefoxProfile(["zen-sessions.jsonlz4": sidebar])
+        defer { try? FileManager.default.removeItem(at: root) }
+        let plan = (try? ZenImporter.plan(root: root)) ?? ImportPlan(source: "Zen")
+        expect(plan.spaces.first?.today.map(\.url) == ["https://example.com/a"], "Zen's web page comes over")
+        let settings = cra("Cra Settings", "cra://settings", .favorites)
+        expect(plan.spaces.first?.skipped == [cra("Downloads", "cra://downloads"), settings],
+               "its cra: tab is listed on the tabs tile, its cra: Essential on the favorites tile, the empty and glance tabs nowhere")
+        var work = plan
+        work.spaces.removeFirst()
+        expect(work.spaces.map(\.title) == ["Work"] && work.report(includeArchive: false)[.favorites].skipped == [settings],
+               "the Essentials come with every space, and so does the row of the one left out")
+        expect(plan.report(includeArchive: false)[.favorites].skipped == [settings], "listed once with both spaces picked")
+    }
+
+    /// Safari's exported cra: bookmark is listed. The Reading List isn't bookmarks: nothing in it is.
+    private static func safariImportReport() throws {
+        let fm = FileManager.default
+        let folder = fm.temporaryDirectory.appendingPathComponent("cra-safari-\(UUID().uuidString)", isDirectory: true)
+        defer { try? fm.removeItem(at: folder) }
+        try fm.createDirectory(at: folder, withIntermediateDirectories: true)
+        try Data("""
+            <DL><p>
+            <DT><H3>Favorites</H3>
+            <DL><p>
+            <DT><A HREF="https://example.com/docs">Docs</A>
+            <DT><A HREF="cra://settings">Cra Settings</A>
+            </DL><p>
+            <DT><H3>Reading List</H3>
+            <DL><p>
+            <DT><A HREF="https://example.com/later">Later</A>
+            <DT><A HREF="cra://history">History</A>
+            </DL><p>
+            </DL><p>
+            """.utf8).write(to: folder.appendingPathComponent("Bookmarks.html"))
+        let plan = try SafariImporter.read(folder).plan
+        expect(plan.spaces.first?.pinned.map(\.url) == ["https://example.com/docs"]
+               && plan.spaces.first?.skipped == [cra("Cra Settings", "cra://settings")],
+               "Safari's cra: bookmark is listed; the Reading List stays out whole, so nothing in it is")
+    }
+
     /// Ardia (X request, 18 Nov): its profiles are its spaces (Tests/Fixtures/Ardia/session.json).
     /// Top Apps become favorites, pinned rows and pinned groups the pinned section with nested
     /// folders, the rest Today; pins mirrored into a second window come over once, and a profile
@@ -500,6 +1006,66 @@ enum StoreTests {
         expect(ids[0].profileID == nil && ids[1].profileID != nil && ids[1].profileID == ids[2].profileID
                && store.profile(ids[1].profileID)?.name == "Work", "Work and Side share one Cra profile, Personal stays on Default")
         expect(result.profiles.craFolder(forSource: "Profile p-work") != "Default", "Work's cookies go to that profile")
+        expect(store.integrityProblems().isEmpty, "the imported sidebar is sound")
+        for id in result.spaceIDs { store.deleteSpace(id) }
+    }
+
+    // promise: #802
+    /// Phi (#802): its SwiftData store (Tests/Fixtures/Phi/Phi/users/<account>/localDB, made with
+    /// Phi's own models, see make-store.swift.txt). Spaces come in Phi's order without its agent
+    /// spaces; a space's bookmark tree is its pinned section, folders nested and split bookmarks
+    /// a page each; pinned tabs are favorites, read in the store's Pinned Tab Scope (a space's own,
+    /// a profile's shared by its spaces, or one set for every space). A space on another Chromium
+    /// profile lands on a Cra profile, so its sign-ins follow.
+    @MainActor
+    private static func phiImport() throws {
+        expect(PhiImporter.isAvailable, "a LocalStore.sqlite under Phi/users counts as Phi data")
+        let plan = try PhiImporter.plan()
+        expect(plan.source == "Phi" && plan.spaces.map(\.title) == ["Home", "Work", "Reading"],
+               "Phi's spaces come over in its order; its agent spaces stay behind")
+        let home = plan.spaces[0], work = plan.spaces[1], reading = plan.spaces[2]
+        expect(home.favorites.compactMap(\.url) == ["https://mail.google.com/mail/u/0/", "https://www.youtube.com/"],
+               "a space's pinned tabs are its favorites, in Phi's order; other scopes' copies and open tabs stay out")
+        expect(home.pinned.map { $0.url ?? "folder " + $0.pageTitle } == ["folder Docs", "https://mail.google.com/", "https://calendar.google.com/",
+                                                                         "https://news.ycombinator.com/", "https://github.com/", "chrome://settings/"],
+               "the bookmark tree is the pinned section, in Phi's order; a split bookmark brings each page")
+        let docs = home.pinned[0].children
+        expect(docs.count == 2 && docs[0].url == "https://www.swift.org/" && docs[1].isFolder && docs[1].pageTitle == "Deep"
+               && docs[1].children.compactMap(\.url) == ["https://developer.apple.com/"], "folders nest")
+        expect(home.pinned[4].customTitle == "Code" && home.pinned[4].pageTitle == "GitHub · Where software is built"
+               && home.pinned[2].pageTitle == "Calendar", "a renamed bookmark keeps its name; a split's second page its own title")
+        expect(home.skipped == [cra("Cra Settings", "cra://settings")], "a cra: bookmark is listed")
+        expect(home.emoji == "🏠" && home.profile == nil && home.theme?.accent == "#3A6FF8",
+               "an emoji icon, the Default profile, the space's colour as its theme")
+        expect(work.favorites.compactMap(\.url) == ["https://app.slack.com/"] && work.skipped == [cra("Downloads", "cra://downloads", .favorites)]
+               && work.pinned.compactMap(\.url) == ["https://linear.app/"], "each space has its own favorites and pinned section")
+        expect(work.profile == ImportedProfile(folder: "Profile 1", name: "Work") && work.emoji == "" && work.symbol == nil,
+               "a space on \"Profile 1\" signs in there; a Phi artwork icon is a dot")
+        expect(reading.emoji == "9️⃣" && reading.pinned.isEmpty && reading.favorites.isEmpty && reading.profile == nil,
+               "an empty space still comes over; a many-code-point emoji is read whole")
+        expect(plan.favorites.isEmpty && home.today.isEmpty, "nothing is left without a space; Phi keeps open tabs in Chromium's session, not here")
+
+        let fixtures = URL(fileURLWithPath: #filePath).deletingLastPathComponent().appendingPathComponent("Fixtures/Phi/scopes")
+        let byProfile = try PhiImporter.plan(store: fixtures.appendingPathComponent("profile.sqlite"))
+        expect(byProfile.spaces.map { $0.favorites.compactMap(\.url) } == [["https://profile.example/"], ["https://work-profile.example/"], ["https://profile.example/"]]
+               && byProfile.spaces.map(\.favoritesList) == ["profile Default", "profile Profile 1", "profile Default"],
+               "Pinned Tab Scope Profile: a profile's pinned tabs show in each of its spaces, counted once; a dormant one stays out")
+        let byApp = try PhiImporter.plan(store: fixtures.appendingPathComponent("app.sqlite"))
+        expect(byApp.spaces.allSatisfy { $0.favorites.compactMap(\.url) == ["https://app.example/"] && $0.favoritesList == "app" },
+               "Pinned Tab Scope App: the same pinned tabs in every space")
+
+        let phi = ImportSource.allCases.first { $0.id == "phi" }
+        expect(phi?.isAvailable == true && phi?.keychainService == "Phi Safe Storage" && phi?.keychainAccount == "Phi",
+               "Phi is listed from its folder, its passwords and cookies open with Phi's Keychain item")
+        expect(phi?.credentialProfiles.map(\.id) == ["Default", "Profile 1"], "Phi's Chromium profiles sit right in its folder")
+
+        let composition = AppComposition(clock: ManualScheduler())
+        let store = composition.store
+        let result = store.apply(plan, includeArchive: false, includeSettings: false)
+        expect(result.spaces == 3 && result.folders == 2, "applying adds the three spaces and the two folders")
+        let spaces = result.spaceIDs.compactMap { store.space($0) }
+        expect(spaces[0].profileID == nil && spaces[1].profileID != nil && spaces[2].profileID == nil,
+               "Work goes on a Cra profile of its own, Home and Reading stay on Default")
         expect(store.integrityProblems().isEmpty, "the imported sidebar is sound")
         for id in result.spaceIDs { store.deleteSpace(id) }
     }
@@ -1056,6 +1622,31 @@ enum StoreTests {
         let later = store.createTab(url: "https://example.com/later", select: false)
         clock.advance(by: 48 * 3600)
         expect(!archived(later.id), "with auto-archive off nothing is archived")
+    }
+
+    /// Each pass says how many tabs it sent to the Archive, for Arc's "Auto archived N tabs" toast (X, 25 Nov 2026:
+    /// tabs archived overnight looked lost). The launch's pass counts too: after a night away or an update restart it
+    /// is the one that archives. An empty tab leaves nothing in the Archive and isn't counted.
+    @MainActor
+    private static func autoArchiveCounts() {
+        let clock = ManualScheduler()
+        let composition = AppComposition(clock: clock)
+        let store = composition.store
+        store.settings.autoArchiveEnabled = true
+        store.settings.autoArchive = .twelveHours
+        _ = store.createTab(url: "https://example.com/night-one", select: false)
+        _ = store.createTab(url: "https://example.com/night-two", select: false)
+        _ = store.createTab(url: "", select: false)
+        _ = store.createTab(url: "https://example.com/shown", select: true)
+        // Away all night: the next launch's pass archives them.
+        clock.advance(by: 13 * 3600)
+        var passes: [Int] = []
+        composition.startPeriodicWork(autoArchived: { passes.append($0) }) {}
+        expect(passes == [2], "the launch's pass counts the two pages, not the empty tab or the selected one: \(passes)")
+        _ = store.createTab(url: "https://example.com/later", select: false)
+        clock.advance(by: 12 * 3600 + AppComposition.autoArchiveInterval + 1)
+        expect(passes.last == 1, "a later pass counts its own: \(passes)")
+        expect(passes.dropFirst().dropLast().allSatisfy { $0 == 0 }, "passes that archive nothing say 0: \(passes)")
     }
 
     // promise: #278
@@ -1986,6 +2577,37 @@ enum StoreTests {
         for id in ids { store.deleteSpace(id) }
     }
 
+    // promise: #749
+    /// A StorableSidebar.json can hold a second, older spaces container ahead of the real one: one
+    /// untitled space whose only container is an empty Today (the reporter's file, with a
+    /// `littleBrowser` container first). The import takes the container that holds the spaces' items,
+    /// not the first with a `spaces` key, which brought over one empty "Space" and none of the
+    /// real spaces (#749).
+    @MainActor
+    private static func arcStubContainerBeforeTheSpaces() throws {
+        let fixture = URL(fileURLWithPath: #filePath).deletingLastPathComponent().appendingPathComponent("Fixtures/Arc/StorableSidebar.json")
+        var root = try JSONSerialization.jsonObject(with: Data(contentsOf: fixture)) as! [String: Any]
+        var sidebar = root["sidebar"] as! [String: Any]
+        var containers = sidebar["containers"] as! [[String: Any]]
+        let stub: [String: Any] = [
+            "spaces": ["STUB-SPACE", ["id": "STUB-SPACE", "profile": ["default": [:]], "customInfo": [:],
+                                      "containerIDs": ["unpinned", "STUB-TODAY"],
+                                      "newContainerIDs": [["unpinned": ["_0": ["shared": [:]]]], "STUB-TODAY"]] as [String: Any]],
+            "items": ["STUB-TODAY", ["id": "STUB-TODAY", "title": NSNull(), "parentID": NSNull(), "childrenIds": [],
+                                     "data": ["itemContainer": ["containerType": ["spaceItems": ["_0": "STUB-SPACE"]]]]] as [String: Any]],
+            "topAppsContainerIDs": [],
+        ]
+        let main = containers.firstIndex { $0["spaces"] != nil }!
+        containers.insert(stub, at: main)
+        containers.insert(["littleBrowser": [:]], at: 0)
+        sidebar["containers"] = containers
+        root["sidebar"] = sidebar
+        let plan = try ArcImporter.plan(sidebar: JSONSerialization.data(withJSONObject: root))
+        let titles = plan.spaces.map(\.title)
+        expect(titles == ["Home", "Work"], "the spaces come from the container holding them, not the stub ahead of it (#749: \(titles))")
+        expect(plan.spaces.contains { !$0.pinned.isEmpty }, "the real spaces bring their pinned tabs (#749)")
+    }
+
     // promise: #30
     /// Arc spaces without a `windowTheme` (both in the made-up profile) import with one fixed
     /// default, not the next preset each, which shifted every later space's colour (#30).
@@ -2217,6 +2839,78 @@ enum StoreTests {
         store.setFavoritesShared(true)
         expect(Set(now()) == asBefore() && now().count == Set(now()).count, "favorites shared by spaces are listed once")
         store.setFavoritesShared(false)
+    }
+
+    // promise: #806
+    /// ⌘Z after Remove Favorite (#806, asked for on X): the favorite goes back where it was in the
+    /// favorites, shared or a space's own, unless something closed since comes back first.
+    @MainActor
+    private static func removedFavoriteComesBackOnUndo() {
+        let clock = ManualScheduler()
+        let store = AppComposition(clock: clock).store
+        let sid = store.createSpace(title: "Undo Favorites", emoji: "↩️").id
+        let list = store.space(sid)!.favoritesContainerID
+        func favorites() -> [UUID] { store.children(of: list).map(\.id) }
+        func favorite(_ url: String) -> UUID {
+            let t = store.createTab(url: url, in: sid, select: false)
+            store.addToFavorites(t.id, in: sid)
+            return t.id
+        }
+        let a = favorite("https://example.com/undo-a"), b = favorite("https://example.com/undo-b"), c = favorite("https://example.com/undo-c")
+        let order = favorites()
+        store.setTileColor("#FF0000", for: [b])
+        store.selectTab(b)
+        let w = store.window(nil).id
+
+        store.removeFavorite(b)
+        expect(store.item(b) == nil && store.archive.first?.id == b && store.selectedTabID(window: w) != b,
+               "Remove Favorite on a space's own favorite archives it")
+        expect(store.undoRemoveFavorite(in: w), "⌘Z undoes it")
+        expect(favorites() == order && store.item(b)?.tab?.tileColor == "#FF0000" && !store.archive.contains { $0.id == b }
+               && store.selectedTabID(window: w) == b && store.integrityProblems().isEmpty,
+               "the favorite is back in its place, with its colour, out of the archive, shown again")
+        expect(!store.undoRemoveFavorite(in: w), "once")
+
+        // Arc's undo is a stack: a tab closed after the removal comes back first, then the favorite.
+        store.removeFavorite(a)
+        clock.advance(by: 1)
+        let today = store.createTab(url: "https://example.com/undo-today", in: sid, select: false)
+        store.archiveTab(today.id, reason: .manual)
+        expect(!store.undoRemoveFavorite(in: w), "a tab closed since comes first")
+        expect(store.reopenLastClosed(in: w) == .archived(today.id), "⇧⌘T's reopen takes it")
+        expect(store.undoRemoveFavorite(in: w) && favorites() == order, "then ⌘Z brings the favorite back")
+
+        // The Library brought it back first: nothing left to undo.
+        store.removeFavorite(c)
+        _ = store.restoreArchived(c)
+        expect(!store.undoRemoveFavorite(in: w), "a favorite the Library restored isn't put back twice")
+        store.removeFromArchive(c)
+        store.moveItem(c, to: list, index: nil)
+
+        // Share Favorites: Remove Favorite deletes it, and ⌘Z still brings it back.
+        store.setFavoritesShared(true)
+        let shared = store.space(sid)!.favoritesContainerID
+        let sharedOrder = store.children(of: shared).map(\.id)
+        let x = sharedOrder.first!
+        store.removeFavorite(x)
+        expect(store.item(x) == nil && !store.archive.contains { $0.id == x }, "a shared favorite is deleted, unarchived (Arc)")
+        expect(store.undoRemoveFavorite(in: w) && store.children(of: shared).map(\.id) == sharedOrder && store.integrityProblems().isEmpty,
+               "⌘Z puts a shared favorite back in its place")
+
+        // A split favorite comes back whole.
+        if let split = store.createSplit(with: [sharedOrder[1], sharedOrder[2]], inPlace: true) {
+            let splitOrder = store.children(of: shared).map(\.id)
+            let panes = store.children(of: split.id).map(\.id)
+            store.removeFavorite(panes[0])
+            expect(store.item(split.id) == nil && panes.allSatisfy { store.item($0) == nil }, "Remove Favorite on a shared split deletes it")
+            expect(store.undoRemoveFavorite(in: w) && store.children(of: shared).map(\.id) == splitOrder
+                   && store.children(of: split.id).map(\.id) == panes && store.integrityProblems().isEmpty,
+                   "⌘Z puts the split back with its panes")
+        } else {
+            expect(false, "two favorites make a split")
+        }
+        store.setFavoritesShared(false)
+        store.deleteSpace(sid)
     }
 
     // promise: #154
@@ -3433,6 +4127,9 @@ enum StoreTests {
         syncLeavesAMixToItsWriterOnANewMac()
         syncKeepsAClosedTabClosed()
         syncKeepsAClosedTabClosedAfterTwoWritesThere()
+        syncKeepsASettingChangedBeforeTheOtherMacWrote()
+        syncKeepsATabSeenOnTheOtherMac()
+        syncKeepsATabSeenHereThatTheOtherMacArchivedFirst()
     }
 
     /// A tab closed on one Mac came back (reported by a user, 13 Nov 2026). The other Mac still
@@ -3530,6 +4227,158 @@ enum StoreTests {
         clockB.advance(by: 60)
         syncB.poll()
         expect(b.item(doomed.id) == nil && b.item(opened.id) != nil, "the close reaches the second Mac and its tab stays")
+        syncA.disable(); syncB.disable()
+    }
+
+    /// A setting changed on one Mac was lost when the other Mac, before iCloud brought it the change, wrote its bundle
+    /// for a change of its own: the bundle's settings replaced this Mac's whole, while its sidebar was merged (X, Chris
+    /// Coyier, 25 Nov 2026: "Archive tabs after" Never on one Mac, 12 hours on the other). Settings are merged field by
+    /// field against the bundle both Macs had, as the sidebar is.
+    @MainActor
+    private static func syncKeepsASettingChangedBeforeTheOtherMacWrote() {
+        let folder = FileManager.default.temporaryDirectory.appendingPathComponent("cra-sync-settings-\(UUID().uuidString)", isDirectory: true)
+        try? FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: folder) }
+        let clockA = ManualScheduler(), clockB = ManualScheduler(now: clockA.now)
+        let a = SidebarStore(clock: clockA), b = SidebarStore(clock: clockB)
+        a.settings.autoArchiveEnabled = true
+        a.settings.autoArchive = .twelveHours
+        a.settings.warnBeforeQuitting = false
+        let tab = a.createTab(url: "https://example.com/kept", title: "Kept")
+        let syncA = SettingsSyncService(store: a, clock: clockA, device: "Studio", deviceID: "studio")
+        expect(syncA.enable(folder: folder) == .synced, "the first Mac writes its bundle")
+        let syncB = SettingsSyncService(store: b, clock: clockB, device: "MacBook", deviceID: "macbook")
+        guard case .bundleFound = syncB.enable(folder: folder) else { return expect(false, "the second Mac is asked once") }
+        syncB.useRemote()
+        expect(b.settings.autoArchive(profileID: nil) == .after(.twelveHours), "both Macs start on 12 hours")
+
+        let bundle = folder.appendingPathComponent(SettingsSync.folderName)
+        let names = [SettingsSync.manifestName] + SettingsSync.fileNames
+        let before = Dictionary(uniqueKeysWithValues: names.map { ($0, try? Data(contentsOf: bundle.appendingPathComponent($0))) })
+        // The first Mac turns auto-archive off and writes; iCloud hasn't brought it to the second Mac yet.
+        clockA.advance(by: 10); clockB.advance(by: 10)
+        a.settings.setAutoArchive(.never, profileID: nil, otherProfiles: [])
+        syncA.poll()
+        for name in names { try? before[name]??.write(to: bundle.appendingPathComponent(name)) }
+        // Meanwhile the second Mac renames a tab and changes a setting of its own, and writes.
+        clockB.advance(by: 5)
+        b.updateTab(tab.id, title: "Kept, renamed")
+        b.settings.warnBeforeQuitting = true
+        syncB.poll()
+
+        clockA.advance(by: 60)
+        syncA.poll()
+        expect(a.settings.autoArchive(profileID: nil) == .never, "the first Mac keeps Never when the second Mac's bundle arrives")
+        expect(a.settings.warnBeforeQuitting, "and takes the setting the second Mac changed")
+        expect(a.item(tab.id)?.displayTitle == "Kept, renamed", "and its sidebar change")
+        clockB.advance(by: 60)
+        syncB.poll()
+        expect(b.settings.autoArchive(profileID: nil) == .never, "Never reaches the second Mac")
+        expect(b.settings.warnBeforeQuitting, "which keeps its own change")
+        syncA.disable(); syncB.disable()
+    }
+
+    /// A tab looked at on one Mac is in use: the other Mac's archive pass doesn't take it, also when that pass ran before
+    /// the other Mac's bundle arrived (at launch, after waking, iCloud still downloading). Its sidebar knew only the older
+    /// look, archived the tab, and the close went back to the first Mac, where it was gone and in neither Archive there.
+    @MainActor
+    private static func syncKeepsATabSeenOnTheOtherMac() {
+        let folder = FileManager.default.temporaryDirectory.appendingPathComponent("cra-sync-seen-\(UUID().uuidString)", isDirectory: true)
+        try? FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: folder) }
+        let clockA = ManualScheduler(), clockB = ManualScheduler(now: clockA.now)
+        let a = SidebarStore(clock: clockA), b = SidebarStore(clock: clockB)
+        a.settings.autoArchiveEnabled = true
+        a.settings.autoArchive = .twelveHours
+        let shown = a.createTab(url: "https://example.com/shown", title: "Shown", select: true)
+        let seenAfterLook = a.createTab(url: "https://example.com/seen-after-look", title: "Seen, B looks first", select: false)
+        let seenBeforeLook = a.createTab(url: "https://example.com/seen-before-look", title: "Seen, B archives first", select: false)
+        let idle = a.createTab(url: "https://example.com/idle", title: "Idle on both", select: false)
+        let syncA = SettingsSyncService(store: a, clock: clockA, device: "Studio", deviceID: "studio")
+        expect(syncA.enable(folder: folder) == .synced, "the first Mac writes its bundle")
+        let syncB = SettingsSyncService(store: b, clock: clockB, device: "MacBook", deviceID: "macbook")
+        guard case .bundleFound = syncB.enable(folder: folder) else { return expect(false, "the second Mac is asked once") }
+        syncB.useRemote()
+        b.selectTab(shown.id)
+
+        // Eleven hours on, both tabs are looked at on the first Mac, which writes.
+        clockA.advance(by: 11 * 3600); clockB.advance(by: 11 * 3600)
+        a.selectTab(seenAfterLook.id)
+        a.selectTab(seenBeforeLook.id)
+        a.selectTab(shown.id)
+        syncA.poll()
+
+        // Two hours later on the second Mac: one pass after its look, as every 30 minutes.
+        clockA.advance(by: 2 * 3600); clockB.advance(by: 2 * 3600)
+        syncB.poll()
+        b.runAutoArchive()
+        expect(b.item(seenAfterLook.id) != nil, "a pass after the look keeps a tab looked at on the other Mac")
+        expect(b.item(idle.id) == nil, "a tab idle on both Macs is archived")
+
+        // The race: a pass before the look, as at launch or waking, then the look and the other Mac's.
+        a.selectTab(seenBeforeLook.id)
+        a.selectTab(shown.id)
+        syncA.poll()
+        clockA.advance(by: 13 * 3600 - 60); clockB.advance(by: 13 * 3600 - 60)
+        a.selectTab(seenAfterLook.id); a.selectTab(shown.id)
+        syncA.poll()
+        clockB.advance(by: 60)
+        b.runAutoArchive()
+        syncB.poll()
+        clockA.advance(by: 60)
+        syncA.poll()
+        expect(b.item(seenAfterLook.id) != nil, "the second Mac's early pass is undone for a tab the other Mac had looked at")
+        expect(!b.archive.contains { $0.id == seenAfterLook.id }, "and it leaves the second Mac's Archive")
+        expect(a.item(seenAfterLook.id) != nil, "the first Mac keeps the tab it looked at")
+        expect(a.item(seenBeforeLook.id) == nil && b.item(seenBeforeLook.id) == nil, "a tab idle past the limit on both is archived")
+        syncA.disable(); syncB.disable()
+    }
+
+    /// The other way round: the second Mac's pass took the tab and its bundle went up before iCloud brought it the first
+    /// Mac's look. The bundle lists its auto-archives, and the first Mac, which had looked at the tab, keeps it; the second
+    /// Mac then gets it back, out of its Archive.
+    @MainActor
+    private static func syncKeepsATabSeenHereThatTheOtherMacArchivedFirst() {
+        let folder = FileManager.default.temporaryDirectory.appendingPathComponent("cra-sync-seen-here-\(UUID().uuidString)", isDirectory: true)
+        try? FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: folder) }
+        let clockA = ManualScheduler(), clockB = ManualScheduler(now: clockA.now)
+        let a = SidebarStore(clock: clockA), b = SidebarStore(clock: clockB)
+        a.settings.autoArchiveEnabled = true
+        a.settings.autoArchive = .twelveHours
+        let shown = a.createTab(url: "https://example.com/shown-here", title: "Shown", select: true)
+        let seen = a.createTab(url: "https://example.com/seen-here", title: "Seen here", select: false)
+        let manual = a.createTab(url: "https://example.com/closed-there", title: "Closed there", select: false)
+        let syncA = SettingsSyncService(store: a, clock: clockA, device: "Studio", deviceID: "studio")
+        expect(syncA.enable(folder: folder) == .synced, "the first Mac writes its bundle")
+        let syncB = SettingsSyncService(store: b, clock: clockB, device: "MacBook", deviceID: "macbook")
+        guard case .bundleFound = syncB.enable(folder: folder) else { return expect(false, "the second Mac is asked once") }
+        syncB.useRemote()
+        b.selectTab(shown.id)
+
+        let bundle = folder.appendingPathComponent(SettingsSync.folderName)
+        let names = [SettingsSync.manifestName] + SettingsSync.fileNames
+        let before = Dictionary(uniqueKeysWithValues: names.map { ($0, try? Data(contentsOf: bundle.appendingPathComponent($0))) })
+        // Thirteen hours on, the first Mac looks at the tab and writes; iCloud hasn't brought that to the second Mac.
+        clockA.advance(by: 13 * 3600); clockB.advance(by: 13 * 3600)
+        a.selectTab(seen.id); a.selectTab(manual.id); a.selectTab(shown.id)
+        syncA.poll()
+        for name in names { try? before[name]??.write(to: bundle.appendingPathComponent(name)) }
+        // Someone closes the other tab there by hand, the second Mac's pass takes this one, and it writes.
+        clockB.advance(by: 60)
+        b.archiveTab(manual.id, reason: .manual)
+        b.runAutoArchive()
+        syncB.poll()
+        expect(b.item(seen.id) == nil, "the second Mac archived it, knowing only the older look")
+
+        clockA.advance(by: 120)
+        syncA.poll()
+        expect(a.item(seen.id) != nil, "the first Mac keeps the tab it looked at")
+        expect(a.item(manual.id) == nil, "a tab closed by hand on the other Mac still closes")
+        clockB.advance(by: 120)
+        syncB.poll()
+        expect(b.item(seen.id) != nil, "the tab comes back on the second Mac")
+        expect(!b.archive.contains { $0.id == seen.id }, "and leaves its Archive")
         syncA.disable(); syncB.disable()
     }
 
