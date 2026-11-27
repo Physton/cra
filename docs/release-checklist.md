@@ -12,6 +12,10 @@ built release app with a test profile. Note anything that fails in the release's
 
 ### Themes and window chrome
 
+- **#739:** with Settings ▸ General ▸ App Icon on Segments (check `defaults read dk.kildahl.cra appIcon`: a pick is
+  drawn as it is, by design), System Settings ▸ Appearance ▸ Icon & widget style set to Dark, then Clear and Tinted,
+  turns Cra's Dock icon dark, glassy and tinted like the other apps' (the Icon Composer icon, resources/AppIcon.icon,
+  compiled into Assets.car; AppIconCatalogTests). Default keeps the sand tile. On macOS 14 or 15 the .icns shows.
 - **#372:** Settings opens at 684 × 650 pt on the first tab (your first name, "Cra" without one) every time, whatever tab it was closed on, and ⌘W closes it. Go through the
   ten tabs in dark and in light: the window is the system's window colour (not Arc's navy, Victor 12 Nov 2026), the chosen tab's pill
   (white 10 % with a hairline in dark, white with a shadow in light), 36 × 16 pt switches, the cards, Max's banner (Cra's mark and "Max"),
@@ -83,6 +87,8 @@ built release app with a test profile. Note anything that fails in the release's
 
 ### Sidebar, tabs and the command bar
 
+- **#794:** with Japanese (Romaji) input on, the Kana key (or Karabiner's ⌘ tap that sends it) switches to Japanese and Eisu back,
+  in the command bar, a tab's rename field and the find bar as on a web page (kana-key-cra-fields checks the routing).
 - **#483:** with no selected tab and the sidebar saved hidden, it comes straight out floating and
   stays visible when the pointer leaves and when another app comes to the front. Its button switches
   between docked and floating. Open a page: it remains while the pointer is over it, then slides away
@@ -296,6 +302,9 @@ built release app with a test profile. Note anything that fails in the release's
 - **#354:** on two displays, with another app full screen on the primary one and Cra on the
   other: a link that opens a tab, a ⌘-click that opens one behind, a tab whose page has to load,
   a Peek and DevTools all leave the primary display on its full-screen Space.
+- **#774:** the same two displays: a click on a link that downloads (with and without Ask Where to
+  Save), a page's file picker and an alert leave the primary display on its full-screen Space,
+  and only Cra's download flight shows, no arrow of Chromium's.
 - **#231:** with Keep Cra in the menu bar on, the C shows in the menu bar in light and dark.
   ⌘Q takes the windows and the Dock icon away, and focus goes to the app behind. A full-screen
   window leaves its Space first. ⌥⌘N from another app opens a Little Window at once, with the
@@ -506,8 +515,15 @@ built release app with a test profile. Note anything that fails in the release's
 
 - **Opening the search sheet (`MobileSearchMotion`):** on a real iPhone in dark mode beside Arc Search, over a
   page: tap the pill. The sheet moves on the frame after the finger lifts, solid from the start, the plus at the
-  field's left with "Search..." to its right, and the mic and eyes come in over the second half. Needs a human eye:
+  field's left with "Search..." to its right, and the mic and eyes fade in with the field as it opens (the new tab drawer's `drawerAccessorySpan`; the page menu's address editor keeps Arc Search's second half). Needs a human eye:
   the simulator's frame timing is not the phone's.
+
+- **The new tab drawer's field growing out of the pill:** on a real iPhone over a light page and a dark
+  one, tap the pill, and pull it up and let go. The field's white lift grows with the field, its ends
+  rounded all the way: no square corners inside the rounded edge. The lift was a bare layer on Core
+  Animation's own timing and lagged behind the field; a UI test cannot catch a frame mid-move. After a search, open it
+  again: the mic and the mask only fade in with the field, without springing up from small, which
+  they did when the sheet still remembered the clear button.
 
 - **#675:** on a TestFlight build on a real iPhone with System Haptics on, press the New Tab pill, the
   tab stack and the up arrow: one very subtle tick as the finger comes down and nothing as it lets go. In
@@ -519,6 +535,23 @@ built release app with a test profile. Note anything that fails in the release's
   hold it: it presses in under the finger (94 %, Arc Search's about 94.5 %) and comes back out without
   growing past its size (it puffed up to 106 %). `PillPressTests` covers a held press; a quick tap's way
   back needs an eye.
+
+- **The bar's settle:** on a TestFlight build on a real iPhone, flick the page up and down quickly,
+  each flick landing while the bar is still moving, and flick from near the bottom where the
+  home-indicator swipe can take the touch: the bar always comes to rest fully open or closed, never
+  between them. The simulator cannot stage a system gesture taking the page's pan;
+  `testFlicksLandingOnASettleLeaveTheBarAtAnEnd` covers the flicks themselves.
+
+- **The page under the bar (iOS 26):** on a TestFlight build on a real iPhone, open a long page with
+  a sticky or fixed `bottom: 0` element and drag the bar slowly both ways, then let it settle: the
+  element rides on the bar's top every frame, never under it and never apart from it, the page's
+  scroll stays even under the finger the whole way, the page's content shows through the bar's
+  frosted material, and the last line scrolls clear of the bar.
+  `PageUnderBarTests` pins the geometry in the simulator; the blur and the frame rate are a phone's
+  to judge. Then open a workbook in Excel for the web, signed in, on an iPhone and an iPad: the
+  sheet tabs and the status bar under them sit on the bar's top, all tappable; the simulator has no
+  signed-in Office account, so `testAScreenSizedAppKeepsItsBottomStripAboveTheBar` stands in with a
+  `100vh` page.
 
 - **Pull to refresh:** on a TestFlight build on a real iPhone with System Haptics on, pull a page down
   from its top: the page's whole view comes down with the pull (its content stays at the top inside it, so
@@ -556,6 +589,13 @@ built release app with a test profile. Note anything that fails in the release's
   `AddedListRulesTests` compile a list of EasyList's shape on the Mac, and
   `testAnAddedListsPathRuleStopsAScriptFromAnUnlistedDomain` pins a served list in the simulator.
 
+- **PR #827, the filter helper's new permissions on an existing profile:** update a Mac from the previous
+  release, with EasyList (or any list with network rules) on in Settings ▸ Privacy ▸ Block lists. After
+  the update, chrome://extensions in that profile shows no disabled helper and no permission prompt,
+  and a page from a blocked ad host still fails to load. The helper (1.2) asks for scripting and site
+  access; Chrome grants an unpacked extension's new permissions as it loads, but only an update from
+  a real older profile shows that. The scenarios start from a fresh profile.
+
 - **#623, the pull-up's motion:** on a real iPhone at 60 fps, record a drag up from the + pill let go
   halfway and compare it frame by frame with the reporter's Arc Search recording
   (streamable.com/vbu4dx): let go, the sheet stays put until the keyboard comes, then rises with it
@@ -573,6 +613,14 @@ built release app with a test profile. Note anything that fails in the release's
   the + button's search pushes it back, and dragging this panel down leaves the page still. The
   simulator records animations at a variable rate, so
   only a phone settles the handoff; `testTheMenusAddressIsEditedInThisTab` pins the end state.
+
+- **Escape closes the search sheet:** on a real iPad with a hardware keyboard, press ⌘T over a page,
+  then Escape: the sheet closes and the page stays as it was; Escape on a page with the sheet down
+  still reaches the page (a site's own dialog closes). XCTest never delivers Escape to the app in the
+  simulator; `MobileKeyCommandsTests.escapeIsThePagesUnlessTheSheetIsUp` pins when it is claimed, and
+  `KeyCommandTests` pins ⌘T and ⌘L. On an iPad on iPadOS 26, ⌘T and ⌘L open the search too, also with
+  nothing in focus (no tap on the page since it loaded) and on the empty home, and neither opens anything
+  under a summary: XCTest on iOS 26 drops ⌘ more often than not, so `KeyCommandTests` runs from iOS 27.
 
 - **A choice in the search sheet (`MobileSheetLeave`):** on a real iPhone in dark mode beside Arc Search, with
   google.com's dark theme on, search for google.com from a page and from the empty home screen. The sheet rises and

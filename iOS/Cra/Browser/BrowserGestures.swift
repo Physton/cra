@@ -125,7 +125,7 @@ extension BrowserViewController: UIGestureRecognizerDelegate {
         case .began:
             guard let page = shownPage else { return }
             let id = page.tabID
-            page.takeSnapshot { [weak self] image in
+            page.takeSnapshot(height: pageViewHeight) { [weak self] image in
                 guard let self, self.barSwipeOpensRow, self.switcher == nil else { return }
                 if let image { self.store.setSnapshot(image, for: id) }
                 _ = self.prepareSwitcher()
@@ -203,7 +203,7 @@ extension BrowserViewController: UIGestureRecognizerDelegate {
                 fitOld(1)
             } else {
                 // Ease out: the drop off the page is quick to start and settles softly.
-                let raised = 1 - pow(1 - l, 3)
+                let raised = MobileMotion.easeOut(l)
                 let landed = frame(from: source, to: liftFrame, raised)
                 let settled = frame(from: landed, to: oldFrame, p)
                 oldCard.bounds = CGRect(origin: .zero, size: settled.size)
@@ -593,6 +593,7 @@ extension BrowserViewController: UIGestureRecognizerDelegate {
         switch pan.state {
         case .began:
             captureSnapshot()
+            showSwapBackdrop(for: shownPage)
             swipeNeighbourCard?.removeFromSuperview()
             swipeNeighbourCard = nil
         case .changed:
@@ -601,16 +602,18 @@ extension BrowserViewController: UIGestureRecognizerDelegate {
                 swipeNeighbourCard = nil
                 swipeNeighbourStep = step
                 if let tab {
-                    let top = pageContentFrame.minY
+                    let top = view.safeAreaInsets.top
+                    let background = pageBackground(for: tab.id)
                     let card = UIView(frame: view.bounds)
-                    card.backgroundColor = .systemBackground
+                    card.backgroundColor = background
                     card.clipsToBounds = true
                     let content = UIImageView(image: store.snapshot(tab.id))
-                    content.backgroundColor = .systemBackground
+                    content.backgroundColor = background
                     content.contentMode = .scaleAspectFill
                     content.clipsToBounds = true
-                    // The page's content sits below its band, not under it.
-                    content.frame = pageContentFrame
+                    // The page's content sits below its band and runs on under the bar, as the
+                    // page it becomes will.
+                    content.frame = restingPageViewFrame
                     card.addSubview(content)
                     // The incoming tab already has its band at full height: only the tab row
                     // animates the band's size.
@@ -651,6 +654,7 @@ extension BrowserViewController: UIGestureRecognizerDelegate {
                 self.pageContainer.transform = .identity
                 picture?.removeFromSuperview()
                 if self.swipeNeighbourCard === picture { self.swipeNeighbourCard = nil }
+                self.hideSwapBackdrop()
             }
         default: break
         }
@@ -663,6 +667,11 @@ extension BrowserViewController: UIGestureRecognizerDelegate {
         let up = max(0, -pan.translation(in: view).y)
         switch pan.state {
         case .began:
+            // The drawer belongs to the bar: its material takes the drawer's colour at once, and
+            // the plus waits in the bar's top edge until the finger lets go.
+            drawer.growsFromBar = true
+            drawer.fieldHold = .closed
+            setDrawerMaterial(true)
             prepareSearchSheet(incognito: store.selected?.isIncognito ?? false)
             searchPull = 0
             UIView.performWithoutAnimation {
@@ -674,14 +683,19 @@ extension BrowserViewController: UIGestureRecognizerDelegate {
         case .changed:
             searchPull = up
             layoutChrome()
+            bar.layoutIfNeeded()
             sheet.layoutIfNeeded()
+            // The drag's last frame, for `-CraTraceNewTabDrawer`.
+            traceNewTabDrawerDrag()
         case .ended, .cancelled:
             barSwipePullsSearch = false
             if pan.state == .ended, MobileSwipe.searchPullOpens(dragUp: up, velocityUp: -pan.velocity(in: view).y) {
                 setSearching(true)
             } else {
+                drawer.fieldHold = .none
+                setDrawerMaterial(false)
                 searchPull = nil
-                animateChrome(duration: 0.3, options: .curveEaseOut)
+                animateChrome(duration: MobileSearchMotion.settleDuration, options: .curveEaseInOut)
             }
         default: break
         }
@@ -707,11 +721,14 @@ extension BrowserViewController: UIGestureRecognizerDelegate {
             // Follows the finger where the swipe leads somewhere, and drags its feet where it doesn't.
             let leads = outcome(x > 0 ? width : -width, 0) != .none
             pageContainer.transform = CGAffineTransform(translationX: leads ? x : x / 4, y: 0)
+            if pageContainer.transform != .identity { showSwapBackdrop(for: page) }
         case .ended, .cancelled:
             let decided = pan.state == .ended ? outcome(x, pan.velocity(in: view).x) : .none
             guard decided != .none else {
                 UIView.animate(withDuration: 0.35, delay: 0, usingSpringWithDamping: 0.9, initialSpringVelocity: 0, options: []) {
                     self.pageContainer.transform = .identity
+                } completion: { _ in
+                    self.hideSwapBackdrop()
                 }
                 return
             }
@@ -750,12 +767,16 @@ extension BrowserViewController: UIGestureRecognizerDelegate {
             }
         case .none: break
         }
-        // What comes next arrives from the side the old page left to.
+        // What comes next arrives from the side the old page left to. The floor under it takes
+        // the arriving page's colour, if it is another tab.
+        showSwapBackdrop(for: shownPage)
         pageContainer.transform = CGAffineTransform(translationX: -away * 0.3, y: 0)
         pageContainer.alpha = 0
         UIView.animate(withDuration: 0.28, delay: 0, options: [.curveEaseOut]) {
             self.pageContainer.transform = .identity
             self.pageContainer.alpha = 1
+        } completion: { _ in
+            self.hideSwapBackdrop()
         }
     }
 
@@ -771,22 +792,37 @@ extension BrowserViewController: UIGestureRecognizerDelegate {
             sheetDragTrace = (0, 0)
             let start = max(0, bar.frame.minY - sheet.frame.minY)
             sheetDragStartPull = start
-            setSearching(false, keepingPull: MobileSwipe.sheetDragDownPull(startPull: start, dragDown: down))
+            // The field stays open, full size, while the drawer is dragged down; it only shrinks
+            // into the pill once the finger lets go and the close starts.
+            drawer.fieldHold = .open
+            setSearching(false, keepingPull: MobileSwipe.sheetDragDownPull(startPull: start, dragDown: down),
+                          deferDrawerMaterial: true)
         case .changed:
             guard let start = sheetDragStartPull else { return }
             searchPull = MobileSwipe.sheetDragDownPull(startPull: start, dragDown: down)
             layoutChrome()
+            bar.layoutIfNeeded()
             sheet.layoutIfNeeded()
+            traceNewTabDrawerDrag()
             traceSheetDrag()
         case .ended, .cancelled:
             sheetDragTraceView.accessibilityValue = "under the keyboard \(sheetDragTrace.hidden) of \(sheetDragTrace.frames)"
             guard sheetDragStartPull != nil else { return }
             sheetDragStartPull = nil
+            drawer.fieldHold = .none
             if pan.state == .ended, !MobileSwipe.sheetDragDownCloses(dragDown: down, velocityDown: pan.velocity(in: view).y) {
                 setSearching(true)
             } else {
+                // Let go: the word and the drawer's incognito fade together.
+                sheet.hideIncognitoLabel()
+                restoreBarIncognito()
+                // The colour only goes back to the bar's material once the finger is off and the
+                // drawer is closing.
+                if drawer.growsFromBar { setDrawerMaterial(false) }
                 searchPull = nil
-                animateChrome(duration: 0.3, options: .curveEaseOut)
+                // Let go of a drag down, the drawer falls the rest of the way on a short spring
+                // with a small overshoot as it settles into the bar.
+                animateChrome(spring: MobileNewTabDrawer.bounce)
             }
         default: break
         }

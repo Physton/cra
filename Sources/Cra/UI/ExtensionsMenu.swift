@@ -94,6 +94,12 @@ final class ExtensionsMenu: NSObject, NSMenuDelegate, NSMenuItemValidation {
                 guard !own.isEmpty else { break }
                 own.forEach(menu.addItem)
                 menu.addItem(.separator())
+            case .siteAccess:
+                // The site access line for the page, from the engine (#695).
+                guard let page = Self.page(), page.responds(to: #selector(CraBrowser.extensionSiteAccess(_:))),
+                      let access = ExtensionSiteAccess(engine: page.extensionSiteAccess(id)) else { break }
+                menu.addItem(Self.siteAccessItem(access, extension: id, page: page, open: open))
+                menu.addItem(.separator())
             case .remove:
                 menu.addItem(BlockMenuItem(title: row.title) { Self.confirmRemove(e) })
             case .options:
@@ -138,10 +144,32 @@ final class ExtensionsMenu: NSObject, NSMenuDelegate, NSMenuItemValidation {
         }
     }
 
+    /// "Can't Read or Change Site's Data", greyed out, or the submenu with the three choices and Learn More (#695).
+    static func siteAccessItem(_ access: ExtensionSiteAccess, extension id: String, page: CraBrowser, open: @escaping (String) -> Void) -> NSMenuItem {
+        let item = NSMenuItem(title: access.title, action: nil, keyEquivalent: "")
+        guard !access.rows.isEmpty else { return item }
+        let sub = NSMenu(title: access.title)
+        for row in access.rows {
+            if row.isSeparator { sub.addItem(.separator()); continue }
+            let choice = row.choice
+            let entry = BlockMenuItem(title: row.title) { [weak page] in
+                guard let choice else { open(ExtensionSiteAccess.learnMorePage); return }
+                let done = page?.setExtensionSiteAccess(choice.rawValue, extension: id) == true
+                CraLog.note("extension site access \(id.prefix(8)): \(choice.rawValue) \(done ? "set" : "refused")")
+            }
+            if !row.enabled { entry.action = nil }
+            if row.checked { entry.state = .on }
+            sub.addItem(entry)
+        }
+        item.submenu = sub
+        return item
+    }
+
     /// Remove from Cra: asked first, as Chrome's "Remove from Chrome…" does (#695).
     static func confirmRemove(_ e: ExtensionStore.Entry) {
         let dialog = AppDialog(title: "Remove “\(e.name)”?",
-                               message: "It will be removed from this profile, with its data.",
+                               message: ExtensionRemoval.message(isShared: ExtensionStore.shared.shares.isShared(e.extensionID),
+                                                                 isCraCopy: !e.managedByChrome, profileCount: e.profiles?.count),
                                actions: [DialogAction("Remove", role: .destructive), .cancel])
         let remove = { (r: NSApplication.ModalResponse) in if r == .alertFirstButtonReturn { Self.remove(e) } }
         if let window = AppDialog.parentWindow { dialog.present(over: window, completion: remove) } else { remove(dialog.runModal()) }
@@ -150,6 +178,12 @@ final class ExtensionsMenu: NSObject, NSMenuDelegate, NSMenuItemValidation {
     /// Chromium uninstalls it from the page's profile; a copy Cra loads itself from its folder goes too, or it
     /// would load again at the next launch.
     @MainActor static func remove(_ e: ExtensionStore.Entry) {
+        // Shared (discussion #595): from every profile, as Settings removes it. Chrome keeps it otherwise.
+        if ExtensionStore.shared.shares.isShared(e.extensionID) {
+            ExtensionStore.shared.removeShared(e)
+            CraLog.note("extension removed \(e.extensionID.prefix(8)): shared, from every profile")
+            return
+        }
         let page = page()
         let uninstalled = page?.responds(to: #selector(CraBrowser.uninstallExtension(_:))) == true && page?.uninstallExtension(e.extensionID) == true
         if !e.managedByChrome { ExtensionStore.shared.remove(e) }

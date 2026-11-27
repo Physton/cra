@@ -774,7 +774,11 @@ final class SidebarStore {
         selectTab(referrer, window: window)
     }
 
-    func selectTab(_ id: UUID?, window: UUID? = nil) {
+    /// Favorites closed with ⌘W whose pages kept running (#740): ⌃Tab leaves them out until they're picked again,
+    /// as in Arc (RecentTabOrder.listsPane, #784). Not saved: a relaunch unloads them anyway.
+    var favoritesClosedWithCmdW: Set<UUID> = []
+
+    func selectTab(_ id: UUID?, in preferredSpace: UUID? = nil, window: UUID? = nil) {
         var w = self.window(window).id
         // A space's tab picked while an incognito or Blank Window is in front (a link from
         // another app, the Library) opens in the last normal window.
@@ -785,13 +789,17 @@ final class SidebarStore {
             touch()
             return
         }
-        let sid = spaceID(ofItem: id, window: w) ?? focused
+        // A shared favorite belongs to every space on its profile; callers that know which space
+        // the action started in (Picture in Picture's Back to Tab, #843) pass it so it returns
+        // there rather than the window's current space or the first space in sidebar order.
+        let sid = preferredSpace.flatMap { isInSpace(id, $0) ? $0 : nil } ?? spaceID(ofItem: id, window: w) ?? focused
         // Incognito and Blank Windows show only their own tabs, and only there.
         guard isStandalone(window: w) ? sid == focused : !isStandalone(space: sid) else { return }
         updateWindow(w) {
             $0.focusedSpaceID = sid
             $0.selectedTabPerSpace[sid] = id
         }
+        favoritesClosedWithCmdW.remove(id)
         noteShown(id)
         if !isIncognito(space: sid) {
             var dates = ranking.recentlySwitchedToTabs[id] ?? []
@@ -1411,9 +1419,10 @@ final class SidebarStore {
     }
 
     /// Arc's "Add Split View": an empty page becomes a new pane next to `tabID`
-    /// (after it by default). Returns the new tab.
+    /// (after it by default). Returns the new tab. `select: false` (an agent's split, #799) leaves the
+    /// window as it is: the split shows when the user next picks it.
     @discardableResult
-    func addEmptyPane(nextTo tabID: UUID, after: Bool = true, url: String = "", title: String = "", window: UUID? = nil) -> SidebarItem? {
+    func addEmptyPane(nextTo tabID: UUID, after: Bool = true, url: String = "", title: String = "", window: UUID? = nil, select: Bool = true) -> SidebarItem? {
         guard let anchor = items[tabID], anchor.isTab else { return nil }
         let split: SidebarItem
         if let s = splitContaining(tabID) { split = s } else if let s = createSplit(with: [tabID]) { split = s } else { return nil }
@@ -1425,7 +1434,7 @@ final class SidebarStore {
         var sp = items[split.id]!
         sp.children.insert(tab.id, at: after ? idx + 1 : idx)
         items[split.id] = sp
-        selectTab(tab.id, window: window)
+        if select { selectTab(tab.id, window: window) } else { touch() }
         return tab
     }
 
@@ -1434,9 +1443,9 @@ final class SidebarStore {
     /// Nil when the split already has its most panes, Arc's four or Cra's eight (`splitPaneLimit`; the
     /// window says "Cannot Add New Pane").
     @discardableResult
-    func openLinkInSplit(_ url: String, from tabID: UUID, window: UUID? = nil) -> SidebarItem? {
+    func openLinkInSplit(_ url: String, from tabID: UUID, window: UUID? = nil, select: Bool = true) -> SidebarItem? {
         guard items[tabID]?.isTab == true, paneTabIDs(for: tabID).count < splitPaneLimit else { return nil }
-        return addEmptyPane(nextTo: tabID, url: url, window: window)
+        return addEmptyPane(nextTo: tabID, url: url, window: window, select: select)
     }
 
     /// Add an existing tab as a pane of a split (Arc: onDropSidebarItem). A

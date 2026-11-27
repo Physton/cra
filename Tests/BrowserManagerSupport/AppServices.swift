@@ -43,6 +43,17 @@ struct TestItem {
     var isTab: Bool { tab != nil }
 }
 enum TestRoot { case today }
+@MainActor final class BlockLists {
+    static let shared = BlockLists()
+    func isPaused(url: String) -> Bool { false }
+    func style(for host: String) -> String { "" }
+    func procedural(for host: String) -> [String] { [] }
+}
+/// The filter lists' page scripts (#845): no procedural hiding in the harness.
+@MainActor enum FilterPageScripts {
+    static func proceduralExpression(_ selectors: [String]) -> String? { nil }
+}
+
 @MainActor final class SidebarStore {
     static let documentReplaced = Notification.Name("CraSidebarDocumentReplaced")
     struct Settings {
@@ -53,7 +64,9 @@ enum TestRoot { case today }
             autoPictureInPicture && !autoPictureInPictureOff.contains(URL(string: url)?.host ?? "")
         }
         var shareThemeWithWebsites = true
+        var removesAdblockWarnings = false
         var blockCookieBanners = false
+        var blockAdsAndTrackers = true
         var littleWindowOnOptionCommandClick = false
         /// Settings ▸ Links ▸ a middle click in a split adds a pane (#498), off by default.
         var splitMiddleClickAddsPane = false
@@ -62,6 +75,9 @@ enum TestRoot { case today }
         /// Settings ▸ Tabs ▸ "Always keep these sites active" (#458), by host; AppSettings matches subdomains.
         var keepActiveHosts: Set<String> = []
         func keepsActive(url: String) -> Bool { keepActiveHosts.contains(URL(string: url)?.host ?? "") }
+        /// Air Traffic Control's routes to a space, by host; AppSettings matches them (LinkRoutingTests).
+        var linkRoutes: [String: UUID] = [:]
+        func space(forTypedURL url: String) -> UUID? { linkRoutes[URL(string: url)?.host ?? ""] }
     }
     func cookieBannerCSS(item: UUID) -> String? { settings.blockCookieBanners ? "#onetrust-banner-sdk { display: none !important; }" : nil }
     func themeDataCSS(item: UUID, systemDark: Bool) -> String? {
@@ -70,15 +86,17 @@ enum TestRoot { case today }
     var settings = Settings()
     var items: [UUID: TestItem] = [:]
     func item(_ id: UUID) -> TestItem? { items[id] }
-    private let focusedAskSpace = UUID()
-    func focusedSpaceID(window: UUID?) -> UUID { focusedAskSpace }
+    var focusedSpace = UUID()
+    func focusedSpaceID(window: UUID?) -> UUID { focusedSpace }
     var incognitoItems: Set<UUID> = []
     func isIncognito(item: UUID) -> Bool { incognitoItems.contains(item) }
     var profilePaths: [UUID: String] = [:]
     func profilePath(item: UUID) -> String? { profilePaths[item] }
     func profileDirectoryName(item: UUID) -> String { "Default" }
     func profileID(item: UUID) -> UUID? { nil }
-    func spaceID(ofItem: UUID) -> UUID? { nil }
+    var spaces: [UUID: UUID] = [:]
+    func spaceID(ofItem id: UUID) -> UUID? { spaces[id] }
+    func moveTab(_ id: UUID, toSpace sid: UUID, window: UUID?) { spaces[id] = sid }
     func splitContaining(_ id: UUID) -> TestItem? {
         guard let p = items[id]?.parentID, let parent = items[p], parent.isSplit else { return nil }
         return parent
@@ -123,9 +141,14 @@ enum TestRoot { case today }
     var visits: [String] = []
     func recordVisit(url: String, title: String, profile: UUID?) { visits.append(url) }
     func clearHistory(_ range: BrowsingDataClear.Range) {}
-    /// The tabs selected, in order (Picture in Picture's Back to Tab selects; Minimize doesn't).
+    /// The tabs selected, in order (Picture in Picture's Back to Tab selects; Minimize doesn't),
+    /// and the space each selection asked for (#843).
     private(set) var selections: [UUID] = []
-    func selectTab(_ id: UUID, window: UUID?) { selections.append(id) }
+    private(set) var selectedSpaces: [UUID?] = []
+    func selectTab(_ id: UUID, in space: UUID? = nil, window: UUID?) {
+        selections.append(id)
+        selectedSpaces.append(space)
+    }
     func markUnread(_ id: UUID, _ unread: Bool) {}
     @discardableResult
     func createTab(url: String, in space: UUID? = nil, select: Bool = false,
@@ -134,6 +157,7 @@ enum TestRoot { case today }
         tab.referrerID = referrer
         let item = TestItem(id: UUID(), tab: tab, parentID: parent)
         items[item.id] = item
+        spaces[item.id] = space
         if let parent, var p = items[parent] {
             p.children.insert(item.id, at: min(max(0, index ?? p.children.count), p.children.count))
             items[parent] = p
@@ -157,6 +181,9 @@ enum TestRoot { case today }
     /// The profiles a loaded page asked for Web Store installs in (#203), in order.
     var webStoreProfiles: [String] = []
     func installFromWebStore(using browser: CraBrowser, profile: String) { webStoreProfiles.append(profile) }
+    /// The profiles a loaded page brought its shared extensions up to date in (discussion #595), in order.
+    var sharedProfiles: [String] = []
+    func reconcileShared(profile: String, using browser: CraBrowser? = nil) { sharedProfiles.append(profile) }
 }
 enum BrowsingDataClear {
     enum Range { case allTime }
