@@ -74,6 +74,8 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, BrowserM
     /// Settings ▸ Tabs ▸ "Translucent sidebar" as the window last drew it (#366).
     private var shownGlass: Bool?
     private var shownLightMaterial: Bool?
+    /// macOS's own Dark, which picks an inactive window's grey under the sidebar (#876).
+    private var shownMacOSDark: Bool?
     private var lastSidebarWidth: CGFloat = 0
     private var commandBarOpenedAt = Date.distantPast
     /// The sidebar address the open bar hangs from (#663), nil while it is the centred bar.
@@ -685,10 +687,12 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, BrowserM
         // every view, so all of these follow the theme only when it changes. What the root
         // views show beyond the palette they observe themselves.
         // The material too: View ▸ Appearance picks it for every space without changing the theme (#700).
-        if shownTheme != space.theme.shown || shownGlass != palette.glass || shownLightMaterial != palette.lightMaterial {
+        if shownTheme != space.theme.shown || shownGlass != palette.glass || shownLightMaterial != palette.lightMaterial
+            || shownMacOSDark != palette.macOSDark {
             shownTheme = space.theme.shown
             shownGlass = palette.glass
             shownLightMaterial = palette.lightMaterial
+            shownMacOSDark = palette.macOSDark
             // A swipe in the floating sidebar changes space under it (issue #12).
             floatingSidebar?.refreshBackdrop()
             shell.isDarkTheme = palette.isDark
@@ -705,7 +709,8 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, BrowserM
             shell.vibrancy.isHidden = !palette.vibrant
             shell.vibrancyLift.isHidden = !palette.vibrant
             shell.setTheme(vibrantDark: palette.isDark, vibrantLight: palette.vibrant && !palette.isDark, solid: palette.solid,
-                           lightMaterial: palette.lightMaterial, darkGradient: palette.darkGradient, glass: palette.glass)
+                           lightMaterial: palette.lightMaterial, darkGradient: palette.darkGradient, glass: palette.glass,
+                           oneColour: palette.oneColour, macOSDark: palette.macOSDark)
             window?.isOpaque = !palette.vibrant
             window?.backgroundColor = palette.vibrant ? .clear : NSColor(palette.gradientColors.first ?? .gray)
         }
@@ -882,7 +887,7 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, BrowserM
 
     /// `cra://debug?dropLink`: a link from a page or another app let go on the focused space's list
     /// (#419), from a pasteboard holding what Mail or a page's link drag holds: its address and,
-    /// with `name`, its text. It goes through the drop's own pasteboard read, placement and tab.
+    /// with `name`, its text; a file:// address as the downloads tray writes a file. It goes through the drop's own pasteboard read, placement and tab.
     func testDropLink(_ url: String, name: String?, row text: String?, onto: Bool) {
         func list(in v: NSView) -> SpaceListView? {
             if let l = v as? SpaceListView, l.spaceID == focusedSpaceID { return l }
@@ -893,7 +898,8 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, BrowserM
         defer { pb.releaseGlobally() }
         pb.clearContents()
         let item = NSPasteboardItem()
-        item.setString(url, forType: .URL)
+        // A file:// address goes as the downloads tray's drag writes it: `public.file-url`.
+        item.setString(url, forType: url.hasPrefix("file:") ? .fileURL : .URL)
         if let name { item.setString(name, forType: .urlName) }
         pb.writeObjects([item])
         guard let link = SpaceListView.link(on: pb) else { CraLog.note("dropLink: refused \(url)"); return }
@@ -1552,10 +1558,11 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, BrowserM
     /// Downloads logged as stuck, once each.
     private var stuckDownloads: Set<UInt32> = []
 
-    /// Chromium stops reporting a download once the tab that started it is gone (the
-    /// download carries on, or ends, silently), which left its row "in progress" for
-    /// good. A row that hasn't heard from Chromium for a while reads the file instead:
-    /// gone means it ended, the full size with no .crdownload beside it means it's done.
+    /// CEF stops reporting a download once the tab that started it is gone (the download
+    /// carries on, or ends, silently), which left its row "in progress" for good. A row that
+    /// hasn't heard from Chromium for a while reads the file instead (DownloadList.quietEnding):
+    /// the full size with no .crdownload beside it means it's done; gone means it ended on CEF
+    /// only, since the engine writes a running download to "Unconfirmed <n>.crdownload" (#895).
     private func checkStalledDownloads() {
         // A paused download hears nothing from Chromium until it resumes, and isn't stalled.
         let inProgress = DownloadHistory.shared.live.filter { $0.running && windowDownloads.contains($0.id) }
@@ -1572,12 +1579,10 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, BrowserM
         }
         let fm = FileManager.default
         for t in inProgress where !t.paused && !t.path.isEmpty && Date().timeIntervalSince(t.updated) > 5 {
-            guard !fm.fileExists(atPath: t.path + ".crdownload") else { continue }
             let size = (try? fm.attributesOfItem(atPath: t.path))?[.size] as? Int64
-            let state: CraDownloadState
-            if size == nil { state = .cancelled }
-            else if let size, t.total > 0, size >= t.total { state = .complete }
-            else { continue }
+            guard let ending = DownloadList.quietEnding(total: t.total, partialBesideIt: fm.fileExists(atPath: t.path + ".crdownload"),
+                                                        size: size, chromiumEngine: EngineFramework.isChromiumEngine) else { continue }
+            let state: CraDownloadState = ending == .complete ? .complete : .cancelled
             let info = CraDownloadInfo()
             info.identifier = t.id
             info.fullPath = t.path
@@ -3142,16 +3147,22 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, BrowserM
         b.sendDevToolsMethod("Page.getNavigationHistory", params: "{}") { [weak self] result, _ in
             MainActor.assumeIsolated {
                 guard let self, let result, let page = BackForwardMenu.newTabPage(history: result, direction: direction) else { return }
-                self.store.createTab(url: page.url, title: page.title, in: self.store.spaceID(ofItem: id), select: true,
-                                     window: self.windowID, referrer: id)
-                CraLog.note("history new tab: \(direction == .back ? "back" : "forward") \(page.url)")
+                self.openHistoryPage(page, direction, from: id)
             }
         }
     }
 
+    /// A page of tab `id`'s history in a new tab that comes to the front, where new tabs go, opened from
+    /// `id`, which stays on its page: ⌘-click on Back or Forward (#797) or on a row of their menu.
+    private func openHistoryPage(_ page: BackForwardMenu.Row, _ direction: BackForwardMenu.Direction, from id: UUID) {
+        store.createTab(url: page.url, title: page.title, in: store.spaceID(ofItem: id), select: true, window: windowID, referrer: id)
+        CraLog.note("history new tab: \(direction == .back ? "back" : "forward") \(page.url)")
+    }
+
     /// Right-click or hold Back or Forward (#416): the pages that way in tab `tab`'s history (a
     /// split pane's, or the tab in front), in Arc's menu under the button; a row goes straight to
-    /// its page. Chromium's history comes over DevTools, so the main thread never waits for it.
+    /// its page, or with ⌘ held opens it in a new tab in front, as ⌘-click on the button does (#797).
+    /// Chromium's history comes over DevTools, so the main thread never waits for it.
     func showBackForwardMenu(tab: UUID?, direction: BackForwardMenu.Direction, anchor: NSView) {
         // The sidebar's ← → while its address field shows a Peek: the Peek's history (#648).
         let peek = tab == nil ? sidebarPeek?.browser : nil
@@ -3166,14 +3177,10 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, BrowserM
                 guard !rows.isEmpty else { return }
                 let favicons = self.app.favicons
                 let items = rows.map { row in
-                    let key = FaviconKey.key(for: row.url)
+                    let key = FaviconKey.sectionKey(for: row.url)
                     return BackForwardMenuItem(title: row.title, icon: favicons.image(forKey: key), flip: favicons.glyphIsDark(forKey: key) == true)
                 }
-                let tones = ArcMenuTones(theme: self.store.focusedSpace(window: self.windowID).theme.shown)
-                func ink(_ c: RGB) -> NSColor { NSColor(srgbRed: c.r, green: c.g, blue: c.b, alpha: 1) }
-                let colors = SidebarCreationMenuColors(fill: ink(tones.fill), hover: ink(tones.hover), separator: ink(tones.separator),
-                                                       shortcut: ink(tones.shortcut), disabled: ink(tones.disabled))
-                let menu = BackForwardMenuView(items: items, colors: colors) { [weak self, weak b] index in
+                let menu = BackForwardMenuView(items: items, colors: self.backForwardMenuColors()) { [weak self, weak b] index in
                     guard let self else { return }
                     self.backForwardMenu.close()
                     guard let index, let b = forPeek ? b : self.browsers.runtime(for: id)?.browser else { return }
@@ -3182,6 +3189,12 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, BrowserM
                         if let error { CraLog.note("back-forward menu: \(error)") }
                     }
                 }
+                menu.onNewTab = { [weak self] index in
+                    guard let self else { return }
+                    self.backForwardMenu.close()
+                    guard let page = BackForwardMenu.newTabPage(history: result, entryID: rows[index].entryID) else { return }
+                    self.openHistoryPage(page, direction, from: id)
+                }
                 let rect = parent.convertToScreen(anchor.convert(anchor.bounds, to: nil))
                 let screen = parent.screen?.visibleFrame ?? rect.insetBy(dx: -1000, dy: -1000)
                 let place = BackForwardMenu.Layout.placement(button: rect, screen: screen, rows: items.count)
@@ -3189,6 +3202,28 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, BrowserM
                 self.backForwardMenu.present(menu, frame: place.frame, from: anchor, systemShadow: false)
             }
         }
+    }
+
+    /// Back and Forward's history menu is Arc's ArcMenu, the + menu's, coloured from the space for the Mac's
+    /// appearance (#416, #822).
+    func backForwardMenuColors() -> SidebarCreationMenuColors {
+        SidebarCreationMenuColors(ArcMenuTones(theme: store.focusedSpace(window: windowID).theme.shown, dark: SystemAppearance.shared.isDark))
+    }
+
+    /// cra://debug?arcMenus=<label> (#822): the fill and title colour the capture menu, Back's history menu and the
+    /// sidebar's ••• menu open with, as sRGB hex, and the Mac's appearance.
+    func debugArcMenuColors(_ label: String) -> String {
+        func hex(_ c: NSColor) -> String {
+            let s = c.usingColorSpace(.sRGB) ?? c
+            return String(format: "#%02X%02X%02X", Int(s.redComponent * 255 + 0.5), Int(s.greenComponent * 255 + 0.5), Int(s.blueComponent * 255 + 0.5))
+        }
+        let capture = CaptureMenu(easels: [], choose: { _ in }).debugColors
+        let back = backForwardMenuColors()
+        let more = (shell.sidebarHost as? SidebarView)?.moreMenuColors()
+        return "arc menus \(label): capture=\(hex(capture.fill)) captureInk=\(hex(capture.ink))"
+            + " history=\(hex(back.fill)) historyInk=\(hex(back.ink))"
+            + " more=\(more.map { hex($0.fill) } ?? "-") moreInk=\(more.map { hex($0.ink) } ?? "-")"
+            + " dark=\(SystemAppearance.shared.isDark ? 1 : 0)"
     }
 
     /// cra://debug?historyMenu=<label> (#416): the history menu's rows, width, the tail's offset
@@ -3252,12 +3287,12 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, BrowserM
                                               audible: audible, awayFromPinnedPage: !away.isEmpty) {
             case .deselectKeepingPage:
                 store.favoritesClosedWithCmdW.formUnion(panes)
-                if wasSelected { store.selectTab(store.closeSuccessor(ofPinned: id, window: windowID), window: windowID) }
+                if wasSelected { store.selectTab(store.closeSuccessor(ofDeselectedFavorite: id, window: windowID), window: windowID) }
                 CraLog.note("close tab: favorite deselected, its page kept")
                 return
             case .deselectGoingHome:
                 store.favoritesClosedWithCmdW.formUnion(panes)
-                if wasSelected { store.selectTab(store.closeSuccessor(ofPinned: id, window: windowID), window: windowID) }
+                if wasSelected { store.selectTab(store.closeSuccessor(ofDeselectedFavorite: id, window: windowID), window: windowID) }
                 for p in away { resetPinnedTab(p) }
                 CraLog.note("close tab: favorite deselected, back to its pinned page")
                 return
@@ -5028,7 +5063,8 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, BrowserM
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.4) { [weak self] in
             guard let self else { return }
             CraLog.note("command bar scope \(step): \(self.commandBar.scope?.name ?? "none"), fill \(self.commandHost.debugFill), "
-                + "panel \(self.commandHost.debugPanel)")
+                + "panel \(self.commandHost.debugPanel), placeholder \(self.commandBar.placeholder), "
+                + "hint \(self.commandBar.result.scope?.hint ?? "-")")
         }
     }
 
@@ -5461,6 +5497,13 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, BrowserM
 
     /// `fromSidebarAddress`: a click on the sidebar's address, which opens Arc's panel hanging from it
     /// (#663); ⌘L and the rest keep the centred bar.
+    /// Arc's ⌥⌘G (gptMessage, #828): the ⌘T bar scoped to ChatGPT, or the plain bar with the switch off.
+    func newChatGPTMessage() {
+        openCommandBar(.newTab)
+        guard commandBar.isOpen, ChatGPTCommandBar.newMessage(enabled: store.settings.chatGPTInCommandBar) == .scopedToChatGPT else { return }
+        commandBar.openScoped(to: ChatGPTCommandBar.site)
+    }
+
     func openCommandBar(_ mode: CommandBarMode, fromSidebarAddress: Bool = false) {
         guard let window else { return }
         // The bar takes over from the sidebar's address field edited in place (#344).
@@ -5645,7 +5688,9 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, BrowserM
             switch destination {
             case .selectedTab: loadInSelectedTab(url)
             case .routed(let space): store.createTab(url: url, in: space, window: windowID)
-            case .newTab: store.createTab(url: url, window: windowID)
+            case .newTab:
+                let tab = store.createTab(url: url, window: windowID)
+                if !isStandalone { browsers.beginRedirectRouting(for: tab.id, space: focusedSpaceID) }
             }
         }
         guard let s else {
@@ -5939,6 +5984,7 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, BrowserM
         }
         let wasEmpty = store.item(id)?.isEmptyTab == true
         store.updateTab(id, url: url)
+        browsers.noteExplicitNavigation(id)
         if let rt = browsers.ensureRuntime(for: id), !wasEmpty { rt.browser.loadURL(url) }
         refresh()
         browsers.show(store.visiblePaneTabIDs(in: focusedSpaceID, window: windowID), focused: id, focus: true)

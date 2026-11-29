@@ -282,6 +282,20 @@ struct MobileSearchMotionTests {
         #expect(MobileSearchMotion.fadeWindow(from: 1, to: 1, over: surface) == 0...0)
     }
 
+    /// Let go mid-flick, the drawer goes on at the finger's speed rather than from rest.
+    @Test func theDrawerLetGoKeepsTheFingersSpeed() {
+        // 1,500 pt/s up with 300 pt still to rise: five times the move left per second.
+        #expect(MobileNewTabDrawer.releaseVelocity(fingerVelocity: -1500, releasedAt: 600, target: 300) == 5)
+        #expect(MobileNewTabDrawer.releaseVelocity(fingerVelocity: 0, releasedAt: 600, target: 300) == 0, "a finger at rest")
+        #expect(MobileNewTabDrawer.releaseVelocity(fingerVelocity: 150, releasedAt: 600, target: 300) == 0,
+                "a finger going down gives it no push back")
+        #expect(MobileNewTabDrawer.releaseVelocity(fingerVelocity: -1500, releasedAt: 280, target: 300) == 0,
+                "pulled past its place, the flick doesn't carry it further")
+        #expect(MobileNewTabDrawer.releaseVelocity(fingerVelocity: -3000, releasedAt: 300.5, target: 300) == 0, "already there")
+        #expect(MobileNewTabDrawer.releaseVelocity(fingerVelocity: -6000, releasedAt: 320, target: 300)
+                == MobileNewTabDrawer.maxReleaseVelocity, "a flick near the end is capped")
+    }
+
     /// The new tab drawer's tabs and menu buttons leave slowly over its pull, and its top corners
     /// stay square until the drawer is fully open.
     @Test func theDrawerLetsItsSideButtonsGoAndRoundsItsTop() {
@@ -337,6 +351,11 @@ struct MobileNewTabDrawerTests {
         #expect(MobileNewTabDrawer.materialOpacity(floats: true, letGo: true, openness: 0.3) == 0.3)
         #expect(MobileNewTabDrawer.materialOpacity(floats: true, letGo: true, openness: 0) == 0, "back in the bar")
         #expect(MobileNewTabDrawer.materialOpacity(floats: true, letGo: true, openness: 1.2) == 1)
+        // Going down over the tab row, the material it fades out in is the drawer's own: the page's,
+        // light over a light page, showed as a grey band sinking into the dark row.
+        #expect(MobileNewTabDrawer.keepsDrawerMaterial(floats: true, active: true))
+        #expect(!MobileNewTabDrawer.keepsDrawerMaterial(floats: false, active: true), "over a page the bar's own comes back")
+        #expect(!MobileNewTabDrawer.keepsDrawerMaterial(floats: true, active: false), "gone, the bar is itself again")
     }
 
     /// In dark mode the drawer's material takes a faint grey haze so it reads frosted; light mode
@@ -574,6 +593,26 @@ struct MobileTabsTests {
         #expect(document.selected == other.id, "an opener that is gone falls back to the neighbour")
     }
 
+    /// A popup closed from its page hands the screen back to its opener, as putting it away does,
+    /// and the tab beside it in the row, which never showed, keeps its place in the tab button's
+    /// stack.
+    @Test func closingAPopupReturnsToItsOpener() {
+        var document = MobileTabsDocument()
+        let a = Self.tab("a", hoursAgo: 3), b = Self.tab("b", hoursAgo: 2), c = Self.tab("c", hoursAgo: 1)
+        [a, b, c].forEach { document.open($0) }
+        document.walk(to: a.id, now: Self.start)
+        let popup = MobileTab(url: "https://popup.example", title: "popup", lastActive: Self.start)
+        document.open(popup)
+        let cPicked = document.tabs.first { $0.id == c.id }?.lastPicked
+        document.close(popup.id, returningTo: a.id)
+        #expect(document.selected == a.id)
+        document.select(a.id, now: Self.start.addingTimeInterval(1))
+        #expect(document.tabs.first { $0.id == c.id }?.lastPicked == cPicked, "c never showed")
+        document.open(popup)
+        document.close(popup.id)
+        #expect(document.selected == c.id, "with no opener the tab before it takes its place")
+    }
+
     @Test func staleTabsGoToTheArchiveNewestFirst() {
         var document = MobileTabsDocument()
         let old = Self.tab("old", hoursAgo: 50), older = Self.tab("older", hoursAgo: 80), fresh = Self.tab("fresh", hoursAgo: 2)
@@ -649,17 +688,43 @@ struct MobileTabsTests {
         let bare = Data(#"{"tabs":[{"id":"7B0D4A1E-3C5F-4E7A-9B1D-2F6A8C0E4D21","url":"https://a.example","lastActive":0}],"selected":"00000000-0000-0000-0000-000000000000"}"#.utf8)
         let loaded = try JSONDecoder().decode(MobileTabsDocument.self, from: bare)
         #expect(loaded.tabs.first?.displayTitle == "a.example")
+        #expect(loaded.tabs.first?.lastPicked == loaded.tabs.first?.lastActive, "a tab saved before it had a pick time")
         #expect(loaded.selected == nil)
     }
 
-    /// The tab row opens focused on the card behind the page, to its left; the first or only
-    /// card focuses itself, and with no page the newest card does.
+    /// A swipe along the bar walks to the neighbouring tab without picking it: the tab button's
+    /// stack and the flick up keep the tabs last picked, flicked to or opened. The tab walked to
+    /// restarts its archive clock all the same, and the row keeps its order.
+    @Test func aSwipeAlongTheBarLeavesTheStackAsItWas() {
+        var document = MobileTabsDocument()
+        let a = Self.tab("a", hoursAgo: 3), b = Self.tab("b", hoursAgo: 2), c = Self.tab("c", hoursAgo: 1)
+        [a, b, c].forEach { document.open($0) }
+        document.walk(to: b.id, now: Self.start)
+        document.walk(to: a.id, now: Self.start.addingTimeInterval(1))
+        #expect(document.selected == a.id)
+        #expect(document.tabsBehindCurrent.map(\.title) == ["c", "b"], "b was only walked past")
+        #expect(document.previousTab?.title == "c")
+        #expect(document.tabs.first { $0.id == b.id }?.lastActive == Self.start, "its archive clock restarted")
+        #expect(document.rowTabs.map(\.title) == ["a", "b", "c"])
+        // Picked, a tab leads the stack, and the one it was picked from comes next: the flick
+        // back returns to the tab walked to, not one walked past.
+        document.bringToFront(c.id, now: Self.start.addingTimeInterval(2))
+        #expect(document.tabsBehindCurrent.map(\.title) == ["a", "b"])
+        // A new tab is picked as it opens.
+        document.walk(to: b.id, now: Self.start.addingTimeInterval(3))
+        document.open(MobileTab(url: "https://d.example", title: "d", lastActive: Self.start.addingTimeInterval(4)))
+        #expect(document.tabsBehindCurrent.map(\.title) == ["b", "c", "a"])
+    }
+
+    /// The tab row opens focused on the card behind the page, to its left, when the page is the
+    /// row's newest card; any other card, the first, or the only one focuses itself, and with no
+    /// page the newest card does.
     @Test func theRowFocusesTheCardBehindThePage() {
         var document = MobileTabsDocument()
         let tabs = ["a", "b", "c"].map { Self.tab($0, hoursAgo: 1) }
         tabs.forEach { document.open($0) }
-        document.select(tabs[1].id, now: Self.start)
-        #expect(document.switcherFocus?.id == tabs[0].id)
+        document.walk(to: tabs[1].id, now: Self.start)
+        #expect(document.switcherFocus?.id == tabs[1].id, "a tab short of the row's newest end focuses itself")
         document.select(tabs[0].id, now: Self.start)
         #expect(document.switcherFocus?.id == tabs[0].id, "the first card focuses itself")
         document.select(tabs[2].id, now: Self.start)
@@ -776,6 +841,92 @@ struct MobileArchiveTests {
 struct MobileTabCarouselTests {
     static let phone = CGSize(width: 393, height: 852)
 
+    @Test(.bug("https://github.com/VictorKildahl/cra/issues/878")) func picturesKeepTheTopLeftWhenTheScreenShapeChanges() {
+        let narrow = CGRect(x: 0, y: 10, width: 300, height: 450)
+        let widePicture = MobileTabCarousel.pictureFrame(image: CGSize(width: 951, height: 669), in: narrow)
+        #expect(abs(widePicture.minX) < 0.01 && abs(widePicture.minY - 10) < 0.01)
+        #expect(abs(widePicture.height - 450) < 0.01 && widePicture.width > 300)
+
+        let wide = CGRect(x: 0, y: 0, width: 600, height: 400)
+        let narrowPicture = MobileTabCarousel.pictureFrame(image: CGSize(width: 466, height: 678), in: wide)
+        #expect(abs(narrowPicture.minX) < 0.01 && abs(narrowPicture.minY) < 0.01)
+        #expect(abs(narrowPicture.width - 600) < 0.01 && narrowPicture.height > 400)
+
+        let portrait = CGRect(x: 0, y: 0, width: 273, height: 591.8)
+        let matching = MobileTabCarousel.pictureFrame(image: Self.phone, in: portrait)
+        #expect(abs(matching.minX - portrait.minX) < 1 && abs(matching.minY - portrait.minY) < 1)
+        #expect(abs(matching.maxX - portrait.maxX) < 1 && abs(matching.maxY - portrait.maxY) < 1)
+        #expect(MobileTabCarousel.pictureFrame(image: .zero, in: narrow) == narrow)
+    }
+
+    /// A picked card grows with the real page in it, drawn exactly where its picture was, so the
+    /// swap from picture to page changes nothing on screen.
+    @Test func aPickedCardsLivePageSitsWhereItsPictureWas() {
+        let page = CGRect(x: 0, y: 62, width: Self.phone.width, height: 756)
+        for area in [CGRect(x: 40, y: 230, width: 273, height: 525), CGRect(x: 0, y: 62, width: 393, height: 756),
+                     CGRect(x: 12, y: 100, width: 300, height: 200)] {
+            let picture = MobileTabCarousel.pictureFrame(image: page.size, in: area)
+            let placed = MobileTabCarousel.livePage(page: page, screen: Self.phone, area: area)
+            // The page view's corners, carried through the container's scale about its centre.
+            func mapped(_ point: CGPoint) -> CGPoint {
+                CGPoint(x: placed.center.x + (point.x - Self.phone.width / 2) * placed.scale,
+                        y: placed.center.y + (point.y - Self.phone.height / 2) * placed.scale)
+            }
+            let topLeft = mapped(CGPoint(x: page.minX, y: page.minY))
+            let bottomRight = mapped(CGPoint(x: page.maxX, y: page.maxY))
+            #expect(abs(topLeft.x - picture.minX) < 0.01 && abs(topLeft.y - picture.minY) < 0.01)
+            #expect(abs(bottomRight.x - picture.maxX) < 0.01 && abs(bottomRight.y - picture.maxY) < 0.01)
+        }
+        // The card's own rect, carried into the container and back out, is itself: the mask
+        // there shows exactly the card.
+        let area = CGRect(x: 40, y: 230, width: 273, height: 525)
+        let placed = MobileTabCarousel.livePage(page: page, screen: Self.phone, area: area)
+        let inContainer = MobileTabCarousel.containerRect(area, placed: placed, screen: Self.phone)
+        #expect(abs(inContainer.minX - page.minX) < 0.01 && abs(inContainer.minY - page.minY) < 0.01)
+        #expect(abs(inContainer.width - area.width / placed.scale) < 0.01)
+        // Full size, the container is the page's own: no scale, no move.
+        let full = MobileTabCarousel.livePage(page: page, screen: Self.phone, area: page)
+        #expect(abs(full.scale - 1) < 0.0001)
+        #expect(abs(full.center.x - Self.phone.width / 2) < 0.01 && abs(full.center.y - Self.phone.height / 2) < 0.01)
+    }
+
+    /// A page that is showing grows as itself; one made only now grows under its picture, which
+    /// fades out with the grow; only Browse for Me's loading, which isn't in the card, keeps the
+    /// picture alone.
+    @Test func aPickedCardGrowsWithItsPageUnderOrInPlaceOfItsPicture() {
+        #expect(MobileTabCarousel.growth(pageInMemory: true, hasAddress: true, covered: false) == .live)
+        #expect(MobileTabCarousel.growth(pageInMemory: false, hasAddress: true, covered: false) == .liveUnderPicture)
+        #expect(MobileTabCarousel.growth(pageInMemory: true, hasAddress: false, covered: false) == .liveUnderPicture)
+        #expect(MobileTabCarousel.growth(pageInMemory: true, hasAddress: true, covered: true) == .picture)
+        // The picture fades on its own clock: briefly over a page already showing, for WebKit's
+        // first frames back in the window; over the whole grow on a page that may be blank.
+        #expect(MobileTabCarousel.pictureFade(.live, handOver: 0.4) == MobileTabCarousel.liveCover)
+        #expect(MobileTabCarousel.liveCover < 0.2, "a cover, not a crossfade to watch")
+        #expect(MobileTabCarousel.pictureFade(.live, handOver: 0.05) == 0.05, "never past the hand-over")
+        #expect(MobileTabCarousel.pictureFade(.liveUnderPicture, handOver: 0.4) == MobileTabCarousel.loadingFade,
+                "on its own clock, not the grow's")
+        #expect(MobileTabCarousel.loadingFade > MobileTabCarousel.liveCover)
+        #expect(MobileTabCarousel.loadingFade <= 0.3)
+        #expect(MobileTabCarousel.pictureFade(.liveUnderPicture, handOver: 0.9) == MobileTabCarousel.loadingFade)
+        // The bar's slab comes in over 0.09 s, never longer than the grow.
+        #expect(MobileTabCarousel.slabFade(handOver: 0.4) == 0.1)
+        #expect(MobileTabCarousel.slabFade(handOver: 0.05) == 0.05)
+        #expect(MobileTabCarousel.slabFade(handOver: 0.4) < MobileTabCarousel.liveCover)
+        #expect(MobileTabCarousel.pictureFade(.picture, handOver: 0.4) == 0)
+    }
+
+    /// The page is handed back once the card is within half a point of it: about 0.4 s into
+    /// `tabOpen` across a phone's height, well before the spring has settled to UIKit's tolerance.
+    @Test func aPickedPageTakesTouchesOnceItsCardIsInPlace() {
+        let spring = MobileMotion.tabOpen
+        let time = MobileTabCarousel.handOverTime(spring: spring, travel: Self.phone.height)
+        #expect(abs(spring.remaining(after: time) * Double(Self.phone.height) - 0.5) < 0.001)
+        #expect(time > 0.35 && time < 0.45)
+        #expect(MobileTabCarousel.handOverTime(spring: spring, travel: 100) < time, "a shorter move is there sooner")
+        #expect(MobileTabCarousel.handOverTime(spring: spring, travel: 0) == 0, "nothing to move")
+        #expect(spring.time(toWithin: 1) == 0)
+    }
+
     /// Arc Search's row at rest on an iPhone 15 Pro.
     @Test func cardsSitWhereArcSearchPutsThem() {
         let focus = MobileTabCarousel.placement(relative: 0, in: Self.phone)
@@ -841,6 +992,27 @@ struct MobileTabCarouselTests {
         #expect(MobileTabCarousel.position(start: 1, translation: -pitch, count: 3, in: Self.phone) == 2)
         #expect(MobileTabCarousel.position(start: 0, translation: pitch * 3, count: 3, in: Self.phone) == -1)
         #expect(MobileTabCarousel.position(start: 2, translation: -pitch * 3, count: 3, in: Self.phone) == 3)
+        // Let go, the row moves on at the speed it was following the finger.
+        #expect(MobileTabCarousel.velocity(-pitch, at: 1, count: 3, in: Self.phone) == 1)
+        #expect(MobileTabCarousel.velocity(pitch * 3, at: -0.5, count: 3, in: Self.phone) == -1)
+        #expect(MobileTabCarousel.velocity(-pitch * 3, at: 2.2, count: 3, in: Self.phone) == 1)
+    }
+
+    /// A finger that catches the row while it settles back from past an end holds it where it
+    /// is. The catch started from the position on screen, which the drag resisted again: caught
+    /// at -0.3 and moved a hundredth of a card outwards, the row jumped to -0.1 (Greptile on
+    /// PR #882).
+    @Test func catchingTheRowPastAnEndHoldsItWhereItIs() {
+        let pitch = MobileTabCarousel.pitch(in: Self.phone)
+        for caught: CGFloat in [-0.3, 2.3] {
+            let start = MobileTabCarousel.dragStart(caughtAt: caught, count: 3)
+            let held = MobileTabCarousel.position(start: start, translation: 0, count: 3, in: Self.phone)
+            #expect(abs(held - caught) < 0.0001)
+            let outwards: CGFloat = caught < 0 ? 1 : -1
+            let moved = MobileTabCarousel.position(start: start, translation: outwards * pitch * 0.01, count: 3, in: Self.phone)
+            #expect(abs(abs(moved - caught) - 0.01 / 3) < 0.0001, "it follows a third of the finger, from where it was")
+        }
+        #expect(MobileTabCarousel.dragStart(caughtAt: 1.4, count: 3) == 1.4)
     }
 
     @Test func aFlickGoesToTheNextCardAndStopsAtTheEnds() {
@@ -876,6 +1048,43 @@ struct MobileTabCarouselTests {
         let alone = MobileTabCarousel.titleWidth(titleLeft: titleLeft, cardRight: focus.maxX, nextCardLeft: nil)
         #expect(titleLeft + alone == focus.maxX - 16, "the newest card's title runs to its own edge")
         #expect(MobileTabCarousel.titleWidth(titleLeft: 300, cardRight: 310, nextCardLeft: 200) == 0)
+    }
+
+    /// Every flick in Pri's Arc Search recording (25 Nov 2026, 430 pt screen) moved one card. The
+    /// hardest was let go 61 % of the way to the next card at 1,970 pt a second; one back was let
+    /// go 31 % of the way at 1,260 pt a second. Cra sent them three cards and two.
+    @Test func aFlickMovesOneCardAsInArcSearch() {
+        let screen = CGSize(width: 430, height: 932)
+        #expect(MobileTabCarousel.restingIndex(position: 0.611, velocity: -1970, start: 0, count: 5, in: screen) == 1)
+        #expect(MobileTabCarousel.restingIndex(position: 1.69, velocity: 1260, start: 2, count: 5, in: screen) == 1)
+        // A short flick from a card still reaches the next one.
+        #expect(MobileTabCarousel.restingIndex(position: 2.05, velocity: -400, start: 2, count: 5, in: screen) == 3)
+    }
+
+    /// Let go, Arc Search's row keeps the finger's speed and slows into the card's place by the
+    /// same share every frame, never passing it (Pri's recording, 25 Nov 2026, 60 fps). Cra's
+    /// stopped dead and started again on a spring from standstill.
+    @Test func theRowSettlesAsArcSearchsDoes() {
+        let frame = 1.0 / 60
+        func ratios(_ settle: MobileTabCarousel.Settle) -> [CGFloat] {
+            (1...10).map { n in
+                (settle.target - settle.position(after: Double(n) * frame))
+                    / (settle.target - settle.position(after: Double(n - 1) * frame))
+            }
+        }
+        // The hardest flick: 0.389 cards short of its card at 8.27 cards a second. Arc's
+        // distance left shrank to 0.70–0.73 of itself every frame.
+        let hard = MobileTabCarousel.Settle(from: 0.611, velocity: 8.27, target: 1)
+        #expect(ratios(hard).allSatisfy { abs($0 - 0.71) < 0.02 })
+        let dt = 0.0001
+        #expect(abs((hard.position(after: dt) - 0.611) / dt - 8.27) < 0.01, "it starts at the finger's speed")
+        // Gentle let-goes, and ones with no speed or moving away, settle at 0.84–0.86 a frame.
+        for velocity: CGFloat in [2.07, 0, -1] {
+            let gentle = MobileTabCarousel.Settle(from: -0.211, velocity: velocity, target: 0)
+            #expect(ratios(gentle).allSatisfy { abs($0 - 0.85) < 0.01 })
+            #expect(stride(from: 0.0, to: 2, by: frame).allSatisfy { gentle.position(after: $0) <= 0 })
+            #expect(gentle.isDone(after: 0.7))
+        }
     }
 
     @Test func aCardIsThrownAwayByDistanceOrByAFlick() {
@@ -952,6 +1161,44 @@ struct MobileTabRowTests {
         #expect(close(3, at: 3) == .init(position: 3, settle: 2))
         #expect(close(3, at: 1) == .init(position: 1, settle: 1))
         #expect(!MobileTabRow(cards: []).canTake(ids[0]))
+    }
+
+    /// A card taken up while the row settles holds the row, which settles on where it was going
+    /// once the card is let go. It kept that card's place, so a card thrown earlier that left
+    /// meanwhile sent it to the next card, or past the end (Greptile on PR #882). It follows the
+    /// card instead.
+    @Test func aHeldRowResumesOnItsCardAfterAnEarlierThrowLands() {
+        let ids = Self.ids
+        var row = MobileTabRow(cards: ids)
+        // Throw the first card, flick the row towards the third, then take the second up.
+        row.startThrow(ids[0])
+        _ = row.finishThrow(ids[0], position: 1.6)
+        #expect(row.resumeIndex(heading: ids[2], position: 0.6) == 1, "the third card is second now")
+        #expect(row.resumeIndex(heading: ids[3], position: 1.6) == 2, "the newest stays in the row")
+        // A row heading for a card that has gone itself settles on the nearest.
+        #expect(row.resumeIndex(heading: ids[0], position: 2.7) == 2)
+        #expect(row.resumeIndex(heading: ids[0], position: -0.4) == 0)
+    }
+
+    /// A card thrown, then a flick before it has flown off: the row is between cards when the
+    /// card leaves. The gap took the card nearest where the row was, so a flick heading for the
+    /// third card, still at 1.1, landed on the second (Greptile on PR #882). It goes on to the
+    /// card it was heading for, at its new place, and the row keeps its speed.
+    @Test func aFlickStillLandsOnItsCardWhenAnEarlierThrowLeaves() {
+        let ids = Self.ids
+        var row = MobileTabRow(cards: ids)
+        row.startThrow(ids[0])
+        let flicked = row.finishThrow(ids[0], position: 1.1, heading: ids[2])
+        #expect(flicked?.settle == 1 && abs((flicked?.position ?? 0) - 0.1) < 0.0001)
+        // Without a flick under way the row closes the gap around the card in focus, as before.
+        var still = MobileTabRow(cards: ids)
+        still.startThrow(ids[0])
+        let held = still.finishThrow(ids[0], position: 1.1)
+        #expect(held?.settle == 0 && abs((held?.position ?? 0) - 0.1) < 0.0001)
+        // A settle reports its speed, so the row can carry on from it.
+        let settle = MobileTabCarousel.Settle(from: 1, velocity: 15, target: 2)
+        #expect(abs(settle.velocity(after: 0) - 15) < 0.0001)
+        #expect(settle.velocity(after: 0.05) < 15 && settle.velocity(after: 0.05) > 0)
     }
 }
 
@@ -1074,6 +1321,13 @@ struct MobileSwipeTests {
         #expect(MobileSwipe.tabStep(translation: 200, velocity: 0, width: 393, hasOlder: true, hasNewer: true) == -1)
         #expect(MobileSwipe.tabStep(translation: -200, velocity: 0, width: 393, hasOlder: true, hasNewer: true) == 1)
         #expect(MobileSwipe.tabStep(translation: 200, velocity: 0, width: 393, hasOlder: false, hasNewer: true) == 0)
+    }
+
+    /// The neighbouring tab rides a screen and a gap beside the page, on the side it comes in from.
+    @Test func theNeighbouringTabSitsAScreenAndAGapAway() {
+        #expect(MobileSwipe.neighbourOffset(step: 1, width: 393) == 393 + MobileSwipe.tabGap)
+        #expect(MobileSwipe.neighbourOffset(step: -1, width: 393) == -(393 + MobileSwipe.tabGap))
+        #expect(MobileSwipe.neighbourOffset(step: 0, width: 393) == 0)
     }
 
     /// Arc Search: back on a tab's first page archives the tab; the opposite swipe reopens it.
@@ -2458,6 +2712,19 @@ struct MobileSyncIntroTests {
     @Test func theWayToSyncMentionsICloudOnlyWhenItIsOff() {
         #expect(!MobileSyncIntro.haveMacBody(iCloud: true).contains("Sign in to iCloud"))
         #expect(MobileSyncIntro.haveMacBody(iCloud: false).hasSuffix("Sign in to iCloud on this iPhone too."))
+    }
+
+    /// The steps lead where the Mac's switch is: Settings' first tab, the one named after the user,
+    /// and the switch by the name the Mac gives it. General has had no Sync since the redesign (#377).
+    @Test(.bug("https://github.com/VictorKildahl/cra/issues/897"))
+    func theWayToSyncNamesTheMacsSwitchWhereItIs() {
+        #expect(SettingsTab.first == .sync)
+        for iCloud in [true, false] {
+            let body = MobileSyncIntro.haveMacBody(iCloud: iCloud)
+            #expect(body.contains("first tab"))
+            #expect(body.contains(SettingsTab.syncSwitch))
+            #expect(!body.contains(SettingsTab.general.title))
+        }
     }
 
     @Test func closingTheCardIsKeptAndOlderFilesHaveNotClosedIt() throws {

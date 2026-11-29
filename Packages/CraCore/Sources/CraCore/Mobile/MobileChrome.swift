@@ -273,9 +273,11 @@ public enum MobileBottomBar {
     }
 
     /// The bar and its three controls in a view of `size` whose bottom safe area is `safeBottom`.
-    public static func frames(in size: CGSize, safeBottom: CGFloat) -> Frames {
+    /// `band`: how far across the side buttons may sit, centred (MobileScreenClass.barBand: 540 pt on the open Duo, #866).
+    public static func frames(in size: CGSize, safeBottom: CGFloat, band: CGFloat = .infinity) -> Frames {
         let barHeight = height + safeBottom
         let bar = CGRect(x: 0, y: size.height - barHeight, width: size.width, height: barHeight)
+        let across = min(size.width, band), left = (size.width - across) / 2
         let centerY = bar.minY + controlsCenterY
         func circle(_ centerX: CGFloat) -> CGRect {
             CGRect(x: centerX - sideButtonDiameter / 2, y: centerY - sideButtonDiameter / 2,
@@ -283,8 +285,8 @@ public enum MobileBottomBar {
         }
         let pill = CGRect(x: (size.width - pillSize.width) / 2, y: centerY - pillSize.height / 2,
                           width: pillSize.width, height: pillSize.height)
-        return Frames(bar: bar, tabs: circle(sideButtonCenterInset), pill: pill,
-                      menu: circle(size.width - sideButtonCenterInset))
+        return Frames(bar: bar, tabs: circle(left + sideButtonCenterInset), pill: pill,
+                      menu: circle(left + across - sideButtonCenterInset))
     }
 
     /// The bar's top edge with the bar `progress` of the way down its travel: at its open place,
@@ -298,12 +300,13 @@ public enum MobileBottomBar {
         return scale > 0 ? (top * scale).rounded() / scale : top
     }
 
-    /// How much of a page that runs on to the safe area's edge the bar covers with the bar
-    /// `progress` of the way down: from the bar's top to that edge, its whole height open and
-    /// nothing closed. The page is laid out clear of it frame by frame, so its visible bottom,
-    /// and a sticky or fixed `bottom: 0` on it, is always the bar's top.
+    /// How much of a page that runs on to the screen's bottom edge the bar covers with the bar
+    /// `progress` of the way down: from the bar's top to that edge, its whole height and the home
+    /// indicator's strip open, that strip alone closed. The page is laid out clear of it frame by
+    /// frame, so its visible bottom, and a sticky or fixed `bottom: 0` on it, is always the bar's
+    /// top, while the page itself shows under the bar's material down to the screen's edge.
     public static func covered(in size: CGSize, safeBottom: CGFloat, progress: CGFloat, scale: CGFloat = 0) -> CGFloat {
-        max(0, size.height - safeBottom - top(in: size, safeBottom: safeBottom, progress: progress, scale: scale))
+        max(0, size.height - top(in: size, safeBottom: safeBottom, progress: progress, scale: scale))
     }
 
     /// Where a drag up brings back the previous tab rather than opening the tab row (#537): the
@@ -399,7 +402,9 @@ public struct MobileBarCollapse: Equatable {
     /// The least and the most the bar ever covers (`MobileBottomBar.covered`), given to WebKit up front (its minimum and
     /// maximum viewport insets): the page's `lvh` and `svh` hold still across the bar's travel,
     /// and only its visible viewport follows the bar.
-    public static let viewportInsets: (least: CGFloat, most: CGFloat) = (0, travel)
+    public static func viewportInsets(safeBottom: CGFloat) -> (least: CGFloat, most: CGFloat) {
+        (safeBottom, travel + safeBottom)
+    }
 
     /// A finger came down on the page: its drag starts afresh, so closing moves the bar at once
     /// and opening waits the dead zone, whichever way the last touch went.
