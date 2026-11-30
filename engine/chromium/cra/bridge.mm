@@ -121,6 +121,12 @@
 #include "chrome/browser/ui/tabs/tab_muted_utils.h"
 #include "chrome/browser/ui/tab_sharing/tab_sharing_infobar_delegate.h"
 #include "chrome/browser/ui/views/tab_sharing/tab_capture_contents_border_helper.h"
+#include "chrome/browser/ui/views/tabs/cra_page_host_tab_strip.h"
+#include "partition_alloc/buildflags.h"
+#if PA_BUILDFLAG(USE_PARTITION_ALLOC_AS_MALLOC)
+#include "partition_alloc/shim/allocator_shim.h"
+#include "partition_alloc/shim/cra_zone_fallback_apple.h"
+#endif
 #include "components/infobars/content/content_infobar_manager.h"
 #include "components/permissions/cra_permission_tabs.h"
 #include "content/public/browser/cra_live_connection.h"
@@ -133,6 +139,7 @@
 #include "components/find_in_page/find_tab_helper.h"
 #include "components/find_in_page/find_types.h"
 #include "components/zoom/zoom_controller.h"
+#include "chrome/browser/ui/views/location_bar/zoom_bubble_coordinator.h"
 #include "components/download/public/common/download_item.h"
 #include "content/public/browser/download_item_utils.h"
 #include "extensions/browser/webstore_installer.h"
@@ -2589,6 +2596,11 @@ static BOOL UninstallExtensionIn(content::BrowserContext* context, NSString* ext
   contents->SetUserData(&kPageEntry, std::make_unique<PageEntry>(contents));
   PagesByContents()[contents] = self;
   _isCreated = YES;
+  // Cra shows its own zoom toast, as Arc does (#856). Chrome's zoom bubble (its "110%  −  +  Reset") also came up
+  // beside it on every zoom: its page host window has no location bar to hang it from (#964).
+  if (auto* zoom = zoom::ZoomController::FromWebContents(contents)) {
+    zoom->SetShowsNotificationBubble(false);
+  }
   if (_audioMuted || _isAgent) {
     // As the user's mute (the tab's speaker): Chrome's sound setting leaves it on across navigations.
     SetTabAudioMuted(contents, true, TabMutedReason::kAudioIndicator, std::string());
@@ -3551,8 +3563,16 @@ static TabSharingInfoBarDelegate* ShareInsteadBar(content::WebContents* contents
 }
 - (void)setZoomLevel:(double)level {
   if (auto* zoom = _contents ? zoom::ZoomController::FromWebContents(_contents) : nullptr) {
+    // Also here, for a page whose zoom controller came after contentsCreated: (#964).
+    zoom->SetShowsNotificationBubble(false);
     zoom->SetZoomLevel(level);
   }
+}
+// Whether Chrome's own zoom bubble is up over this page's host window (#964), for cra://debug?zoomBubble=.
+- (BOOL)chromeZoomBubbleShowing {
+  PageHost* host = _contents ? HostOf(_contents) : nullptr;
+  auto* coordinator = host ? ZoomBubbleCoordinator::From(host->browser()) : nullptr;
+  return coordinator && coordinator->IsShowing();
 }
 - (void)findText:(NSString*)text
          forward:(BOOL)forward
@@ -4783,6 +4803,26 @@ views::View* PageHostBrowserView(BrowserWindowInterface* browser) {
 }
 + (void)setSecureDNSChangeHandler:(void (^)(void))handler {
   cra::SetSecureDNSHandler(handler);
+}
+// crash-allocator-zone-swap-race: a free of a system zone's block while that zone is out of the zone table, as when
+// a thread of AppKit's frees one while PartitionAlloc moves its own zone first at load. Chrome's fallback found no
+// zone and CHECKed.
++ (NSString*)debugFreeWhileDefaultZoneMoves {
+#if PA_BUILDFLAG(USE_PARTITION_ALLOC_AS_MALLOC)
+  malloc_zone_t* zone = allocator_shim::CraReplacedDefaultZone();
+  if (!zone) {
+    return @"no replaced zone";
+  }
+  void* block = malloc_zone_malloc(zone, 64);
+  allocator_shim::CraHideZonesForTesting(block);
+  allocator_shim::TryFreeDefaultFallbackToFindZoneAndFree(block);
+  return @"freed";
+#else
+  return @"not PartitionAlloc";
+#endif
+}
++ (NSInteger)pageHostTabAnimations {
+  return cra::PageHostTabAnimations();
 }
 + (NSString*)extensionSettingsForProfile:(NSString*)profilePath {
   return cra::PreferenceJSON([self loadedProfile:profilePath], @"extensions.settings");

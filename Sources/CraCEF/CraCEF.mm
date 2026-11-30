@@ -3103,6 +3103,7 @@ static BOOL g_makingSpare = NO;
 
 - (double)zoomLevel { return _browser ? _browser->GetHost()->GetZoomLevel() : 0; }
 - (void)setZoomLevel:(double)level { if (_browser) _browser->GetHost()->SetZoomLevel(level); }
+- (BOOL)chromeZoomBubbleShowing { return NO; }
 
 - (void)findText:(NSString*)text forward:(BOOL)forward matchCase:(BOOL)matchCase findNext:(BOOL)findNext
     generation:(NSUUID*)generation quote:(BOOL)quote {
@@ -3811,6 +3812,12 @@ static void MarkProfileExitedCleanly(NSString* profileDir) {
 + (BOOL)uninstallExtension:(NSString*)extensionID profilePath:(NSString*)profilePath { return NO; }
 + (void)setSharedExtensionStorage:(NSDictionary<NSString*, NSDictionary<NSString*, id>*>*)homes {}
 + (BOOL)setExtensionEnabled:(NSString*)extensionID enabled:(BOOL)enabled profilePath:(NSString*)profilePath { return NO; }
++ (NSString*)debugFreeWhileDefaultZoneMoves {
+  return @"CEF";
+}
++ (NSInteger)pageHostTabAnimations {
+  return 0;  // CEF has no Chrome tab strip
+}
 + (NSString*)extensionSettingsForProfile:(NSString*)profilePath {
     // Quitting: the contexts are going away, and ProfileContext would make a new one.
     if (!g_contextInitialized || g_quitting) return nil;
