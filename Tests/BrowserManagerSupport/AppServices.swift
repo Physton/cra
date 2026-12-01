@@ -149,7 +149,18 @@ enum TestRoot { case today }
     /// The slot below a link's source tab (#532); CraCore's LinkTabPlacementTests pin where it is.
     /// Mirrors the real store's rule for a Today source: right below it, after the tabs it opened.
     struct LinkSlot { let parent: UUID; let index: Int }
+    /// The slots asked for, in order, each answered with `linkSlot` (nil: where new tabs go).
+    var linkSlotRequests: [(source: UUID, afterEarlierLinks: Bool)] = []
+    var linkSlot: LinkSlot?
+    /// Settings ▸ Links ▸ "Group links you ⌘-click" (#999) is off in these tests: no link is grouped.
+    func linkGroupSlot(for source: UUID) -> LinkSlot? { nil }
+
+    /// Mirrors the real store's rule for a Today source: right below it, after the tabs it opened.
+    /// A test's `linkSlot` wins when set; without one the real rule answers, so a Today source's
+    /// tab lands below it as the sidebar would put it.
     func linkTabSlot(below source: UUID, afterEarlierLinks: Bool) -> LinkSlot? {
+        linkSlotRequests.append((source, afterEarlierLinks))
+        if let linkSlot { return linkSlot }
         guard let it = items[source], it.isTab, let parentID = it.parentID,
               let parent = items[parentID], let at = parent.children.firstIndex(of: source),
               todayItems.contains(source) else { return nil }
@@ -168,6 +179,9 @@ enum TestRoot { case today }
     /// The URLs a finished load counted as visits, in order.
     var visits: [String] = []
     func recordVisit(url: String, title: String, profile: UUID?) { visits.append(url) }
+    /// The titles a page set while it loaded or just after, by the visit they went to (HistoryTitle, PR #1029).
+    var retitled: [(url: String, title: String)] = []
+    func retitleVisit(url: String, title: String) { retitled.append((url, title)) }
     func clearHistory(_ range: BrowsingDataClear.Range) {}
     /// The tabs selected, in order (Picture in Picture's Back to Tab selects; Minimize doesn't),
     /// and the space each selection asked for (#843).
@@ -205,6 +219,8 @@ enum TestRoot { case today }
         selectedTabPerSpace[sid] = id
         movedTabs.append((id, sid, true))
     }
+    /// Where each tab was created: the parent and index it was given (nil, nil: where new tabs go).
+    var createdAt: [UUID: (parent: UUID?, index: Int?)] = [:]
     @discardableResult
     func createTab(url: String, in space: UUID? = nil, select: Bool = false,
                    parent: UUID? = nil, index: Int? = nil, window: UUID? = nil, referrer: UUID? = nil) -> TestItem {
@@ -215,6 +231,7 @@ enum TestRoot { case today }
         tab.referrerID = referrer
         let item = TestItem(id: UUID(), tab: tab, parentID: parent)
         items[item.id] = item
+        createdAt[item.id] = (parent, index)
         itemSpaces[item.id] = sid
         if let parent, var p = items[parent] {
             p.children.insert(item.id, at: min(max(0, index ?? p.children.count), p.children.count))

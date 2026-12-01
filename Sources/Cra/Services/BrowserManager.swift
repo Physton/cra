@@ -15,6 +15,8 @@ final class TabRuntime {
     /// The page's document runs the filter lists' procedural hiding (#845).
     var hasProceduralHiding = false
     var progress: Double = 0
+    /// Whether a title the page sets now goes in its history entry (HistoryTitle).
+    var historyTitle = HistoryTitle()
     /// The toolbar's colour as read off the page (ToolbarSampler), "" until read.
     var themeColor: String = ""
     /// The page finished a load that hasn't been read for the toolbar yet: it loaded behind,
@@ -282,6 +284,27 @@ final class BrowserManager: NSObject, @preconcurrency CraBrowserDelegate, WebKit
     }
 
     func runtime(for tabID: UUID) -> TabRuntime? { runtimes[tabID] }
+
+    /// Pages asked whether their tab may close ("Leave site?", #944), by tab.
+    private var closeQuestions: [UUID: PageCloseAsk] = [:]
+
+    enum CloseQuestionStart { case asking, alreadyAsking, noPage }
+
+    /// The user closes tab `id`: its page's beforeunload runs first, as Chrome's and Arc's ⌘W (PageCloseAsk). `done`
+    /// says how it went; on `.closed` the page is already gone (Leave, or nothing to ask), on `.forced` it still has
+    /// to be released. A tab without a page here, or one already being asked, isn't asked again.
+    func askBeforeClosing(_ id: UUID, done: @escaping (PageCloseAsk.Outcome) -> Void) -> CloseQuestionStart {
+        guard closeQuestions[id] == nil else { return .alreadyAsking }
+        guard let rt = runtimes[id] else { return .noPage }
+        let ask = PageCloseAsk(browser: rt.browser) { [weak self] outcome in
+            self?.closeQuestions[id] = nil
+            self?.log(id, "close asked: \(outcome.rawValue)")
+            done(outcome)
+        }
+        closeQuestions[id] = ask
+        ask.start()
+        return .asking
+    }
 
     /// A shown page that is not in its pane: show placed it before the window had made the
     /// pane's card. A link opened in a new tab is shown from inside the page's pop-up request,
@@ -1357,6 +1380,10 @@ final class BrowserManager: NSObject, @preconcurrency CraBrowserDelegate, WebKit
     func browser(_ browser: CraBrowser, didChangeTitle title: String) {
         guard let id = tabID(of: browser) else { return }
         store.updateTab(id, title: title)
+        // A title set while the page loads or just after (Linear's issue, put in by its script) goes in its visit.
+        if !browser.isIncognito, let rt = runtimes[id], rt.historyTitle.takes(at: clock.now) {
+            store.retitleVisit(url: rt.historyTitle.visit ?? browser.currentURL, title: title)
+        }
         delegate?.browserManagerDidUpdate(id)
     }
 
@@ -1766,6 +1793,7 @@ final class BrowserManager: NSObject, @preconcurrency CraBrowserDelegate, WebKit
         guard let id = tabID(of: browser) else { return }
         if loading, findOwner?.tabID == id { stopFinding(false) }
         if loading {
+            runtimes[id]?.historyTitle.started()
             runtimes[id]?.navigationRevision &+= 1
             invalidateAskOnPageDocument(for: id)
         }
@@ -1793,6 +1821,8 @@ final class BrowserManager: NSObject, @preconcurrency CraBrowserDelegate, WebKit
     func browser(_ browser: CraBrowser, didChangeCommittedLoad committed: Bool) {
         if committed { AppLinkPrompt.pageLoaded(browser) }
         guard let id = tabID(of: browser) else { return }
+        // Another page starts (not the page's own address moving): its titles wait for its own visit.
+        if !committed { runtimes[id]?.historyTitle.leaves() }
         // Start-up phases: firstPageShown, then the page's navigation committed, then loaded.
         if committed, id == visibleTabID { Perf.phase("firstPageCommitted") }
         if committed {
@@ -1887,7 +1917,7 @@ final class BrowserManager: NSObject, @preconcurrency CraBrowserDelegate, WebKit
     /// which draws every colour but the page's images through them, as in Arc (#602); WebKit and CEF pages keep the
     /// stylesheet's filter.
     func applyBoost(to browser: CraBrowser, clearing: Bool = true) {
-        let engineTints = EngineFramework.isChromiumEngine && !(browser is WebKitBrowser)
+        let engineTints = Boost.engineDrawsTint(chromiumEngine: EngineFramework.isChromiumEngine, webKitPage: browser is WebKitBrowser)
         let boost = Self.boostFor?(browser.currentURL, engineTints)
         // A new document has nothing adopted: no call unless there is a boost to put on it.
         guard boost != nil || clearing else { return }
@@ -1990,6 +2020,7 @@ final class BrowserManager: NSObject, @preconcurrency CraBrowserDelegate, WebKit
         // CEF ends the load of the page a discard just closed: nothing loaded, and nothing was visited (#214).
         guard let id = tabID(of: browser), runtimes[id]?.discarded != true else { return }
         log(id, "loaded \(site(url, id, browser)) (HTTP \(statusCode))")
+        runtimes[id]?.historyTitle.finished(at: clock.now, visit: url)
         if statusCode != 0 { runtimes[id]?.extensionPageRetries = 0 }
         watchProtectedVideo(id, browser)
         watchWidevineFailure(id, browser)
@@ -2285,7 +2316,10 @@ final class BrowserManager: NSObject, @preconcurrency CraBrowserDelegate, WebKit
         // the top. With "Open background tabs below the current tab" on, one behind the page goes
         // after the tabs `source` opened before (#532). Back on the new tab, with no page behind,
         // closes it and shows `source` again (#273).
-        let slot = source.flatMap {
+        // With Settings ▸ Links ▸ "Group links you ⌘-click" on, a link opened behind the page goes into a group with
+        // the tab it came from (LinkGroupFolder, after Dia).
+        let grouped = background && !standalone ? source.flatMap { store.linkGroupSlot(for: $0) } : nil
+        let slot = grouped ?? source.flatMap {
             store.linkTabSlot(below: $0, afterEarlierLinks: afterEarlierLinks ?? (background && store.settings.backgroundTabsBelowCurrent))
         }
         let tab = store.createTab(url: url, in: sourceSpace, select: !background,
@@ -2341,11 +2375,20 @@ final class BrowserManager: NSObject, @preconcurrency CraBrowserDelegate, WebKit
         // A target=_blank link and window.open are tabs like any other: from a Today tab the
         // popup's tab goes right below it, not at the top of Today. A ⌘-click or middle click with
         // "Open background tabs below the current tab" on goes after the tabs `source` opened
-        // before (#532).
-        let slot = source.flatMap {
-            store.linkTabSlot(below: $0, afterEarlierLinks: background && store.settings.backgroundTabsBelowCurrent)
+        // before (#532). Grouped with the tab it came from first, with Settings ▸ Links ▸
+        // "Group links you ⌘-click" on (LinkGroupFolder).
+        let grouped = background && !standalone ? source.flatMap { store.linkGroupSlot(for: $0) } : nil
+        let place: (parent: UUID?, index: Int?)?
+        if let grouped {
+            place = (grouped.parent, grouped.index)
+        } else if background && store.settings.backgroundTabsBelowCurrent, let source {
+            place = store.linkTabSlot(below: source, afterEarlierLinks: true).map { ($0.parent, $0.index) }
+        } else if let source {
+            place = store.linkTabPlacement(from: source)
+        } else {
+            place = nil
         }
-        let tab = store.createTab(url: url, in: sourceSpace, select: !background, parent: slot?.parent, index: slot?.index,
+        let tab = store.createTab(url: url, in: sourceSpace, select: !background, parent: place?.parent, index: place?.index,
                                   window: windowID, referrer: source)
         if !standalone {
             beginRedirectRouting(for: tab.id, space: effectiveSourceSpace)
@@ -2598,7 +2641,8 @@ final class BrowserManager: NSObject, @preconcurrency CraBrowserDelegate, WebKit
     }
 
     func browser(_ browser: CraBrowser, opensPeekForURL url: String, shiftClick: Bool, newTab: Bool) -> Bool {
-        guard let id = tabID(of: browser), !browser.isIncognito else { return false }
+        // Incognito pages peek too, as in Arc; the Peek is on their off-the-record profile (#907).
+        guard let id = tabID(of: browser) else { return false }
         return delegate?.browserManagerOpensPeek(url: url, fromTab: id, pageURL: browser.currentURL, shiftClick: shiftClick, newTab: newTab) ?? false
     }
 
@@ -2877,6 +2921,8 @@ final class BrowserManager: NSObject, @preconcurrency CraBrowserDelegate, WebKit
         _ = release(id)
         delegate?.browserManagerDidUpdate(id)
         delegate?.browserManagerPageWindowsChanged(focus: false)
+        // Its tab was being closed and the page let it (#944): whoever asked closes the tab.
+        if let ask = closeQuestions.removeValue(forKey: id) { ask.pageClosed(); return }
         // window.close() (a sign-in or payment popup finishing): the tab goes, like Chrome.
         if browser.closedByPage { log(id, "closed by its page"); delegate?.browserManagerPageClosedTab(id) }
     }

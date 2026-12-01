@@ -9,6 +9,8 @@ import UniformTypeIdentifiers
 final class SidebarUIState {
     /// The browser window this sidebar belongs to (its space and open tab, see WindowSession).
     @ObservationIgnored var windowID = UUID()
+    /// The tab whose tooltip carries "Double-click to rename" in this window (Arc's renameHintItemID, #944).
+    @ObservationIgnored var renameHintItemID: UUID?
     /// The window is incognito: its downloads tray and Library list only its own downloads (#899).
     @ObservationIgnored var isIncognito = false
     /// The tab whose last click in the sidebar went back to its pinned page from its favicon: the
@@ -224,6 +226,8 @@ final class SidebarActions {
     var closeTab: (UUID) -> Void = { _ in }
     /// Close Tab in a Favorite's right-click menu: it unloads, where ⌘W only deselects it (CloseSuccessor.pinnedClose).
     var closeTabFromItsMenu: (UUID) -> Void = { _ in }
+    /// The row's ✕ on a tab it archives: the page is asked first, as for ⌘W (#944).
+    var archiveTab: (UUID) -> Void = { _ in }
     /// A tab dragged out of every Cra window and let go there (screen point): Arc opens it in a
     /// Blank Window where it was dropped (GitHub #219).
     var tearOffTab: (UUID, NSPoint) -> Void = { _, _ in }

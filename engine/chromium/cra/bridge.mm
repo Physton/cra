@@ -505,6 +505,11 @@ class PageObserver : public content::WebContentsObserver,
     [owner_ applyCanvasBaseTo:web_contents()];
     const char* what = "unknown";
     switch (status) {
+      // A process Chromium ended itself: a discard (Cra's tab sleep, or an extension's chrome.tabs.discard, #811),
+      // or the page's last frame gone. Said in words, so cra.log tells it from a crash.
+      case base::TERMINATION_STATUS_NORMAL_TERMINATION:
+        what = "normal exit";
+        break;
       case base::TERMINATION_STATUS_ABNORMAL_TERMINATION:
         what = "abnormal termination";
         break;
@@ -1236,7 +1241,7 @@ std::unique_ptr<permissions::PermissionPrompt> MakeCraPrompt(content::WebContent
   }
   CraBrowser* __weak weak = browser;
   return cra::MakePermissionPrompt(
-      delegate,
+      delegate, browser.isAgent,
       ^(NSString* origin, NSUInteger kinds, void (^answer)(BOOL)) {
         CraBrowser* page = weak;
         if (page) {
@@ -3263,6 +3268,16 @@ static TabSharingInfoBarDelegate* ShareInsteadBar(content::WebContents* contents
   // navigation, and its owner closes it), and Chrome stops when a page is deleted while it tells its observers
   // something (~WebContentsImpl, 0.1.44 crash reports).
   _contents->SetUserData(&kClosingWithoutAsking, std::make_unique<base::SupportsUserData::Data>());
+  // This page stays until its contents go (pageDestroyed): the observer holds it weakly, and a page nobody
+  // sees (MCP's windowless tab, an Easel's live page, Instant Links' search) is let go by its owner as it
+  // closes it, so the page was gone when Chrome deleted the contents and was never counted closed (#984).
+  // Kept past the give-up below, by which time the contents are deleted either way.
+  CraBrowser* closing = self;
+  base::SingleThreadTaskRunner::GetCurrentDefault()->PostDelayedTask(
+      FROM_HERE, base::BindOnce(^{
+        (void)closing;
+      }),
+      kCloseGiveUp + base::Seconds(1));
   Later(base::BindOnce(
       [](base::WeakPtr<content::WebContents> contents) {
         if (!contents) {
@@ -3364,11 +3379,19 @@ static TabSharingInfoBarDelegate* ShareInsteadBar(content::WebContents* contents
          item->GetOriginalUrl() == _agentDownloadURL && (!_agentDownloadID || _agentDownloadID == item->GetId());
 }
 
+// Whether a download is the one this agent page asked for, cancelled or not: a cancel that came before Chromium made
+// the item (the server hadn't answered yet) leaves it this page's to cancel and report, or the page never became free
+// to start the next one (#985).
+- (bool)agentDownloadIsOurs:(download::DownloadItem*)item {
+  return _agentDownloadActive && !_agentFinishedDownloads.count(item->GetId()) &&
+         (_agentDownloadID ? _agentDownloadID == item->GetId() : item->GetOriginalUrl() == _agentDownloadURL);
+}
+
 - (void)agentDownloadItem:(download::DownloadItem*)item {
   if (_agentFinishedDownloads.count(item->GetId())) {
     return;
   }
-  if (![self agentDownloadTakes:item] && !(_agentDownloadID && _agentDownloadID == item->GetId())) {
+  if (![self agentDownloadTakes:item] && ![self agentDownloadIsOurs:item]) {
     if (item->GetState() == download::DownloadItem::IN_PROGRESS) {
       item->Cancel(/*user_cancel=*/false);
     }

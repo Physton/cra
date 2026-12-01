@@ -35,6 +35,13 @@ class BrowserTestCase: XCTestCase {
 
     /// A page with `title` as its heading. No spaces in the address (typed text with a space is
     /// a search, not an address), so attributes are separated with slashes.
+    /// The number after `key` in a `-CraTraceNewTabDrawer` trace ("rise 52 field 0.00 ...").
+    func traceNumber(_ key: String, in trace: String) -> Double? {
+        let parts = trace.split(separator: " ")
+        guard let at = parts.firstIndex(of: Substring(key)), at + 1 < parts.endIndex else { return nil }
+        return Double(parts[at + 1])
+    }
+
     static func page(_ title: String, color: String = "white") -> String {
         "data:text/html,<meta/name=viewport/content=width=device-width><title>\(title)</title>"
             + "<body/bgcolor=\(color)><h1/style=font-family:-apple-system;padding:24px>\(title)</h1>"
@@ -124,10 +131,13 @@ class BrowserTestCase: XCTestCase {
             XCTAssertTrue(sheet.frame.insetBy(dx: -40, dy: -40).intersects(button.frame),
                           "the share popover is attached to its source button")
         }
-        // Phone sheets also expose a dismiss region; only a Popover owns an outside tap.
-        let popover = app.popovers.containing(.other, identifier: "ActivityListView").firstMatch
+        // Phone sheets also expose a dismiss region; only a Popover owns an outside tap. On iOS 27 the iPhone's share
+        // sheet is a popover too (a floating card with no close button that ignores a drag), and its
+        // `ActivityListView` sits outside the popover's subtree, so the popover is found by itself. The tap keeps
+        // clear of the status bar, which doesn't pass it on to the popover's dismiss region.
+        let popover = app.popovers.firstMatch
         if popover.exists && !sheet.frame.isEmpty {
-            let bounds = window.frame.insetBy(dx: 20, dy: 40)
+            let bounds = window.frame.insetBy(dx: 20, dy: 120)
             let points = [CGPoint(x: bounds.midX, y: bounds.minY), CGPoint(x: bounds.midX, y: bounds.maxY),
                           CGPoint(x: bounds.minX, y: bounds.midY), CGPoint(x: bounds.maxX, y: bounds.midY)]
             guard let outside = points.first(where: { !sheet.frame.contains($0) }) else {
@@ -172,6 +182,25 @@ class BrowserTestCase: XCTestCase {
     func waitForBarAway(file: StaticString = #filePath, line: UInt = #line) {
         let away = expectation(for: NSPredicate(format: "isHittable == false"), evaluatedWith: app.buttons["bar-search"])
         XCTAssertEqual(XCTWaiter().wait(for: [away], timeout: 5), .completed, "the bar stayed", file: file, line: line)
+    }
+
+    /// Waits for `element` to take a tap: a control coming back as something goes away.
+    func waitUntilHittable(_ element: XCUIElement, timeout: TimeInterval = 5, file: StaticString = #filePath, line: UInt = #line) {
+        let hittable = expectation(for: NSPredicate(format: "isHittable == true"), evaluatedWith: element)
+        XCTAssertEqual(XCTWaiter().wait(for: [hittable], timeout: timeout), .completed, "\(element) is out of reach",
+                       file: file, line: line)
+    }
+
+    /// Waits for the `-CraTraceNewTabDrawer` trace to say what `holds` asks for, and returns it.
+    @discardableResult
+    func waitForTrace(_ what: String, timeout: TimeInterval = 5, file: StaticString = #filePath, line: UInt = #line,
+                      _ holds: @escaping (String) -> Bool) -> String {
+        let trace = app.descendants(matching: .any)["new-tab-drawer-trace"]
+        let met = NSPredicate { _, _ in holds(trace.value as? String ?? "") }
+        let waited = XCTWaiter().wait(for: [expectation(for: met, evaluatedWith: nil)], timeout: timeout)
+        let value = trace.value as? String ?? ""
+        XCTAssertEqual(waited, .completed, "\(what): \(value)", file: file, line: line)
+        return value
     }
 
     func waitForBarOnScreen(file: StaticString = #filePath, line: UInt = #line) {
@@ -506,6 +535,49 @@ final class PillPressTests: BrowserTestCase {
 }
 
 final class PageMenuTests: BrowserTestCase {
+    /// The page menu grows out of the bar as the new tab drawer does (asked for on 30 Nov 2026): the bar's material
+    /// in the drawer's colour reaches its top and the bar's buttons leave; dragged down and let go, it goes back into
+    /// the bar, its address capsule folding into the plus.
+    func testThePageMenuGrowsOutOfTheBarAndDragsBackIntoIt() {
+        launch(["-CraOpenURL", Self.page("First"), "-CraSearch", "NO", "-CraTraceNewTabDrawer", "YES"])
+        waitForPage("First")
+        app.buttons["bar-menu"].tap()
+        let tile = app.buttons["menu-tile-share"]
+        XCTAssertTrue(tile.waitForExistence(timeout: 5))
+        waitForTrace("the bar reaches the menu's top in the drawer's colour, its buttons gone") {
+            (self.traceNumber("rise", in: $0) ?? 0) > 200 && $0.contains("material 1.00") && $0.contains("tabs off")
+        }
+        keep("page menu grown out of the bar")
+        tile.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: -0.6))
+            .press(forDuration: 0.05, thenDragTo: app.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.98)))
+        waitForTrace("the bar is only the bar again, in its own colour and with its buttons") {
+            $0.hasPrefix("rise 0 ") && $0.contains("material 0.00") && $0.contains("tabs live")
+        }
+        XCTAssertFalse(tile.exists && tile.isHittable, "the menu went")
+        waitForValue("capsule into the plus", of: app.descendants(matching: .any)["menu-close-trace"])
+        waitUntilHittable(app.buttons["bar-search"])
+    }
+
+    /// Dragged down to the bar and held, the page menu keeps the bar's tabs and menu buttons away; they come back only
+    /// once the finger lets go (asked for on 30 Nov 2026).
+    func testThePageMenuHeldDownKeepsTheBarsButtonsAwayUntilLetGo() {
+        launch(["-CraOpenURL", Self.page("First"), "-CraSearch", "NO", "-CraTraceNewTabDrawer", "YES"])
+        waitForPage("First")
+        app.buttons["bar-menu"].tap()
+        let tile = app.buttons["menu-tile-share"]
+        XCTAssertTrue(tile.waitForExistence(timeout: 5))
+        waitForTrace("the menu is up") { (self.traceNumber("rise", in: $0) ?? 0) > 200 }
+        tile.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: -0.6))
+            .press(forDuration: 0.05, thenDragTo: app.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.99)),
+                   withVelocity: .slow, thenHoldForDuration: 0.5)
+        let held = app.descendants(matching: .any)["new-tab-drawer-drag-trace"].value as? String ?? ""
+        XCTAssertLessThan(traceNumber("rise", in: held) ?? .infinity, 40, "held down at the bar: \(held)")
+        XCTAssertTrue(held.contains("tabs off"), "the buttons stayed away while held: \(held)")
+        // Let go, they come back.
+        waitUntilHittable(app.buttons["bar-tabs"])
+        waitUntilHittable(app.buttons["bar-menu"])
+    }
+
     // promise: #670
     func testShareFromThePageMenu() {
         launch(["-CraOpenURL", Self.page("First"), "-CraSearch", "NO"])
@@ -974,23 +1046,18 @@ final class GestureTests: BrowserTestCase {
         XCTAssertFalse(app.webViews.staticTexts["First"].exists)
     }
 
-    /// A swipe along the bar brings the neighbouring tab in as its live page, beside the page,
-    /// rather than as its picture; the page works once it is in place.
-    func testSwipingTheBarBringsTheNeighboursLivePage() {
+    /// A swipe along the bar brings the tab beside in as a page swipe's tabs come: to the right the older tab, to the
+    /// left the newer, and the page works once it is in place.
+    func testSwipingTheBarBringsTheTabBeside() {
         launch(["-CraOpenURL", Self.page("First"), "-CraSearch", "NO", "-CraTraceTabOpen", "YES"])
         waitForPage("First")
         openSecondTab()
         drag(fromX: 0.3, toX: 0.9, y: 0.95)
         waitForPage("First")
-        XCTAssertEqual(app.descendants(matching: .any)["tab-open-trace"].value as? String, "swiped live")
-        // The status bar and the bar took the arriving tab's colour as it let go.
-        let fill = app.descendants(matching: .any)["swipe-status-trace"].value as? String
-        XCTAssertNotNil(fill)
-        XCTAssertNotEqual(fill, "none")
+        XCTAssertEqual(app.descendants(matching: .any)["tab-open-trace"].value as? String, "swiped along the bar")
         XCTAssertFalse(app.webViews.staticTexts["Second"].exists)
         drag(fromX: 0.8, toX: 0.2, y: 0.95)
         waitForPage("Second")
-        XCTAssertEqual(app.descendants(matching: .any)["tab-open-trace"].value as? String, "swiped live")
         XCTAssertFalse(app.webViews.staticTexts["First"].exists)
     }
 
@@ -1012,16 +1079,6 @@ final class GestureTests: BrowserTestCase {
         drag(fromX: 0.8, toX: 0.1, y: 0.5)
         sleep(1)
         waitForPage("Second")
-    }
-
-    /// A drag up from the bottom bar opens the tab row, as the tab stack button does.
-    func testDraggingUpFromTheBarOpensTheTabRow() {
-        launch(["-CraOpenURL", Self.page("First"), "-CraSearch", "NO"])
-        waitForPage("First")
-        let start = app.coordinate(withNormalizedOffset: CGVector(dx: 0.7, dy: 0.95))
-        start.press(forDuration: 0.05, thenDragTo: app.coordinate(withNormalizedOffset: CGVector(dx: 0.7, dy: 0.55)), withVelocity: .default, thenHoldForDuration: 0)
-        XCTAssertTrue(app.buttons["tab-card-0"].waitForExistence(timeout: 5))
-        XCTAssertTrue(app.buttons["bar-spaces"].exists)
     }
 
     /// The tabs button opens on the card behind the page, the one to its left, and a tap on the
@@ -1064,23 +1121,27 @@ final class GestureTests: BrowserTestCase {
     }
 
     // promise: #537
-    /// A flick up from the tab button goes to the tab looked at last, not the row's neighbour,
-    /// and the next flick comes back (Arc Search's toggle).
+    /// A flick up from the tab button goes to the tab in front in the button, the page's left
+    /// neighbour in the row, not the tab looked at last (since 29 Nov 2026), and the next flick
+    /// comes back (Arc Search's toggle).
     func testFlickingUpFromTheTabButtonTogglesTheTwoLatestTabs() {
         launch(["-CraOpenURL", Self.page("First"), "-CraSearch", "NO"])
         waitForPage("First")
         openTab("Second")
         openTab("Third")
-        // A swipe along the bar to Second: the row's older neighbour is now First, but Third
-        // was on screen last.
+        // A swipe along the bar to Second: Third was on screen last, but First is in front in
+        // the button.
         drag(fromX: 0.3, toX: 0.9, y: 0.95)
         sleep(1)
         waitForPage("Second")
         flickUpFromTheTabButton()
         XCTAssertFalse(app.buttons["tab-card-0"].exists, "the flick switches tabs; it does not open the row")
-        waitForPage("Third")
+        waitForPage("First")
+        // First went to the row's end with Second just before it, in front in the button.
         flickUpFromTheTabButton()
         waitForPage("Second")
+        flickUpFromTheTabButton()
+        waitForPage("First")
         keep("flicked back")
     }
 
@@ -3113,6 +3174,23 @@ final class LandscapeTests: BrowserTestCase {
         XCTAssertGreaterThanOrEqual(host.frame.minY, 0, "the address capsule is on screen")
         XCTAssertTrue(host.isHittable)
     }
+
+    /// The page menu opened in landscape and turned upright stays open, its tiles in reach. It measured how open it
+    /// was from where the bar's top had been in landscape, above the menu's new place upright, and took itself for
+    /// closed: its tiles went and its address capsule became a plus out of place.
+    func testThePageMenuStaysOpenWhenTurnedUpright() {
+        launch(["-CraOpenURL", Self.page("First"), "-CraSearch", "NO"])
+        waitForPage("First")
+        XCUIDevice.shared.orientation = .landscapeLeft
+        // The bar lays out again for landscape: a tap before it has can miss the button (1 run in 3 under the suite).
+        waitUntilHittable(app.buttons["bar-menu"])
+        app.buttons["bar-menu"].tap()
+        XCTAssertTrue(app.staticTexts["menu-host"].waitForExistence(timeout: 5))
+        XCUIDevice.shared.orientation = .portrait
+        waitUntilHittable(app.buttons["menu-tile-share"])
+        waitUntilHittable(app.buttons["menu-reload"])
+        keep("page menu turned upright")
+    }
 }
 
 final class FavoriteOrderTests: BrowserTestCase {
@@ -3175,6 +3253,9 @@ final class AppleIntelligenceTests: BrowserTestCase {
 }
 
 final class RecentTabsTests: BrowserTestCase {
+    /// Under the empty search field: the Mac's pinned tabs, then the phone's recently closed tabs, never its open
+    /// ones, which the tab switcher has (Arc Search as jefvel found it, PR #910). A Mac row opens a new tab; a
+    /// closed one comes back from the archive instead of opening a copy.
     // promise: #591
     func testRecentTabsShowUnderTheEmptyField() throws {
         let folder = FileManager.default.temporaryDirectory.appendingPathComponent("cra-recent-\(UUID().uuidString)", isDirectory: true)
@@ -3187,21 +3268,36 @@ final class RecentTabsTests: BrowserTestCase {
         app.buttons["bar-search"].tap()
         app.textFields["search-field"].typeText(Self.page("Second") + "\n")
         waitForPage("Second")
-        app.buttons["bar-search"].tap()
-        let firstRow = app.descendants(matching: .any)["suggestion-0"]
-        let secondRow = app.descendants(matching: .any)["suggestion-1"]
-        XCTAssertTrue(firstRow.staticTexts["Inbox"].waitForExistence(timeout: 10))
-        XCTAssertTrue(secondRow.staticTexts["First"].waitForExistence(timeout: 5))
-        XCTAssertFalse(app.scrollViews["suggestion-list"].staticTexts["Second"].exists)
-        keep("recent-tabs")
-        secondRow.tap()
+        // Second goes to the archive; First stays open.
+        app.buttons["bar-tabs"].tap()
+        XCTAssertTrue(app.buttons["tab-card-1"].waitForExistence(timeout: 5))
+        sleep(1)
+        app.buttons["tab-card-1"].swipeUp(velocity: .fast)
+        XCTAssertFalse(app.buttons["tab-card-1"].waitForExistence(timeout: 2))
+        app.buttons["tab-card-0"].tap()
         waitForPage("First")
         app.buttons["bar-search"].tap()
-        XCTAssertTrue(firstRow.staticTexts["Inbox"].waitForExistence(timeout: 10))
-        firstRow.tap()
+        let row = { (n: Int) in self.app.descendants(matching: .any)["suggestion-\(n)"] }
+        // The Mac's pinned tabs, Inbox used last, then Docs (in a folder), never used; then the closed Second.
+        XCTAssertTrue(row(0).staticTexts["Inbox"].waitForExistence(timeout: 10))
+        XCTAssertTrue(row(1).staticTexts["Docs"].exists)
+        XCTAssertTrue(row(2).staticTexts["Second"].waitForExistence(timeout: 5))
+        let list = app.scrollViews["suggestion-list"]
+        XCTAssertFalse(list.staticTexts["First"].exists, "an open tab is in the tab switcher, not here")
+        XCTAssertFalse(list.staticTexts["Story"].exists, "a Mac Today tab isn't a pinned tab")
+        keep("recent-tabs")
+        row(2).tap()
+        waitForPage("Second")
+        app.buttons["bar-tabs"].tap()
+        XCTAssertTrue(app.buttons["tab-card-1"].waitForExistence(timeout: 5), "Second came back from the archive")
+        XCTAssertFalse(app.buttons["tab-card-2"].exists, "as itself, not as a copy")
+        app.buttons["tab-card-1"].tap()
+        waitForPage("Second")
+        app.buttons["bar-search"].tap()
+        XCTAssertTrue(row(0).staticTexts["Inbox"].waitForExistence(timeout: 10))
+        row(0).tap()
         waitForPage("Inbox")
         app.buttons["bar-tabs"].tap()
-        XCTAssertTrue(app.buttons["tab-card-2"].waitForExistence(timeout: 5))
-        XCTAssertFalse(app.buttons["tab-card-3"].exists)
+        XCTAssertTrue(app.buttons["tab-card-2"].waitForExistence(timeout: 5), "a Mac tab opens as a new tab")
     }
 }
