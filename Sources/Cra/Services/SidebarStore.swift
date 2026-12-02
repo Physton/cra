@@ -788,6 +788,12 @@ final class SidebarStore {
         return (slot.parent, slot.index)
     }
 
+    /// Where a tab a link in `source` opens goes when `source` is in a Tidy Tabs group: where new tabs go, inside
+    /// the group (`LinkTabPlacement.inTabGroup`); nil outside one.
+    func linkTabGroupSlot(for source: UUID) -> LinkTabPlacement.Slot? {
+        LinkTabPlacement.inTabGroup(of: source, atTop: settings.newTabsAtTop) { self.items[$0] }
+    }
+
     /// What Back does on tab `id`, whose page `canGoBack` or not: a tab a link opened, with no
     /// page behind, closes to the tab it came from while that one is still in the sidebar (#273).
     /// `swipe`: a two-finger swipe back over the page asks (#370).
@@ -931,7 +937,7 @@ final class SidebarStore {
         let trimmed = title?.trimmingCharacters(in: .whitespacesAndNewlines)
         it.title = (trimmed?.isEmpty ?? true) ? nil : trimmed
         // A link group someone names is theirs to keep: it stays when its tabs go (LinkGroupFolder).
-        if it.isLinkGroup, it.title != nil { it.linkGroup = nil }
+        if it.isLinkGroup, it.title != nil { it.linkGroup = nil; it.linkGroupSource = nil }
         items[id] = it
         touch()
     }
@@ -1252,11 +1258,13 @@ final class SidebarStore {
 
     /// Settings ▸ Links ▸ "Group links you ⌘-click" (after Dia, LinkGroupFolder): where the tab of a link ⌘-clicked in
     /// `source` goes, the group made first when `source` is a loose Today tab (open, `source` in it, still the tab
-    /// shown); nil when the link isn't grouped. The caller adds the tab, so the new group never stands with one tab.
+    /// shown), or around the tab a pinned tab's or a favorite's first link opened (#999); nil when the link isn't grouped
+    /// (then the caller tells `linkOpenedUngrouped`). The caller adds the tab, so the new group never stands with one tab.
     func linkGroupSlot(for source: UUID) -> LinkTabPlacement.Slot? {
         guard settings.groupCommandClickedLinks, let sid = spaceID(ofItem: source), !isIncognito(space: sid) else { return nil }
         let titles = Set(items.values.compactMap { $0.isFolder && spaceID(ofItem: $0.id) == sid ? $0.title : nil })
-        switch LinkGroupFolder.plan(source: source, item: { self.items[$0] }, folderTitles: titles) {
+        switch LinkGroupFolder.plan(source: source, item: { self.items[$0] }, folderTitles: titles,
+                                    today: spaces[sid]?.todayContainerID, pending: linkTabsWaitingForASecond[source]) {
         case .none:
             return nil
         case .append(let folder, let index):
@@ -1275,7 +1283,36 @@ final class SidebarStore {
             // Should the link's tab never come, the next change takes the group away again.
             linkGroupsToCheck.insert(group.id)
             return LinkTabPlacement.Slot(parent: group.id, index: 1)
+        case .gather(let parentID, let index, let name, let first):
+            // A pinned tab's or a favorite's second link (#999, Dia 1.58.2): its first link's tab and this one in a
+            // group in the first's place, the pinned tab or favorite staying where it is.
+            guard var parent = items[parentID] else { return nil }
+            var group = SidebarItem.folder(name, parent: parentID)
+            group.linkGroup = true
+            group.linkGroupSource = source
+            group.children = [first]
+            items[group.id] = group
+            parent.children.removeAll { $0 == first }
+            parent.children.insert(group.id, at: min(index, parent.children.count))
+            items[parentID] = parent
+            items[first]?.parentID = group.id
+            prefs.expandedFolders.insert(group.id)
+            linkTabsWaitingForASecond[source] = nil
+            linkGroupsToCheck.insert(group.id)
+            return LinkTabPlacement.Slot(parent: group.id, index: 1)
         }
+    }
+
+    /// A pinned tab's or a favorite's first ⌘-clicked link's tab, which its second link gathers into a group (#999, after
+    /// Dia). Not saved: after a relaunch the next link opens loose again, and a group already made is found by its
+    /// `linkGroupSource`.
+    private var linkTabsWaitingForASecond: [UUID: UUID] = [:]
+
+    /// The caller opened `tab`, a link ⌘-clicked in `source`, where new tabs go because `linkGroupSlot` had no group for
+    /// it: a pinned tab's or a favorite's waits for the next link to gather it (#999).
+    func linkOpenedUngrouped(_ tab: UUID, from source: UUID) {
+        guard settings.groupCommandClickedLinks, LinkGroupFolder.waitsForASecondLink(source: source, item: { self.items[$0] }) else { return }
+        linkTabsWaitingForASecond[source] = tab
     }
 
     private func isDescendant(_ candidate: UUID, of ancestor: UUID) -> Bool {
@@ -1951,6 +1988,19 @@ final class SidebarStore {
         guard spaceID(ofItem: moving) == sid else { return false }
         selectTab(id, window: window)
         return true
+    }
+
+    /// The command bar's "Pin to <space> / <folder>" (FolderMoveTarget, #1040, Arc 1.174.3): the tab, or the split it's
+    /// in, goes last into the folder. A folder in another space takes the window there with the tab still open.
+    @discardableResult
+    func moveTabToFolder(_ id: UUID, folder: UUID, window: UUID? = nil) -> Bool {
+        guard items[id]?.isTab == true, let f = items[folder], f.isFolder, !f.isLiveFolder, let sid = spaceID(ofItem: folder) else { return false }
+        let moving = splitContaining(id)?.id ?? id
+        if spaceID(ofItem: moving) != sid {
+            guard moveTabAndFollow(id, toSpace: sid, window: window) else { return false }
+        }
+        moveItem(moving, to: folder, index: nil)
+        return items[moving]?.parentID == folder
     }
 
     /// The sidebar's Move to: the tab the window has open (or its split) takes the window

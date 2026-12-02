@@ -691,8 +691,10 @@ class SidebarRowView: NSView {
     override var mouseDownCanMoveWindow: Bool { false }
     /// Settings ▸ Tabs ▸ "Switch tabs from behind other apps" (#1015): on, the row hears the click that brings Cra
     /// forward however macOS orders the two, so that click opens it every time. Off (Arc's), AppKit keeps it.
+    /// A press a test posted (`TestGesture.posted`) is taken too: AppKit activates a background copy for it, and kept,
+    /// every scenario's click on a row did nothing.
     override func acceptsFirstMouse(for event: NSEvent?) -> Bool {
-        PageFirstClick.sidebarRowTakesFirstMouse(switchFromBehind: switchesFromBehind)
+        PageFirstClick.sidebarRowTakesFirstMouse(switchFromBehind: switchesFromBehind) || event.map(TestGesture.posted) == true
     }
     var switchesFromBehind: Bool { list?.store.settings.switchTabsFromBehind ?? false }
 
@@ -1595,7 +1597,8 @@ final class TabRowView: SidebarRowView, ArcTooltipTarget, NSTextFieldDelegate {
     override func pressDown(_ event: NSEvent, at point: NSPoint) -> Bool {
         guard let m = model, let list, !m.editing,
               SidebarRowPress.selectsOnPress(pressRow, clickCount: event.clickCount,
-                                             modified: !event.modifierFlags.intersection([.command, .shift, .control, .option]).isEmpty),
+                                             modified: !event.modifierFlags.intersection([.command, .shift, .control, .option]).isEmpty,
+                                             inPicks: list.closeGroup(for: m.id).count > 1),
               !(canReset && iconRegion.contains(point)) else { return false }
         list.ui.iconWentBack = nil
         list.ui.tabBeforePress = list.store.selectedTabID(window: list.ui.windowID)

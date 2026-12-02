@@ -21,6 +21,9 @@ struct AdvancedPane: View {
                 SettingsTileRow("Play Cra sound effects", symbol: "speaker.wave.2.fill", tile: .blue, isOn: $store.settings.soundEffects)
                 SettingsCardDivider()
                 SettingsTileRow("Haptic feedback when reordering tabs", symbol: "hand.tap.fill", tile: .blue, isOn: $store.settings.hapticFeedbackOnReorder)
+                SettingsCardDivider()
+                // GitHub #1003, not in Arc: off, a sideways swipe over the sidebar (a Magic Mouse's drift) switches nothing.
+                SettingsTileRow("Swipe between spaces in the sidebar", symbol: "hand.draw.fill", tile: .blue, isOn: $store.settings.swipeBetweenSpaces)
             }
             SettingsCard {
                 SettingsTileRow("When opening Cra, restore windows from previous session", symbol: "macwindow", tile: .green, isOn: $store.settings.restoreWindows)
@@ -32,6 +35,12 @@ struct AdvancedPane: View {
             .padding(.top, 9)
             SettingsCard {
                 SettingsTileRow("Enable Picture in Picture when you leave a video tab", symbol: "play.square", tile: .purple, isOn: $store.settings.autoPictureInPicture)
+                // GitHub #1044, not in Arc: the video follows you to another space too.
+                if store.settings.autoPictureInPicture {
+                    SettingsCardDivider()
+                    SettingsTileRow("Also when you switch to another space", symbol: "square.stack", tile: .purple,
+                                    isOn: $store.settings.autoPictureInPictureOnSpaceSwitch)
+                }
                 SettingsCardDivider()
                 SettingsTileRow("Allow websites to get your theme data", symbol: "paintpalette.fill", tile: .purple, isOn: $store.settings.shareThemeWithWebsites)
                 SettingsCardDivider()
@@ -225,6 +234,8 @@ struct AdvancedPane: View {
 /// the default. The page adds, edits and removes the rest.
 struct SearchEnginePicker: View {
     let store: SidebarStore
+    /// The profile whose card this is (nil is Default): the pick is that profile's own, as in Arc (#1057).
+    let profileID: UUID?
     @State private var engines: [ChromiumSearchEngine] = []
     @State private var selected = ""
 
@@ -235,11 +246,15 @@ struct SearchEnginePicker: View {
         .labelsHidden()
         .fixedSize()
         .onAppear(perform: reload)
+        .onChange(of: profileID) { reload() }
     }
 
     private func reload() {
-        let current = SearchEngines.shared.defaultEngine(profilePath: nil, legacy: store.settings.searchEngine)
-        var list = SearchEngines.shared.keywords(profilePath: nil).filter(\.isBuiltIn)
+        let path = store.profilePath(profile: profileID)
+        let current = SearchEngines.shared.defaultEngine(profilePath: path, legacy: store.settings.searchEngine)
+        // A profile that never loaded has no list of its own yet: Default's built-in engines are the same ones.
+        var list = SearchEngines.shared.keywords(profilePath: path).filter(\.isBuiltIn)
+        if list.isEmpty { list = SearchEngines.shared.keywords(profilePath: nil).filter(\.isBuiltIn) }
         if !list.contains(where: { $0.keyword == current.keyword }) { list.insert(current, at: 0) }
         engines = list
         selected = current.keyword
@@ -247,7 +262,7 @@ struct SearchEnginePicker: View {
 
     private func pick(_ keyword: String) {
         guard let engine = engines.first(where: { $0.keyword == keyword }) else { return }
-        SearchEngines.shared.setDefault(engine, store: store)
+        SearchEngines.shared.setDefault(engine, profileID: profileID, store: store)
         selected = keyword
     }
 }

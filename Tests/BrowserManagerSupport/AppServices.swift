@@ -154,6 +154,7 @@ enum TestRoot { case today }
     var linkSlot: LinkSlot?
     /// Settings ▸ Links ▸ "Group links you ⌘-click" (#999) is off in these tests: no link is grouped.
     func linkGroupSlot(for source: UUID) -> LinkSlot? { nil }
+    func linkOpenedUngrouped(_ tab: UUID, from source: UUID) {}
 
     /// Mirrors the real store's rule for a Today source: right below it, after the tabs it opened.
     /// A test's `linkSlot` wins when set; without one the real rule answers, so a Today source's
@@ -169,6 +170,14 @@ enum TestRoot { case today }
             while index < parent.children.count, items[parent.children[index]]?.tab?.referrerID == source { index += 1 }
         }
         return LinkSlot(parent: parentID, index: index)
+    }
+    /// The Tidy Tabs group slot (LinkTabPlacement.inTabGroup): the sources asked for, in order, each answered
+    /// with `tabGroupSlot` (nil: the source isn't in a group).
+    var tabGroupSlotRequests: [UUID] = []
+    var tabGroupSlot: LinkSlot?
+    func linkTabGroupSlot(for source: UUID) -> LinkSlot? {
+        tabGroupSlotRequests.append(source)
+        return tabGroupSlot
     }
     func updateTab(_ id: UUID, url: String? = nil, title: String? = nil) {
         if let url { items[id]?.tab?.url = url }

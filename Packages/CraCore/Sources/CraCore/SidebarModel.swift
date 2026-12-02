@@ -204,6 +204,9 @@ public struct SidebarItem: Identifiable, Codable, Equatable {
     /// goes away by itself when one tab is left in it, and renaming it keeps it for good. Saved only when set, so a
     /// Cra that predates it reads the folder as a plain one.
     public var linkGroup: Bool? = nil
+    /// The pinned tab or favorite whose ⌘-clicked links a link group holds (#999): it stays where it is, so its later
+    /// links find their group by this. nil for a group a Today tab started (that tab is in it). Saved only when set.
+    public var linkGroupSource: UUID? = nil
 
     public init(id: UUID, parentID: UUID?, title: String?, children: [UUID], isUnread: Bool, createdAt: Date, data: ItemData,
                 folderIcon: FolderIconStyle? = nil, folderSymbol: FolderSymbol? = nil, liveFolder: LiveFolderData? = nil, tabGroup: Bool? = nil) {
@@ -221,7 +224,7 @@ public struct SidebarItem: Identifiable, Codable, Equatable {
     }
 
     private enum CodingKeys: String, CodingKey {
-        case id, parentID, title, children, isUnread, createdAt, data, folderIcon, folderSymbol, liveFolder, pluginFolder, tabGroup, linkGroup
+        case id, parentID, title, children, isUnread, createdAt, data, folderIcon, folderSymbol, liveFolder, pluginFolder, tabGroup, linkGroup, linkGroupSource
     }
 
     public init(from decoder: Decoder) throws {
@@ -239,6 +242,7 @@ public struct SidebarItem: Identifiable, Codable, Equatable {
             ?? c.decodeIfPresent(LiveFolderData.self, forKey: .liveFolder)
         tabGroup = try c.decodeIfPresent(Bool.self, forKey: .tabGroup)
         linkGroup = try c.decodeIfPresent(Bool.self, forKey: .linkGroup)
+        linkGroupSource = try c.decodeIfPresent(UUID.self, forKey: .linkGroupSource)
     }
 
     /// A folder from a plugin with no GitHub or GitLab source of its own (Jira, an installed plugin)
@@ -258,6 +262,7 @@ public struct SidebarItem: Identifiable, Codable, Equatable {
         try c.encodeIfPresent(liveFolder, forKey: liveFolder?.source == .plugin ? .pluginFolder : .liveFolder)
         try c.encodeIfPresent(tabGroup, forKey: .tabGroup)
         try c.encodeIfPresent(linkGroup, forKey: .linkGroup)
+        try c.encodeIfPresent(linkGroupSource, forKey: .linkGroupSource)
     }
 
     public var tab: TabData? {
@@ -668,6 +673,9 @@ public struct AppSettings: Codable, Equatable {
     /// Arc: "Enable Picture in Picture when you leave a video tab". The default for every site
     /// without a choice of its own in `autoPictureInPictureSites`.
     public var autoPictureInPicture: Bool = true
+    /// GitHub #1044, not in Arc: a playing video goes into its automatic Picture in Picture on a space switch too, not
+    /// only on a tab switch (AutoPictureInPictureMoment). Off, as Arc (#703).
+    public var autoPictureInPictureOnSpaceSwitch: Bool = false
     /// The Site Control Center's Automatic Picture-In-Picture switch, per site like Arc's (#326):
     /// a site's own choice, which outlasts a change to `autoPictureInPicture`.
     public var autoPictureInPictureSites: [String: Bool] = [:]
@@ -708,6 +716,10 @@ public struct AppSettings: Codable, Equatable {
     }
     /// Dia's Tabs ▸ "Haptic feedback when reordering tabs" (tabReorderingHapticsEnabled).
     public var hapticFeedbackOnReorder: Bool = true
+    /// GitHub #1003, not in Arc: a sideways swipe over the sidebar (a trackpad's two fingers, a Magic Mouse's one) pages
+    /// between spaces and into the Library, as in Arc. Off, it scrolls nothing sideways and switches nothing; clicks,
+    /// the space bar, shortcuts and a mouse's wheel still switch spaces (LibrarySwipe.pages).
+    public var swipeBetweenSpaces: Bool = true
     /// Dia's Advanced ▸ "Warn before quitting" (shouldWarnBeforeQuitting, off by default).
     public var warnBeforeQuitting: Bool = false
     /// GitHub #231, not in Arc (Arc quits on ⌘Q): ⌘Q puts the pages away and Cra stays in the menu
@@ -771,8 +783,8 @@ public struct AppSettings: Codable, Equatable {
     public var outlookCalendarPreviews: Bool = true
     public var notionCalendarPreviews: Bool = true
     public var pullRequestPreviews: Bool = true
-    /// Cra's addition (PR #267, Dia-like): the open favorite's rim takes its logo's colours.
-    /// Off keeps Arc's neutral 2 pt rim.
+    /// Cra's addition (PR #267, Dia-like): the open favorite's rim takes all its logo's colours, around the tile.
+    /// Off keeps Arc's 2 pt rim in the logo's one main colour (FavoriteRim, #1048).
     public var favoriteLogoOutline: Bool = false
     /// Arc's Live Calendar on a Google Calendar favorite (the favorite's menu ▸ Live Calendar), on
     /// until "Disable Live Calendar".
@@ -840,8 +852,11 @@ public struct AppSettings: Codable, Equatable {
     }
     /// Settings ▸ Tabs ▸ Text size (not in Arc): the sidebar rows' titles, 11 to Arc's 14 pt (TabSize).
     public var tabTextSize: Double = TabSize.arcText
-    /// The two as the sidebar draws them.
-    public var tabSize: TabSize { TabSize(height: tabHeight, text: tabTextSize) }
+    /// Settings ▸ Tabs ▸ "Fit more in a narrow sidebar" (Discussions #988, tronic1983; not in Arc), off by default:
+    /// four favorites per row, pinned extensions closer together and every space's icon in the dock (TabSize.narrow).
+    public var narrowSidebar: Bool = false
+    /// The three as the sidebar draws them.
+    public var tabSize: TabSize { TabSize(height: tabHeight, text: tabTextSize, narrow: narrowSidebar) }
     /// GitHub #464, not in Arc: the sidebar docks on the window's right (SidebarSide). Left is Arc's.
     public var sidebarSide: SidebarSide = .left
     /// GitHub #91, Settings ▸ Performance: Cra records its own performance on this Mac (stalls,
@@ -1113,6 +1128,7 @@ extension AppSettings {
         ignoreCacheHosts = try c.decodeIfPresent(Set<String>.self, forKey: .ignoreCacheHosts) ?? []
         chromeEngine = try c.decodeIfPresent(Bool.self, forKey: .chromeEngine) ?? true
         autoPictureInPicture = try c.decodeIfPresent(Bool.self, forKey: .autoPictureInPicture) ?? true
+        autoPictureInPictureOnSpaceSwitch = try c.decodeIfPresent(Bool.self, forKey: .autoPictureInPictureOnSpaceSwitch) ?? false
         autoPictureInPictureSites = (try? c.decodeIfPresent([String: Bool].self, forKey: .autoPictureInPictureSites)) ?? [:]
         let old = try decoder.container(keyedBy: LegacyKeys.self)
         let oldMaster = try old.decodeIfPresent(Bool.self, forKey: .blockAdsAndTrackers) ?? true
@@ -1154,6 +1170,7 @@ extension AppSettings {
         backgroundTabsBelowCurrent = try c.decodeIfPresent(Bool.self, forKey: .backgroundTabsBelowCurrent) ?? false
         folderPreviews = try c.decodeIfPresent(Bool.self, forKey: .folderPreviews) ?? true
         hapticFeedbackOnReorder = try c.decodeIfPresent(Bool.self, forKey: .hapticFeedbackOnReorder) ?? true
+        swipeBetweenSpaces = try c.decodeIfPresent(Bool.self, forKey: .swipeBetweenSpaces) ?? true
         warnBeforeQuitting = try c.decodeIfPresent(Bool.self, forKey: .warnBeforeQuitting) ?? false
         keepInMenuBar = try c.decodeIfPresent(Bool.self, forKey: .keepInMenuBar) ?? false
         autoArchiveEnabled = try c.decodeIfPresent(Bool.self, forKey: .autoArchiveEnabled) ?? true
@@ -1207,6 +1224,7 @@ extension AppSettings {
         // Cra 0.1.60 saved only the switch: Compact tabs on loads as a 32 pt Tab height.
         tabHeight = (try? c.decodeIfPresent(Double.self, forKey: .tabHeight)) ?? sidebarDensity.tabHeight
         tabTextSize = (try? c.decodeIfPresent(Double.self, forKey: .tabTextSize)) ?? TabSize.arcText
+        narrowSidebar = try c.decodeIfPresent(Bool.self, forKey: .narrowSidebar) ?? false
         sidebarSide = (try? c.decodeIfPresent(SidebarSide.self, forKey: .sidebarSide)) ?? .left
         perfRecording = try c.decodeIfPresent(Bool.self, forKey: .perfRecording) ?? Self.perfRecordingDefault
         perfHidesSiteNames = try c.decodeIfPresent(Bool.self, forKey: .perfHidesSiteNames) ?? false

@@ -1191,8 +1191,9 @@ final class SpaceListView: NSView, NSDraggingSource {
     /// rests `hold` seconds at each step (on a clock of its own, offered again when the rest is over;
     /// SidebarSplitHold's wait unless given, 0 for a pass that doesn't stop, #942). Returns the ticks that
     /// played and each place it ended on ("none" over its own place), or nil when the row isn't shown.
+    /// `apply`: the last place is then dropped on, as `performDrop` does.
     static func debugReorder(_ itemID: UUID, path: [(row: UUID, f: CGFloat)], hold: TimeInterval = SidebarSplitHold.delay,
-                             ui: SidebarUIState) -> (ticks: Int, places: [String])? {
+                             apply: Bool = false, ui: SidebarUIState) -> (ticks: Int, places: [String])? {
         for l in all.allObjects where l.ui === ui {
             guard let dragged = l.views[.item(itemID)], dragged.window != nil, !dragged.isHiddenOrHasHiddenAncestor else { continue }
             let before = SidebarReorderTick.count
@@ -1215,6 +1216,7 @@ final class SpaceListView: NSView, NSDraggingSource {
                 clock += 0.05
                 places.append(drop.target.map(debugPlace) ?? "none")
             }
+            if apply, let drop = ui.listDrop { l.applyDrop(drop) }
             ui.listDrop = nil
             ui.draggingID = nil
             l.reorderHaptics = .init()

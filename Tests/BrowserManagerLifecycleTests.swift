@@ -276,6 +276,7 @@ enum BrowserManagerLifecycleTests {
         await translationCase()
         await beforeUnloadCase()
         nowPlayingCase()
+        await visibleVideoPlaybackCase()
         await nowPlayingAfterSleepCase()
         await nowPlayingResumeWithinHoldCase()
         musicNotesPauseWithinHoldCase()
@@ -285,6 +286,7 @@ enum BrowserManagerLifecycleTests {
         nowPlayingFollowsMediaSessionCase()
         await nowPlayingIslandReadsMediaCase()
         await leaveVideoTabPictureInPictureCase()
+        await returnTakesBackUnheardPictureInPictureCase()
         await webKitPictureInPictureCase()
         webKitPictureInPictureBackToTabCase()
         await pictureInPicturePerSiteCase()
@@ -306,6 +308,7 @@ enum BrowserManagerLifecycleTests {
         await widevineFailureCase()
         await backgroundTabToastCase()
         backgroundTabsBelowCurrentCase()
+        tidyGroupLinkCase()
         linkRouteCase()
         backgroundPageStartsHiddenCase()
         pageHistoryCase()
@@ -777,6 +780,47 @@ enum BrowserManagerLifecycleTests {
         _ = manager.browser(page, popupHostForURL: "https://example.test/off-again", inBackground: true)
         expect(store.linkSlotRequests.isEmpty && opened("https://example.test/off-again").map { $0.parent == nil } == true,
                "turned off again, the next ⌘-click follows it")
+        manager.closeAll()
+    }
+
+    /// A link from a tab in a Tidy Tabs group stays in the group (Discord, EPIC Cy, 1 Dec 2026): with "Open background
+    /// tabs below the current tab" off, a ⌘-click went to the top of Today, out of the group. A link opened in front
+    /// (a target=_blank click, ⇧⌘-click) joins it too. With the setting on, the slot below the source wins, and that
+    /// is in the group already (LinkTabPlacementTests).
+    @MainActor
+    private static func tidyGroupLinkCase() {
+        let store = SidebarStore()
+        let manager = BrowserManager(store: store, favicons: FaviconCache(), container: NSView())
+        let source = store.createTab(url: "https://example.test/grouped").id
+        manager.show(source, focus: false)
+        let page = manager.runtime(for: source)!.browser
+        let group = SidebarStore.LinkSlot(parent: UUID(), index: 0)
+        store.tabGroupSlot = group
+        func opened(_ url: String) -> (parent: UUID?, index: Int?)? {
+            store.items.values.first { $0.tab?.url == url }.flatMap { store.createdAt[$0.id] }
+        }
+        func inGroup(_ url: String) -> Bool { opened(url).map { $0.parent == group.parent && $0.index == group.index } == true }
+
+        _ = manager.browser(page, popupHostForURL: "https://example.test/cmd-click", inBackground: true)
+        expect(store.tabGroupSlotRequests == [source] && inGroup("https://example.test/cmd-click"),
+               "a ⌘-clicked link's tab goes into its source's Tidy group")
+        _ = manager.browser(page, popupHostForURL: "https://example.test/blank-target", inBackground: false)
+        expect(inGroup("https://example.test/blank-target"), "a link opened in front joins the group too")
+
+        store.tabGroupSlot = nil
+        _ = manager.browser(page, popupHostForURL: "https://example.test/loose", inBackground: true)
+        expect(opened("https://example.test/loose").map { $0.parent == nil && $0.index == nil } == true,
+               "a source in no group: where new tabs go, as before")
+
+        store.tabGroupSlot = group
+        store.settings.backgroundTabsBelowCurrent = true
+        let below = SidebarStore.LinkSlot(parent: UUID(), index: 3)
+        store.linkSlot = below
+        _ = manager.browser(page, popupHostForURL: "https://example.test/below", inBackground: true)
+        expect(opened("https://example.test/below").map { $0.parent == below.parent && $0.index == below.index } == true,
+               "with the setting on, the slot below the source wins")
+        store.settings.backgroundTabsBelowCurrent = false
+        store.linkSlot = nil
         manager.closeAll()
     }
 
@@ -2273,6 +2317,58 @@ enum BrowserManagerLifecycleTests {
         manager.closeAll()
     }
 
+    // promise: #1007
+    @MainActor
+    private static func visibleVideoPlaybackCase() async {
+        let store = SidebarStore()
+        let manager = BrowserManager(store: store, favicons: FaviconCache(), container: NSView())
+        let left = store.createTab(url: "https://example.test/left").id
+        let right = store.createTab(url: "https://example.test/right").id
+        manager.show([left, right], focused: left, focus: false)
+        let a = manager.runtime(for: left)!.browser, b = manager.runtime(for: right)!.browser
+        func videoReply(_ page: CraBrowser) -> (String?, String?) -> Void {
+            // The harness records every isolated expression and its callback in the same order.
+            // Other page features also leave a watch pending after a load.
+            guard let index = page.isolatedParams.lastIndex(where: { $0.contains("__craVideo") }) else {
+                expect(false, "the visible page watches playback after it loads")
+                return { _, _ in }
+            }
+            return page.replies.filter { $0.method.hasSuffix(":Runtime.evaluate") }[index].completion
+        }
+        let playing = #"{"result":{"type":"string","value":"playing"}}"#
+        let idle = #"{"result":{"type":"string","value":"idle"}}"#
+        @MainActor final class Changes { var values: [Bool] = [] }
+        let changes = Changes()
+        let token = NotificationCenter.default.addObserver(forName: BrowserManager.visibleVideoPlaybackDidChange,
+                                                            object: manager, queue: nil) { _ in
+            MainActor.assumeIsolated { changes.values.append(manager.isShowingPlayingVideo) }
+        }
+        defer { NotificationCenter.default.removeObserver(token) }
+        expect(!manager.isShowingPlayingVideo, "a newly shown page has no playing video")
+        for page in [a, b] {
+            manager.browser(page, didFinishLoadingURL: page.currentURL, title: "Page", statusCode: 200)
+        }
+        videoReply(b)(playing, nil)
+        await drainMainQueue()
+        expect(manager.isShowingPlayingVideo, "video in the unfocused split pane protects the window")
+        videoReply(a)(playing, nil)
+        await drainMainQueue()
+        manager.show([left], focused: left, focus: false, autoPictureInPicture: false)
+        expect(changes.values == [true], "a second player and hiding the first leave the window playing")
+        videoReply(a)(idle, nil)
+        await drainMainQueue()
+        expect(!manager.isShowingPlayingVideo, "a video in a hidden tab does not protect the window")
+        manager.show([right], focused: right, focus: false, autoPictureInPicture: false)
+        expect(manager.isShowingPlayingVideo, "showing the playing tab protects the window again")
+        let oldDocument = videoReply(b)
+        manager.browser(b, didChangeCommittedLoad: true)
+        oldDocument(playing, nil)
+        await drainMainQueue()
+        expect(changes.values == [true, false, true, false] && !manager.isShowingPlayingVideo,
+               "navigation clears playback and a late answer from the old document cannot restore it")
+        manager.closeAll()
+    }
+
     // promise: #33
     /// The sidebar player lists pages that played sound, keeps paused ones, hides the one on
     /// screen, and drops a page that navigates while quiet or closes.
@@ -2660,6 +2756,69 @@ enum BrowserManagerLifecycleTests {
         store.settings.autoPictureInPicture = false
         manager.show(b, focus: false)
         expect(!ra.browser.replies.contains { $0.method.hasSuffix("Runtime.evaluate") }, "with the setting off, leaving the tab asks nothing")
+        manager.closeAll()
+    }
+
+    /// Back on a tab Cra asked for its video on leaving, the video comes out of Picture in Picture even when Cra
+    /// never heard the window open (#1061: YouTube stayed on "Playing in picture-in-picture" after a few switches).
+    /// Once the tab is in front the page is asked, through a guarded evaluation, what it has in Picture in Picture;
+    /// "out" is logged and every frame gets the exit. A tab left again before the page answers is left alone, and
+    /// a tab Cra never asked isn't asked on the way back.
+    // promise: #1061
+    @MainActor
+    private static func returnTakesBackUnheardPictureInPictureCase() async {
+        let store = SidebarStore()
+        let manager = BrowserManager(store: store, favicons: FaviconCache(), container: NSView())
+        let a = store.createTab(url: "https://example.test/video").id, b = store.createTab(url: "https://example.test/other").id
+        let ra = manager.ensureRuntime(for: a)!, rb = manager.ensureRuntime(for: b)!
+        store.settings.autoPictureInPicture = true
+        manager.show(a, focus: false)
+        await drainMainQueue()
+        let world = "\(PageScript.world):Runtime.evaluate"
+        rb.browser.guardedEvaluations.removeAll()
+
+        // Left: Cra asks for the video. The window opens, but Cra never hears it.
+        manager.show(b, focus: false)
+        expect(ra.browser.automaticPictureInPictureRequests == 0 && ra.browser.hasPending("Runtime.evaluate"),
+               "leaving the tab looks for its video")
+        let exits = ra.browser.pictureInPictureExits
+        manager.show(a, focus: false)
+        expect(ra.browser.pictureInPictureExits == exits && ra.browser.guardedEvaluations.isEmpty,
+               "the page is asked only once the switch back has finished")
+        await drainMainQueue()
+        expect(ra.browser.guardedEvaluations.count == 1, "back in front, the page is asked what it has in Picture in Picture")
+        expect(ra.browser.guardedEvaluations.removeFirst()(), "the tab is in front, so the question goes")
+        expect(ra.browser.hasPending(world) && ra.browser.lastIsolatedParams.contains("exitPictureInPicture"),
+               "the page's own world checks for a video in Picture in Picture and lets it go")
+        ra.browser.reply(to: world, with: #"{"result":{"type":"string","value":"out"}}"#)
+        await drainMainQueue()
+        expect(ra.browser.pictureInPictureExits == exits + 1, "a video Cra never heard enter Picture in Picture comes home")
+
+        // Left and back again, then left once more before the page is asked: the video stays in its window.
+        manager.show(b, focus: false)
+        manager.show(a, focus: false)
+        await drainMainQueue()
+        manager.show(b, focus: false)
+        expect(ra.browser.guardedEvaluations.count == 1 && !ra.browser.guardedEvaluations.removeFirst()(),
+               "a tab out of sight again by the time the page is asked isn't asked")
+        await drainMainQueue()
+        expect(ra.browser.pictureInPictureExits == exits + 1, "and its video stays in Picture in Picture")
+
+        // A tab Cra didn't ask on leaving (the setting off) isn't asked on the way back.
+        store.settings.autoPictureInPicture = false
+        manager.show(a, focus: false)
+        await drainMainQueue()
+        ra.browser.guardedEvaluations.removeAll()   // the return from the leave above, which did ask
+        manager.show(b, focus: false)
+        manager.show(a, focus: false)
+        await drainMainQueue()
+        expect(ra.browser.guardedEvaluations.isEmpty, "a tab Cra didn't ask on leaving isn't asked on the way back")
+
+        // cra://debug?pipForget=1 forgets a window Cra heard open, as if it never had (the scenario's way in).
+        ra.browser.isInPictureInPicture = true
+        manager.browser(ra.browser, didChangePictureInPicture: true)
+        manager.debugForgetPictureInPicture()
+        expect(manager.nowPlaying?.pictureInPicture.contains(a) != true, "forgetting drops the player's Picture in Picture mark")
         manager.closeAll()
     }
 
