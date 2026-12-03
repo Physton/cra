@@ -1176,6 +1176,19 @@ final class SpaceListView: NSView, NSDraggingSource {
         return nil
     }
 
+    /// `cra://debug?rowAx=<id>&label=<l>`: what accessibility reads on the row (#1084 #1085); with `action`, that custom
+    /// action run first, as an assistive app runs it.
+    static func debugRowAccessibility(_ itemID: UUID, action: String?, ui: SidebarUIState) -> String? {
+        for l in all.allObjects where l.ui === ui {
+            guard let row = l.views[.item(itemID)] else { continue }
+            if let action, let a = row.accessibilityCustomActions()?.first(where: { $0.name == action }) { _ = a.handler?() }
+            let actions = (row.accessibilityCustomActions() ?? []).map(\.name).joined(separator: ",")
+            return "role=\(row.accessibilityRole()?.rawValue ?? "-") selected=\(row.isAccessibilitySelected()) "
+                + "expanded=\(row.isAccessibilityExpanded()) actions=\(actions.isEmpty ? "-" : actions) label=\(row.accessibilityLabel() ?? "-")"
+        }
+        return nil
+    }
+
     static func debugRowPoint(_ itemID: UUID, ui: SidebarUIState) -> NSPoint? {
         for l in all.allObjects where l.ui === ui {
             guard let row = l.views[.item(itemID)], let w = row.window, w.isVisible, !row.isHiddenOrHasHiddenAncestor,
@@ -1193,7 +1206,7 @@ final class SpaceListView: NSView, NSDraggingSource {
     /// played and each place it ended on ("none" over its own place), or nil when the row isn't shown.
     /// `apply`: the last place is then dropped on, as `performDrop` does.
     static func debugReorder(_ itemID: UUID, path: [(row: UUID, f: CGFloat)], hold: TimeInterval = SidebarSplitHold.delay,
-                             apply: Bool = false, ui: SidebarUIState) -> (ticks: Int, places: [String])? {
+                             apply: Bool = false, option: Bool = false, ui: SidebarUIState) -> (ticks: Int, places: [String])? {
         for l in all.allObjects where l.ui === ui {
             guard let dragged = l.views[.item(itemID)], dragged.window != nil, !dragged.isHiddenOrHasHiddenAncestor else { continue }
             let before = SidebarReorderTick.count
@@ -1216,7 +1229,7 @@ final class SpaceListView: NSView, NSDraggingSource {
                 clock += 0.05
                 places.append(drop.target.map(debugPlace) ?? "none")
             }
-            if apply, let drop = ui.listDrop { l.applyDrop(drop) }
+            if apply, let drop = ui.listDrop { l.applyDrop(drop, copying: option && l.copies(drop, operations: .copy)) }
             ui.listDrop = nil
             ui.draggingID = nil
             l.reorderHaptics = .init()
@@ -1591,6 +1604,7 @@ final class SpaceListView: NSView, NSDraggingSource {
             actions.tearOffTab(id, screenPoint)
         }
         ui.draggingID = nil
+        FavoritesGridView.sidebarDragEnded()
         // The drag switched spaces; picks don't outlive leaving their space.
         if store.focusedSpaceID(window: ui.windowID) != spaceID { ui.clearPicks() }
         if ui.listDrop != nil { ui.listDrop = nil }
@@ -1692,12 +1706,16 @@ final class SpaceListView: NSView, NSDraggingSource {
         let drop = own ?? resolve(dragged: id, at: point)
         ui.listDrop = nil
         reorderHaptics = .init()
-        applyDrop(drop)
+        // ⌥ held: a copy goes there and the dragged tab stays, in its own window too (#1067).
+        let copying = copies(drop, operations: info.draggingSourceOperationMask)
+        let selectedBefore = store.selectedTabID(window: ui.windowID)
+        applyDrop(drop, copying: copying)
+        // The copy opens here, so this window comes forward for it too.
+        let before = copying ? selectedBefore : store.selectedTabID(window: ui.windowID)
         // From another window's space (a Blank Window's, or across windows and spaces): the tab
         // leaves the window that showed it and opens here; this window comes forward, so its page
         // moves in at once.
-        let before = store.selectedTabID(window: ui.windowID)
-        for t in ui.group(for: id, in: store) where store.item(t)?.isTab == true { store.tookTab(t, into: ui.windowID) }
+        if !copying { for t in ui.group(for: id, in: store) where store.item(t)?.isTab == true { store.tookTab(t, into: ui.windowID) } }
         if store.selectedTabID(window: ui.windowID) != before { window?.makeKeyAndOrderFront(nil) }
         // A click whose pointer slipped 3 pt became a drag; let go on its own row it is still a
         // click, so the tab opens (GitHub #7: "a single click on a tab sometimes did nothing").

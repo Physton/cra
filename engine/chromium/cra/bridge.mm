@@ -19,6 +19,7 @@
 #include "cra/bridge.h"
 #include "cra/CraContentBlocker.h"
 #include "cra/downloads.h"
+#include "cra/extension_install_prompt.h"
 #include "cra/fetch.h"
 #include "cra/history.h"
 #include "cra/managed_extensions.h"
@@ -69,6 +70,7 @@
 #include "chrome/browser/devtools/devtools_toggle_action.h"
 #include "chrome/browser/devtools/devtools_window.h"
 #include "chrome/browser/cra_engine_hooks.h"
+#include "chrome/browser/cra_extension_install_hook.h"
 #include "chrome/browser/cra_permission_hook.h"
 #include "chrome/browser/lifetime/application_lifetime.h"
 #include "chrome/browser/lifetime/application_lifetime_desktop.h"
@@ -84,6 +86,7 @@
 #include "chrome/browser/ui/browser_window/public/browser_window_interface.h"
 #include "chrome/browser/ui/browser_window/public/create_browser_window.h"
 #include "chrome/browser/ui/browser_window/public/global_browser_collection.h"
+#include "chrome/browser/ui/browser_active_state_manager/browser_active_state_manager.h"
 #include "chrome/browser/ui/tabs/tab_strip_model.h"
 #include "chrome/browser/ui/tabs/tab_strip_model_observer.h"
 #include "chrome/browser/ui/unload_controller.h"
@@ -178,6 +181,7 @@
 #include "extensions/browser/api/declarative_net_request/ruleset_manager.h"
 #include "extensions/common/api/declarative_net_request/constants.h"
 #include "chrome/browser/extensions/extension_tab_util.h"
+#include "chrome/browser/extensions/extension_install_prompt_show_params.h"
 #include "extensions/common/mojom/view_type.mojom.h"
 #include "ui/views/controls/webview/cra_hosted_page.h"
 #include "ui/compositor/compositor.h"
@@ -210,6 +214,7 @@ extern "C" int CraEngineMain(int argc, const char** argv);
 - (void)pageMediaSession:(CraMediaSessionState)state controllable:(BOOL)controllable;
 - (void)pageFocused;
 - (void)pageDestroyed;
+- (void)pagePrimaryPageChanged;
 - (void)pageBackgroundColor;
 - (void)applyPageCanvasTo:(content::RenderWidgetHostView*)view;
 - (void)applyCanvasBaseTo:(content::WebContents*)contents;
@@ -577,6 +582,7 @@ class PageObserver : public content::WebContentsObserver,
       [owner_ pageFinishedNavigation:handle];
     }
   }
+  void PrimaryPageChanged(content::Page& page) override { [owner_ pagePrimaryPageChanged]; }
   void DidStartLoading() override { [owner_ pageLoadingChanged]; }
   void DidFirstVisuallyNonEmptyPaint() override { [owner_ pageFirstPaint]; }
   void DidStopLoading() override { [owner_ pageLoadingChanged]; }
@@ -1253,6 +1259,35 @@ std::unique_ptr<permissions::PermissionPrompt> MakeCraPrompt(content::WebContent
         if ([page.delegate respondsToSelector:@selector(browserWithdrewPermissionRequest:)]) {
           [page.delegate browserWithdrewPermissionRequest:page];
         }
+      });
+}
+
+// Chrome's extension install prompt for a page of Cra's (patches/cra-extension-install-prompt.patch): the app asks in
+// its own sheet over the page's window when it takes the prompt (#998). A page that isn't Cra's, an app that leaves
+// the prompt (Chromium's dialog for every prompt but a plain install), and an app older than the hook get Chrome's.
+bool AskExtensionInstall(std::unique_ptr<ExtensionInstallPromptShowParams>& show_params,
+                         ExtensionInstallPrompt::DoneCallback& done,
+                         std::unique_ptr<extensions::InstallPromptData>& prompt,
+                         base::TimeDelta accept_delay) {
+  content::WebContents* contents = show_params->GetParentWebContents();
+  CraBrowser* browser = contents ? BrowserFor(contents) : nil;
+  if (![browser.delegate respondsToSelector:@selector(browser:asksExtensionInstall:icon:acceptDelay:completion:)]) {
+    return false;
+  }
+  CraBrowser* __weak weak = browser;
+  return cra::TakeExtensionInstallPrompt(
+      show_params, done, prompt, accept_delay,
+      ^cra::ExtensionInstallWithdraw(NSDictionary<NSString*, id>* dictionary, NSImage* icon, NSTimeInterval delay,
+                                     void (^answer)(BOOL)) {
+        CraBrowser* page = weak;
+        if (!page) {
+          return nil;
+        }
+        return [page.delegate browser:page
+                 asksExtensionInstall:dictionary
+                                 icon:icon
+                          acceptDelay:delay
+                           completion:answer];
       });
 }
 
@@ -2128,6 +2163,7 @@ void RunReadyBlocks() {
   g_key_event = &KeyEvent;
   g_download_path = &DownloadPath;
   g_permission_prompt = &MakeCraPrompt;
+  g_extension_install_prompt = &AskExtensionInstall;
   g_page_fullscreen = &PageFullscreen;
   g_page_is_fullscreen = &PageIsFullscreen;
   g_target_url = &TargetURL;
@@ -2528,6 +2564,24 @@ static BOOL UninstallExtensionIn(content::BrowserContext* context, NSString* ext
   host->FollowWindow(_container.window);
   if (!_isAgent) {
     LastPages()[_contents->GetBrowserContext()] = self;
+    // Chrome's current window for an extension (chrome.tabs.create without a window, windows.getCurrent,
+    // windows.onFocusChanged) is the browser activated last, and Chrome's windows here never activate: the page's host
+    // goes first, so an extension allowed in incognito opens a tab from an incognito page there, as in Chrome
+    // (Imagus Reborn's O, GitHub #1066). Only when it isn't first already, so observers hear a real change.
+    // As Chrome's own window would: the page host shown before resigns, then this one becomes active (an active one
+    // only reorders when it becomes active again).
+    BrowserWindowInterface* own = host->browser();
+    BrowserWindowInterface* last = GlobalBrowserCollection::GetInstance()->GetLastActiveBrowser();
+    if (own && last != own) {
+      if (last && IsHost(last)) {
+        BrowserActiveStateManager::From(last)->DidBecomeInactive();
+      }
+      BrowserActiveStateManager* state = BrowserActiveStateManager::From(own);
+      if (state->IsActive()) {
+        state->DidBecomeInactive();
+      }
+      state->DidBecomeActive();
+    }
   }
 }
 
@@ -3044,6 +3098,28 @@ static TabSharingInfoBarDelegate* ShareInsteadBar(content::WebContents* contents
     }
     [page->_delegate browserDidReceiveFocus:page];
   }));
+}
+
+// Scenarios: what Chrome does to the tab's DevTools host when a prerendered page is shown there
+// (devtools_instrumentation::WillSwapFrameTreeNode), which Cra's own session keeps Chrome from doing in its tabs.
+- (void)disconnectDevToolsHost:(void (^)(NSString*))completion {
+  if (!_contents) {
+    completion(@"no page");
+    return;
+  }
+  cra::DisconnectPageHost(_contents.get(), completion);
+}
+
+// A prerendered page shown in the tab came with its own DevTools host, and Chrome took the page away from the host
+// Cra's session was on (crash-page-enable-no-host): a new session on the page's host, and Cra's scripts on it again.
+- (void)pagePrimaryPageChanged {
+  if (!_session || !_session->LostItsPage()) {
+    return;
+  }
+  NSLog(@"Cra: the page's DevTools host changed (a prerendered page was shown): a new session");
+  _session.reset();
+  [_documentStartIdentifiers removeAllObjects];
+  [self installDocumentStartScripts];
 }
 
 - (void)pageDestroyed {
@@ -4283,7 +4359,7 @@ class RendererReuseOnExit : public content::RenderProcessHostObserver {
   // copies this switch to every renderer.
   args.push_back("--disable-blink-features=AutomationControlled");
   std::string disabled =
-      "WebRtcHideLocalIpsWithMdns,WebUIOmniboxPopup,WebUIOmniboxAimPopup,AutofillAiWalletPrivatePasses,"
+      "WebUIOmniboxPopup,WebUIOmniboxAimPopup,AutofillAiWalletPrivatePasses,"
       "ScalableFrameEviction,OptimizationHints,PreloadingHeuristicsMLModel,HistoryEmbeddings,Glic,LensOverlay,"
       // Chrome 158 makes the "v10" key (the Keychain item's) unavailable outside Chrome's own data folder and
       // encrypts with a "v11" key instead. Every cookie and password Cra on CEF saved is v10, and a cookie that

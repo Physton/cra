@@ -65,7 +65,7 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, BrowserM
     /// Whether the sidebar and the shell lay out for full screen, from AppKit's calls and the window's style mask.
     private var fullscreenLayout = WindowFullscreenLayout()
     /// The tab whose page (a video) is in element fullscreen.
-    private var contentFullscreenTab: UUID?
+    private var contentFullscreenTab: UUID? { didSet { shell?.contentFullscreenTabID = contentFullscreenTab } }
     /// Esc in a page's full screen while the page holds the keyboard (Arc: "[⎋] again to exit fullscreen").
     private var keyboardLockEscape = KeyboardLockEscape()
     /// A page's notice that came while the window was still going full screen: shown once it is there.
@@ -499,7 +499,7 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, BrowserM
         sidebarActions.changeSpaceIcon = { [weak self] s, anchor in self?.showSpaceIconPicker(space: s, anchor: anchor) }
         sidebarActions.renameSpace = { [weak self] s in self?.showRenameSpaceDialog(space: s) }
         sidebarActions.editSpaceTheme = { [weak self] s in self?.showSpaceStyleEditor(space: s) }
-        sidebarActions.editSpaceThemeBeside = { [weak self] s, card in self?.showSpaceStyleEditor(space: s, beside: card) }
+        sidebarActions.editSpaceThemeBeside = { [weak self] s, card, brush in self?.showSpaceStyleEditor(space: s, beside: card, opener: brush) }
         sidebarActions.newProfile = { [weak self] id in self?.showNewProfileDialog(forSpace: id) }
         sidebarActions.manageSpaces = { [weak self] in self?.showManageSpaces() }
         sidebarActions.deleteSpace = { [weak self] s in self?.app.confirmDeleteSpace(s, in: self?.window) }
@@ -507,6 +507,7 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, BrowserM
         sidebarActions.toggleLibrary = { [weak self] in self?.toggleLibrary() }
         sidebarActions.showLibrary = { [weak self] page in self?.showLibrary(page) }
         sidebarActions.closeLibrary = { [weak self] in self?.leaveLibrary() }
+        sidebarActions.shareCra = { [weak self] in self?.showShareCra() }
         sidebarActions.restoreArchived = { [weak self] id in
             guard let self else { return }
             _ = self.store.restoreArchived(id)
@@ -740,6 +741,10 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, BrowserM
             window?.isOpaque = !palette.vibrant
             window?.backgroundColor = palette.vibrant ? .clear : NSColor(palette.gradientColors.first ?? .gray)
         }
+
+        // Advanced ▸ Power saving mode: a see-through window without the system shadow (#1068).
+        let shadow = WindowShadow.casts(seeThrough: palette.vibrant, powerSaving: store.settings.powerSavingMode)
+        if let w = window, w.hasShadow != shadow { w.hasShadow = shadow }
 
         let ring = NSColor(space.theme.shadedDark)
         if shell.focusRingColor != ring { shell.focusRingColor = ring }
@@ -1261,6 +1266,13 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, BrowserM
 
     func browserManagerProtectedVideoPromptChanged(_ tabID: UUID) { syncProtectedVideoPrompt() }
 
+    /// Chromium's extension install prompt for a page of this window (#998): Cra's sheet over it.
+    func browserManagerAsksExtensionInstall(_ prompt: [String: Any], icon: NSImage?, acceptDelay: TimeInterval,
+                                            answer: @escaping (Bool) -> Void) -> (() -> Void)? {
+        guard let window else { return nil }
+        return app.askExtensionInstall(prompt, icon: icon, over: window, acceptDelay: acceptDelay, answer: answer)
+    }
+
     /// A Chromium page of a mixed site (YouTube) asked for Widevine: while that page is in front
     /// the toast offers Safari's engine, Once or Always, and its ✕ leaves the page in Chromium.
     /// It goes with the page (another tab in front, another video) and comes back with it until
@@ -1371,7 +1383,8 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, BrowserM
             showToast("Cannot Add New Pane")
             return
         }
-        guard store.addEmptyPane(nextTo: current) != nil else { return }
+        // At the end of the split, whichever pane has focus, as in Arc (#1112).
+        guard store.addEmptyPane(nextTo: current, placement: .end) != nil else { return }
         refresh()
         openCommandBar(.editURL)
     }
@@ -3743,8 +3756,24 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, BrowserM
     /// The Library's back arrow and Esc: out the way its button takes it (#726). They went at once, and from a
     /// hidden sidebar the tab list showed over the Library for a few frames as the page widened in steps.
     func leaveLibrary() {
-        guard librarySettleSpring.map({ $0.target >= 1 }) ?? (sidebarUI.libraryPage != nil) else { return }
+        guard libraryInOrComing else { return }
         toggleLibrary()
+    }
+
+    /// The Library is in, or on its way in: what its back arrow and Esc leave.
+    private var libraryInOrComing: Bool { librarySettleSpring.map { $0.target >= 1 } ?? (sidebarUI.libraryPage != nil) }
+
+    /// Arc's Esc leaves the Library on every page, as its back arrow does (LibraryEscape): an Esc that reached this
+    /// window with nothing in it using it (CraWindow.cancelOperation). The Library's own views hear it first
+    /// (LibraryView.cancelOperation, its search field); with the page holding the keys, the page keeps Esc (Arc not
+    /// tried there). `from` says which way, for cra.log.
+    func escapeLeavesLibrary(_ event: NSEvent?, from: String) -> Bool {
+        guard let event, event.type == .keyDown,
+              LibraryEscape.leaves(keyCode: event.keyCode, modifiers: event.modifierFlags.rawValue, isRepeat: event.isARepeat,
+                                   libraryShown: libraryInOrComing, editingText: ownFieldHasKeys) else { return false }
+        CraLog.note("library escape on \(sidebarUI.libraryPage?.rawValue ?? "its way in"): leaves it, \(from)")
+        leaveLibrary()
+        return true
     }
 
     /// A page's shortcut (⇧⌘J, View Media…): that page, or the Library closed when it shows that page
@@ -3813,6 +3842,14 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, BrowserM
         currentBrowser?.setFocused(true)
     }
 
+    /// The Library's gift button (Arc's opens "Share Arc with a friend"): Settings' Share Cra with a Friend sheet, on
+    /// this window, with the Library left open under it.
+    func showShareCra() {
+        guard let window else { return }
+        let shown = DialogPanel.present(over: window) { close in ShareCraSheet(close: close) }
+        CraLog.note("share cra sheet: \(shown ? "opens on the window" : "not shown, a sheet is already up")")
+    }
+
     /// Arc's floating sidebar lives in its own panel above the page windows (see FloatingSidebarController).
     private(set) var floatingSidebar: FloatingSidebarController?
 
@@ -3858,7 +3895,11 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, BrowserM
             let keep = FloatingSidebarKeepOut(folderPreviewOpen: FolderPreviewController.shared.isOpen,
                                               siteControlsOpen: self?.siteControlCenter.isShown == true, addressOpen: addressOpen,
                                               popupAnchor: ExtensionPopupWindow.shownAnchor, panelFrame: f?.panelWindow?.frame,
-                                              popupAwaitedUntil: self?.floatingSidebarPopupHold)
+                                              popupAwaitedUntil: self?.floatingSidebarPopupHold,
+                                              revealedByKey: FloatingSidebarKeepOut.revealHolds(self?.floatingRevealedByKey == true,
+                                                                                                pointer: NSEvent.mouseLocation,
+                                                                                                panelFrame: f?.panelWindow?.frame))
+            if keep.revealedByKey == false { self?.floatingRevealedByKey = false }
             if keep.popupArrived { self?.floatingSidebarPopupHold = nil }
             // And while a swipe is bringing the Library in under it.
             // And while ⌘E's Site Control Center is on its way, until it opens from the sidebar (#995).
@@ -4836,6 +4877,9 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, BrowserM
             }
         }
         sidebarUI.spaceSwipe = 0
+        // The strip's and the tint's springs reach the render server now, before the new space's tab is shown:
+        // that can hold the main thread for several frames, and a settle that waited for it stood still (#1069).
+        CATransaction.flush()
         // Clicks and shortcuts that switch spaces later start from rest.
         DispatchQueue.main.async { [weak self] in self?.sidebarUI.spaceSettleVelocity = 0 }
     }
@@ -5124,6 +5168,9 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, BrowserM
 
     /// ⌘E slid the hidden sidebar out and the Site Control Center opens from it once it is there (#995).
     private var siteControlsComing = false
+
+    /// ⌃Space slid the hidden sidebar out and the pointer hasn't been over it since (#1094).
+    private var floatingRevealedByKey = false
 
     private func openExtensions(_ press: ExtensionPicker.Press, isPickerKey: @escaping (NSEvent) -> Bool) {
         switch press {
@@ -5653,12 +5700,21 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, BrowserM
     func toggleStayOnTop() { window?.level = staysOnTop ? .normal : .floating }
 
     /// Arc's Reveal Tab in Sidebar / Reveal Current Tab (⌃Space): the sidebar comes out with the
-    /// open tab's folders and pinned section open, and scrolls to it.
+    /// open tab's folders and pinned section open, and scrolls to it. A hidden sidebar slides out over the
+    /// page as at the window's edge, without docking, and stays out until the pointer has been over it, as
+    /// in Arc 1.175 (#1094; it used to dock, and the page reflowed).
     func revealSelectedTab() {
         guard let id = selectedTabID else { return }
         store.revealInSidebar(store.splitContaining(id)?.id ?? id)
         if sidebarUI.libraryPage != nil { closeLibrary() }
-        if !sidebarVisible { toggleSidebar() }
+        if !sidebarVisible {
+            if let floating = floatingSidebar {
+                floatingRevealedByKey = true
+                floating.show(why: "Reveal Current Tab")
+            } else {
+                toggleSidebar()
+            }
+        }
         let ui = sidebarUI, space = focusedSpaceID
         DispatchQueue.main.async { SpaceListView.jumpToSelected(for: ui, space: space) }
     }
@@ -6122,7 +6178,7 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, BrowserM
         }
         guard let url = pageURL(s, typed: typed) else { return false }
         store.recordQuerySelection(query: commandBar.query, url: url)
-        guard store.addEmptyPane(nextTo: current, url: url) != nil else { return false }
+        guard store.addEmptyPane(nextTo: current, placement: .end, url: url) != nil else { return false }
         refresh()
         return true
     }
@@ -6398,7 +6454,8 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, BrowserM
     /// Ask on Page or the plain find bar, by the setting and the model; the card follows the page in
     /// front and the space's colour.
     func syncAskOnPage() {
-        let enabled = store.settings.askOnPage && AskOnPageLocalModel.isAvailable && TidyTabsService.shared.currentModelAvailable
+        let enabled = AskOnPagePolicy.offered(in: .browser, setting: store.settings.askOnPage,
+                                              modelAvailable: AskOnPageLocalModel.isAvailable && TidyTabsService.shared.currentModelAvailable)
         let state = askOnPage.state
         if state.enabled != enabled {
             state.enabled = enabled
@@ -7075,6 +7132,15 @@ final class CraWindow: NSWindow {
     /// inactive look changes.
     @objc(_hasActiveAppearanceForStandardWindowButton:)
     func hasActiveAppearance(forStandardWindowButton type: UInt) -> Bool { true }
+
+    /// Esc that nothing in the window used comes here: AppKit sends cancelOperation: up from the first responder, and
+    /// a rename, an Easel canvas or the Library's own views take it before the window (a field with no use for it
+    /// passes it on, and keeps it: LibraryEscape). With the Spaces page's search field hidden the window itself has
+    /// the keys, and Esc reached nothing that knew the Library.
+    override func cancelOperation(_ sender: Any?) {
+        if (windowController as? MainWindowController)?.escapeLeavesLibrary(NSApp.currentEvent, from: "nothing in the window used it") == true { return }
+        super.cancelOperation(sender)
+    }
 
     /// The real title bar is hidden under the content, so double-clicks on the
     /// header strip never reach AppKit's zoom handling. The SwiftUI header rows

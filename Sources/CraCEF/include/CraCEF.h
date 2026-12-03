@@ -196,6 +196,13 @@ CRA_EXPORT @interface CraSSLStatus : NSObject
 /// Chromium dropped the page's permission request before Cra answered it (the page navigated or
 /// closed, or a newer request replaced it): its sheet should go, and its completion does nothing.
 - (void)browserWithdrewPermissionRequest:(CraBrowser *)browser;
+/// Chromium's extension install prompt for this page, about to show (#998): the prompt as CraCore's
+/// ExtensionInstallAsk reads it (keys in ExtensionInstallAsk.Key), the extension's icon, and how long Chromium keeps
+/// its Add button off. Return a block that takes Cra's sheet down, and call `completion` once, YES for Add Extension;
+/// return nil to leave the prompt to Chromium's dialog. Chromium calls the block when it takes the prompt away (the
+/// extension or its profile went), and `completion` then does nothing. Only the Chromium engine asks.
+- (void (^_Nullable)(void))browser:(CraBrowser *)browser asksExtensionInstall:(NSDictionary<NSString *, id> *)prompt
+    icon:(nullable NSImage *)icon acceptDelay:(NSTimeInterval)acceptDelay completion:(void (^)(BOOL accepted))completion;
 /// A page made with a saved history (-initWithFrame:…history:): `count` entries went in, or
 /// `error` says why none did and the page loaded its address instead.
 - (void)browser:(CraBrowser *)browser didRestoreHistoryEntries:(NSInteger)count error:(nullable NSString *)error;
@@ -479,6 +486,9 @@ CRA_EXPORT @interface CraBrowser : NSObject
 /// `params` is a JSON object string; the completion gets the result JSON or an error.
 - (void)sendDevToolsMethod:(NSString *)method params:(NSString *)params
                 completion:(void (^)(NSString * _Nullable result, NSString * _Nullable error))completion;
+/// Scenarios: the page's DevTools host loses the page, as when Chrome shows a prerendered page in the tab, and a client
+/// new to it enables the Page domain there; the completion gets the answer.
+- (void)disconnectDevToolsHost:(void (^)(NSString *answer))completion;
 /// The page on screen's connection; nil before anything has committed.
 - (nullable CraSSLStatus *)sslStatus;
 - (void)notifyMoveOrResizeStarted;

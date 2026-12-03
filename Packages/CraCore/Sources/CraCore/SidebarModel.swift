@@ -535,14 +535,17 @@ public enum AutoArchiveThreshold: String, Codable, CaseIterable, Identifiable {
 }
 
 public enum SearchEngine: String, Codable, CaseIterable, Identifiable {
-    case google, duckduckgo, bing, kagi
+    case google, duckduckgo, bing, kagi, startpage
     public var id: String { rawValue }
+    /// Engines Cra offers beside the profile's built-in ones, which Chromium's list for the user's country lacks.
+    public static let beyondChromium: [SearchEngine] = [.startpage]
     public var label: String {
         switch self {
         case .google: return "Google"
         case .duckduckgo: return "DuckDuckGo"
         case .bing: return "Bing"
         case .kagi: return "Kagi"
+        case .startpage: return "Startpage"
         }
     }
     public func searchURL(_ query: String) -> String {
@@ -553,6 +556,8 @@ public enum SearchEngine: String, Codable, CaseIterable, Identifiable {
         case .duckduckgo: return "https://duckduckgo.com/?q=\(q)"
         case .bing: return "https://www.bing.com/search?q=\(q)"
         case .kagi: return "https://kagi.com/search?q=\(q)"
+        // Startpage's own OpenSearch address, without its `language=english`: results come in the user's language.
+        case .startpage: return "https://www.startpage.com/sp/search?query=\(q)"
         }
     }
     /// Each engine's OpenSearch suggest endpoint, for the command bar's search suggestions.
@@ -563,6 +568,7 @@ public enum SearchEngine: String, Codable, CaseIterable, Identifiable {
         case .duckduckgo: return URL(string: "https://duckduckgo.com/ac/?type=list&q=\(q)")
         case .bing: return URL(string: "https://api.bing.com/osjson.aspx?query=\(q)")
         case .kagi: return URL(string: "https://kagi.com/api/autosuggest?q=\(q)")
+        case .startpage: return URL(string: "https://www.startpage.com/osuggestions?q=\(q)")
         }
     }
 }
@@ -722,6 +728,9 @@ public struct AppSettings: Codable, Equatable {
     public var swipeBetweenSpaces: Bool = true
     /// Dia's Advanced ▸ "Warn before quitting" (shouldWarnBeforeQuitting, off by default).
     public var warnBeforeQuitting: Bool = false
+    /// GitHub #1068, not in Arc: Advanced ▸ Power saving mode. A see-through window drops the system shadow, which kept
+    /// macOS redrawing an idle window every frame on some Macs (WindowShadow). Off by default: the shadow is Arc's.
+    public var powerSavingMode: Bool = false
     /// GitHub #231, not in Arc (Arc quits on ⌘Q): ⌘Q puts the pages away and Cra stays in the menu
     /// bar, so ⌥⌘N opens a Little Window without a launch. Off, ⌘Q quits as in Arc (MenuBarMode).
     public var keepInMenuBar: Bool = false
@@ -915,6 +924,13 @@ public struct AppSettings: Codable, Equatable {
 
     public mutating func setDownloadLocation(_ location: DownloadLocation, profileID: UUID?) {
         downloadLocations[DownloadLocation.key(profileID: profileID)] = location == DownloadLocation() ? nil : location
+    }
+
+    /// A save panel saved `file` for this profile (#1091): its next panel opens in that folder.
+    public mutating func rememberSave(_ file: URL, profileID: UUID?) {
+        var l = downloadLocation(profileID: profileID)
+        l.lastSaveFolder = file.deletingLastPathComponent().path
+        setDownloadLocation(l, profileID: profileID)
     }
 
     public init() {}
@@ -1172,6 +1188,7 @@ extension AppSettings {
         hapticFeedbackOnReorder = try c.decodeIfPresent(Bool.self, forKey: .hapticFeedbackOnReorder) ?? true
         swipeBetweenSpaces = try c.decodeIfPresent(Bool.self, forKey: .swipeBetweenSpaces) ?? true
         warnBeforeQuitting = try c.decodeIfPresent(Bool.self, forKey: .warnBeforeQuitting) ?? false
+        powerSavingMode = try c.decodeIfPresent(Bool.self, forKey: .powerSavingMode) ?? false
         keepInMenuBar = try c.decodeIfPresent(Bool.self, forKey: .keepInMenuBar) ?? false
         autoArchiveEnabled = try c.decodeIfPresent(Bool.self, forKey: .autoArchiveEnabled) ?? true
         tabSleepTimerEnabled = try c.decodeIfPresent(Bool.self, forKey: .tabSleepTimerEnabled) ?? true

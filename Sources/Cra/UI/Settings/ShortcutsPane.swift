@@ -86,7 +86,7 @@ struct ShortcutsPane: View {
             }
             .padding(.horizontal, 14).frame(height: 46)
             .background(Color.primary.opacity(0.08))
-            ScrollView(.vertical) {
+            SettingsScrollView {
                 LazyVStack(spacing: 0, pinnedViews: []) {
                     ForEach(visible, id: \.title) { group in
                         Text(group.title).font(.system(size: 13, weight: .semibold)).foregroundStyle(.secondary)
@@ -369,6 +369,7 @@ enum ShortcutDescriptions {
         "settings": "Open Settings.",
         "setDefaultBrowser": "Make Cra the default browser.",
         "importData": "Bring tabs, spaces and extensions over from Arc or Dia.",
+        "connectAgent": "Let Claude, Codex, Cursor or another AI agent on this Mac use Cra.",
         "rebuildArcProfiles": "Put spaces imported from Arc back on their Arc profiles, with their sign-ins and extensions.",
         "clearBrowsingData": "Delete history, cookies and cached files with Chrome’s dialog.",
         "languageSettings": "Choose the languages websites show their pages in, for this space’s profile.",

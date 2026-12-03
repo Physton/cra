@@ -427,3 +427,55 @@ switch, idle CPU, idle wakeups: "Speed, 14 Nov" below) are fixed ("15 Nov, -7").
   crrev.com/c/8857303 (crbug.com/589373187, on main and 156's branch but not 159's): the detail is copied in the
   removed iframe's realm while its V8 context lives, and SharedArrayBuffers still aren't shared from it. Scenario
   `userscript-detached-event-detail` (on -26: `details live null`).
+- 2 Dec 2026: **engine-159.0.8154.45-28**, a call's automatic Picture in Picture stays up after a space switch (#1044).
+  With Settings ▸ Advanced ▸ "Also when you switch to another space" on, Google Meet's window opened and Chrome closed
+  it again 10–25 ms later: `AutoPictureInPictureTabHelper::MediaPictureInPictureChanged` shuts an automatic window
+  whose tab is still active and visible, and on a switch to an empty space or to another profile's space nothing else
+  became the active tab of the call's Chrome window. `auto-pip-tab-hidden.patch` now marks the tab hidden from
+  `CraOnTabHidden()` until `OnTabBecameActive()`, so `IsTabActiveAndVisible()` and the occlusion observer leave the
+  window alone until Cra shows the tab. Scenarios `meet-auto-pip-space-switch` (another profile) and
+  `meet-auto-pip-empty-space` (on -27: `closed after 20 ms` / `17 ms`).
+- 2 Dec 2026: **engine-159.0.8154.74-1**, Chrome 159.0.8154.74 for the security fixes of Chrome stable 158.0.8127.108
+  (1 Dec, 131 CVEs, 16 critical; #1086). The tag has all but three, which Chromium merged to its branches after it;
+  Cra carries those commits as patches, each with its CVE and Chromium's own `Bug:` line in its header:
+  `blink-webxr-swap-chain-uaf.patch` (CVE-2026-141808, ae0318515aca on branch-heads/8154),
+  `blink-xr-camera-update-uaf.patch` (CVE-2026-141848, M158's 9d087211a3ad) and
+  `blink-replaced-selection-resource-subtree.patch` (CVE-2026-141727, M158's bae452ef1dd1). `scripts/engine-security.py`
+  counts a fix a series patch names, so `scripts/check-engine-update.sh --check` (release.sh's gate) passes; drop
+  each patch once a tag has its fix. `blink-detached-realm-serialization.patch` (#908) is gone: 159.0.8154.74 has
+  Chromium's own merge of it (e924828a). `cra-links.patch` moved with 158's direct-launch change in
+  `HandleExternalProtocol`; nothing else moved, and .74's outputs built on .45's.
+- 2 Dec 2026: **engine-159.0.8154.74-3**, an extension's current window follows the page Cra focuses (#1066). Chrome
+  takes an extension's current window (chrome.tabs.create with no window, windows.getCurrent, windows.onFocusChanged)
+  to be the browser activated last, and Chrome's windows here are hidden page hosts that never activate, so Imagus
+  Reborn's tab next to an incognito page (`openerTabId`) failed and its retry opened in a normal window.
+  `makeChromeActiveTab` now makes the page's host the active browser (BrowserActiveStateManager), the host shown
+  before resigning first. Scenario `extension-tab-from-incognito` (both a tab by its opener and one in the page's
+  window land in the incognito window).
+- 2 Dec 2026: **engine-159.0.8154.74-2**, closing a tab with a page dialog still open or waiting no longer crashes
+  Cra (crash-page-dialog-pending-closed). WebContentsImpl clears its observers' `web_contents()` before it destroys
+  its user data, so `~TabModalDialogManager` closing Cra's native page sheet (#951) or a background tab's waiting
+  alert reached `LogDialogDismissalCause`'s UKM lookup on a null WebContents. Chrome's own dialogs are closed earlier
+  by WebContentsModalDialogManager. `cra-dialog-dismissal-detached-contents.patch` skips the UKM record once the
+  WebContents is gone (the dismissal callback still runs). Scenario `page-alert-pending-sleep` (a background tab's
+  alert waits, the tab sleeps and its page closes, then Cra quits): signal 11 on -1, passes on -2.
+- 30 Nov 2026, for the next engine release: **Cra's own sheet for Chromium's extension install prompt** (#998,
+  `cra-extension-install-prompt.patch`). `ShowExtensionInstallDialogImpl` asks `cra::g_extension_install_prompt`
+  (`hooks/cra_extension_install_hook.h`) before it makes its dialog, with the dialog's delay before Add takes a click.
+  For a page of Cra's whose delegate answers `browser:asksExtensionInstall:…`, `cra/extension_install_prompt.mm` hands
+  the prompt to the app as CraCore's `ExtensionInstallAsk` dictionary, and the app shows Arc's sheet with Dia's
+  "It can:" box when it takes the prompt (a plain install; every other prompt stays Chromium's). The layer then holds
+  what the dialog would have and runs `done` once, as the dialog does: Add Extension accepts; Cancel, Escape and the
+  window closing cancel, and so do the extension being uninstalled and its profile shutting down, which take the
+  sheet down on the next turn. An app without the method gets Chromium's dialog, and an app on an engine without the
+  patch is never asked. On an engine with it, `extension-crx-drop` (#593) and `extension-dialogs` (#349) meet Cra's
+  sheet instead of Chromium's dialog they expect.
+- 2 Dec 2026: **engine-159.0.8154.74-4** = -3 + Cra's extension install sheet (#998, PR #1101) + WebRTC as in Chrome
+  and Arc (#1046: mDNS-masked local address, Chrome's default IP policy) + a DevTools session that outlives its page
+  no longer crashes Cra (crash-page-enable-no-host). When Chrome shows a prerendered page in a tab it moves that page's
+  DevTools host onto the tab and disconnects the one there (`WillSwapFrameTreeNode` → `DisconnectWebContents`), whose
+  sessions stay attached to no page; `PageHandler::Enable` is the one Page method that read the page without checking
+  (`cra-page-enable-detached-host.patch`). Cra's own page session now follows the page to its host
+  (`PageSession::LostItsPage`), and after a prerendered page is shown it puts Cra's page scripts on again. Cra's session
+  keeps Chrome from prerendering in its tabs, so scenario `page-session-host-disconnected` disconnects the host
+  through `cra://debug?pageSession=disconnect` and enables Page from a new client there: signal 11 without the fix.

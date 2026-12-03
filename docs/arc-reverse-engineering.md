@@ -1331,6 +1331,14 @@ File ▸ Open Command Bar on an open tab, its field set over AX, the `commandBar
 - [O] No hover state on the card or the ×. A tab dragged over it: the line turns solid, the fill lightens
   (white ~0.32 on the light theme), everything inside drops to 50%. A drop puts the tab in as the first tile; the
   × hides the card. Both change the layout in one frame (60 fps recording), no slide.
+- [O] After the × hid the card, a tab dragged up to the space's name brings the card back under the pointer, and a
+  drop on it adds the favorite; a drop anywhere else hides the card again (screen recording, 2 fps). Cra:
+  FavoritesEmptyCardDrop.
+- [O] Under that drag, dark theme, 2x captures (2 Dec 2026): the × hides, and a 1 pt edge in the star's colour runs
+  just inside the dashed line, ~0.2 at the top to ~0.85 at the bottom (the GIF of the card at rest shows it too). The
+  line is white ~0.3 in both states. Over the card the line turns solid, the fill goes ~2/255 darker, and the dragged
+  row becomes a 47 pt tile under the pointer: 13 pt corners, white ~0.47, a 2 pt rim of white ~0.77, the 16 pt icon
+  ~10% darker, no shadow. Cra: FavoritesEmptyCardDrop.Look, FavoritesEmptyCard.tile.
 - [O] A multi-tab selection's menu has no Add to Favorites (Copy Links, Share 2 Items…, Change Icon…, Mute, Open
   in Split View, Duplicate, Move to, New Folder with 2 Items, Archive Tabs…). Issue #356's screenshot of two
   Today tabs, in sections: Open in Split View, Duplicate | Copy URLs ⇧⌘C, Share 2 Items… | Move to ›, New Folder
@@ -2742,12 +2750,24 @@ Library button's hover list (downloads) and its click (the archive) showed diffe
   the 417 pt Library and Arc never has to shrink it. Cra's window goes down to 640 pt: below 926 its Library gives
   way so the page keeps 509, down to 320 pt (a 207 pt list), and follows the window while it resizes (franvz9, #302).
 - [U] Whether Arc lets the Library's edge be dragged (not tried; Cra keeps it fixed). The open animation's exact curve.
+- Esc (`LibraryCloseSource.escape`) leaves the Library in Arc, tried live on Spaces and the other pages. [U] Not
+  tried: whether it leaves the Library while the page beside it has the keys, and whether, in the search field with
+  text in it, it clears the text first.
+- Cra (Esc): Esc leaves the Library on every page as the back arrow does (`LibraryEscape` in CraCore). It reached only
+  the Library's own views (`LibraryView.cancelOperation`, the search field), so once the Spaces page had hidden the
+  search field, AppKit gave the keys to the window and Esc did nothing there or on the pages picked after it.
+  `CraWindow.cancelOperation` now takes an Esc nothing in the window used. With the page holding the keys the page
+  keeps Esc, as before, until Arc is tried there. A rename, a field being edited, an Easel canvas, a menu, a popover, a sheet
+  and a dialog keep theirs; ⇧⎋ and a held key's repeats don't leave. The search field leaves at once, text or not.
+  Scenario library-escape-closes.
 - Cra: `LibraryView` in the sidebar (Downloads and Archived Tabs; Cra has no Media, Easels, Spaces or Boosts pages),
   `SidebarUIState.libraryPage` per window, `MainWindowController.showLibrary/closeLibrary`. The Library button and
   ⇧⌘L toggle it on the last page, ⇧⌘J opens Downloads, "View Archive" opens Archived Tabs, Esc and the back arrow
   leave. Opening it from a hidden sidebar shows the sidebar until it closes. Unlike Arc's quick slide-and-fade, the
   button and ⇧⌘L slide the Library in and out on the swipe's spring when the sidebar is docked (Victor, 2 Nov 2026;
   see "Swiping into the Library" below); a second press mid-slide turns it around at its current speed.
+  The gift button at x 73 (`LibraryRailTile.giftFrame`) opens Settings' Share Cra with a Friend sheet on the window
+  (`MainWindowController.showShareCra`, scenario library-gift).
 
 ## A tab open in two windows (Arc 1.170, 27 Oct 2026, Swift metadata)
 
@@ -5026,6 +5046,31 @@ Read from the arm64 slice's Swift field metadata (`__swift5_fieldmd`, case and f
   unchanged (#3239FB, key #464DFB edged #6B71FE) on a #3438B2 lip. Cra: `DialogPalette` (CraCore) for the app's appearance
   on AppDialog's sheets; body text, disabled buttons, Delete's lip, the name field and the older sheet's checkbox are
   derived there (no capture). The profile dialogs and Edit Pinned URL stay dark until measured.
+
+## Extension install dialog (Arc 1.176.0 and Dia, 30 Nov 2026, #998, 2x screenshots of each, Dark mode)
+- [O] Arc asks in its own Dialogs card, not Chromium's prompt: "Add the “Snake” extension to Arc?", then "This extension
+  requires no special permissions.", Cancel `ESC` and a blue Add Extension `↩`. Sheet 450 × 243 pt edge to edge, card
+  #161C2F, the same buttons as Quit (Cancel #302F60, 109 pt; Add Extension 146 pt, ending 26.5 pt from the card's edge).
+  Below, distances are from the sheet's outer edge; the card's own edge, which the Quit entry above measures from, is 1 pt in.
+- [O] Over the title, a row: Arc's app icon with its art 62 pt across from 38 pt in and 38 pt down (Quit's art is 50.5 pt),
+  a left arrow 25.5 × 20.5 pt with a ~2.25 pt round stroke in #575B6B (the title ink at 28 % over the card) 18.5 pt to its
+  right, then the extension's icon (Snake's art 47 pt, as a 62 pt square shows a Chrome 128 px icon's middle 96 px), all
+  centred on one line. Title caps 120 pt down, the line's caps 149 pt, buttons from 178.5 pt. Sizes are read off a
+  screenshot, to about half a point.
+- [O] Dia (its install sheet for Claude, 2x capture): "Add “Claude” to Dia?", then "It can:" and the permissions as
+  bullets in a box 12 pt under the title's baseline: fill #272727 on the #1C1C1C card (5 % white), ~8 pt corners, ~13 pt
+  text on a 20 pt pitch, the heading 11 pt in with its caps 12.5 pt down, the bullets 18.5 pt in and their text 27 pt,
+  the last line's descenders 7.5 pt above the box's bottom, the buttons 24.5 pt under it.
+- [U] Arc's install sheet with permissions (Snake asks for none), Light mode, and how long Arc keeps Add Extension off.
+- Cra (#998, part one): Victor picked Arc's sheet with Dia's box ("Please do a match of both"). `ExtensionInstallAsk` and
+  `ExtensionInstallDialogText` (CraCore) hold the prompt and its words, `ExtensionInstallPrompts` shows it on
+  `AppDialog` (`.extensionInstall` icon row, `DialogListBox`), Add Extension off for Chromium's 0.5 s. Drawn in a release
+  build (`cra://debug?snapshot=`): the sheet's size, the title, the line and the buttons' rows within half a point of Arc's,
+  the icon row within one point, Add Extension 2.5 pt wider than Arc's (the shared `DialogButton`); the box matches Dia's
+  figures within half a point. The engine doesn't hand Swift its prompt yet, so Chromium's own prompt still shows;
+  `cra://debug?extensionInstallAsk=` draws Cra's.
+- Cra (#998, part two): an engine with `cra-extension-install-prompt.patch` hands Chromium's prompt to the page's window
+  (docs/chromium-engine.md, 30 Nov 2026), and the same sheet asks it with Chromium's own delay before Add Extension.
 
 ## A tab dropped on a folder (Arc 1.172.1, 9 Nov 2026, #266, offline Arc on a fake home, real HID drag, AX + saved sidebar)
 - [O] Setup: one space, a closed pinned folder holding Alpha, Bravo, Charlie, Today tabs Xray and Delta, none open. A real

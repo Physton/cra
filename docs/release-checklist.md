@@ -140,6 +140,11 @@ built release app with a test profile. Note anything that fails in the release's
   with fades. Esc or ✕ closes it and the next ⌘F starts over. Compare with Arc's card on the same page
   (Arc's own numbers are in arc-reverse-engineering.md; its placement, corner and colours weren't read).
 
+- **#1097, Ask on Page in a Peek:** the same settings, ⇧-click a link to a long article so it opens in a
+  Peek, and ⌘F there: the same card over the Peek's page, top trailing, in the space's colour. Ask a
+  question, then Find on Page: the quote is selected and scrolled to in the Peek, not in the tab behind it.
+  Esc closes the card and leaves the Peek open. `ask-on-page-peek` covers the rest with the test model.
+
 - **#417, Ask on Page follow-ups:** on a long article ask something the page can't answer ("why did el
   salvador succeed?"), then "Summarize the key points of this article in bullet points": the second answer
   is a summary, not the first answer again, and no answer starts with "BEGIN DIALOGUE", "Human:" or a made-up
@@ -559,6 +564,11 @@ built release app with a test profile. Note anything that fails in the release's
   fills the screen, as in Safari, not shrunk into part of it with white beside it. The simulators never showed the
   shrink (WebKit zoomed the page back in there, so the stepper seemed to do nothing); `PageZoomTests` measures the
   layout width instead.
+- **#1071, x.com stays in Cra:** on a TestFlight build on a real iPhone with the X app removed, Open App Links in...
+  set to Cra, type x.com in the bar: X's own page loads in the tab, with no "Open this page in another app?" and no
+  Safari. Before, x.com took the app's bare WebKit user agent for an in-app web view and redirected it to
+  `x-safari-https://redirect.x.com`. `testAPageThatSendsInAppWebViewsToSafariStaysInCra` checks a page that does the same
+  check; only the real x.com shows X still uses that check.
 - **#504:** on a TestFlight build with the default-browser entitlement, Settings ▸ Set Cra as
   Default Browser opens Cra's page in iOS Settings with a "Default Browser App" row; picking Cra
   there makes a link tapped in Messages open in Cra. Settings ▸ Apps ▸ Default Apps ▸ Browser App
