@@ -40,7 +40,7 @@ typealias PermissionPopover = AppDialog
 
 // Unrelated shell services required to typecheck the complete production manager.
 // The tab store deliberately remains observable so stale callbacks can be asserted.
-struct TestTab { var url: String; var savedTitle = ""; var muted = false; var faviconKey: String?; var themeColor: String?; var activeTabBeforeCreationID: UUID?; var referrerID: UUID? }
+struct TestTab { var url: String; var savedTitle = ""; var muted = false; var faviconKey: String?; var themeColor: String?; var activeTabBeforeCreationID: UUID? }
 struct TestItem {
     let id: UUID
     var tab: TestTab?
@@ -146,11 +146,8 @@ enum LinkTabPlacement { typealias Slot = SidebarStore.LinkSlot }
         linkPanes.append(url)
         return createTab(url: url)
     }
-    func rootContainer(of id: UUID) -> TestRoot? { todayItems.contains(id) ? .today : nil }
-    /// The tabs the fake store says live in Today, for the link placement's root check.
-    var todayItems: Set<UUID> = []
+    func rootContainer(of: UUID) -> TestRoot? { nil }
     /// The slot below a link's source tab (#532); CraCore's LinkTabPlacementTests pin where it is.
-    /// Mirrors the real store's rule for a Today source: right below it, after the tabs it opened.
     struct LinkSlot { let parent: UUID; let index: Int }
     /// The slots asked for, in order, each answered with `linkSlot` (nil: where new tabs go).
     var linkSlotRequests: [(source: UUID, afterEarlierLinks: Bool)] = []
@@ -159,20 +156,9 @@ enum LinkTabPlacement { typealias Slot = SidebarStore.LinkSlot }
     func linkGroupSlot(for source: UUID) -> LinkSlot? { nil }
     func linkOpenedUngrouped(_ tab: UUID, from source: UUID) {}
 
-    /// Mirrors the real store's rule for a Today source: right below it, after the tabs it opened.
-    /// A test's `linkSlot` wins when set; without one the real rule answers, so a Today source's
-    /// tab lands below it as the sidebar would put it.
     func linkTabSlot(below source: UUID, afterEarlierLinks: Bool) -> LinkSlot? {
         linkSlotRequests.append((source, afterEarlierLinks))
-        if let linkSlot { return linkSlot }
-        guard let it = items[source], it.isTab, let parentID = it.parentID,
-              let parent = items[parentID], let at = parent.children.firstIndex(of: source),
-              todayItems.contains(source) else { return nil }
-        var index = at + 1
-        if afterEarlierLinks {
-            while index < parent.children.count, items[parent.children[index]]?.tab?.referrerID == source { index += 1 }
-        }
-        return LinkSlot(parent: parentID, index: index)
+        return linkSlot
     }
     /// The Tidy Tabs group slot (LinkTabPlacement.inTabGroup): the sources asked for, in order, each answered
     /// with `tabGroupSlot` (nil: the source isn't in a group).
@@ -239,27 +225,15 @@ enum LinkTabPlacement { typealias Slot = SidebarStore.LinkSlot }
         let sid = space ?? focusedSpace
         spaces.insert(sid)
         let previous = selectedTabPerSpace[sid]
-        var tab = TestTab(url: url, activeTabBeforeCreationID: previous)
-        tab.referrerID = referrer
-        let item = TestItem(id: UUID(), tab: tab, parentID: parent)
+        let item = TestItem(id: UUID(), tab: TestTab(url: url, activeTabBeforeCreationID: previous))
         items[item.id] = item
         createdAt[item.id] = (parent, index)
         itemSpaces[item.id] = sid
-        if let parent, var p = items[parent] {
-            p.children.insert(item.id, at: min(max(0, index ?? p.children.count), p.children.count))
-            items[parent] = p
-        }
         if select {
             focusedSpace = sid
             selectedTabPerSpace[sid] = item.id
         }
         return item
-    }
-    /// The real store's rule, so a link's tab in the fake lands where the sidebar would put it.
-    func linkTabPlacement(from source: UUID?) -> (parent: UUID?, index: Int?) {
-        guard let source, let it = items[source], let parent = it.parentID,
-              case .today? = rootContainer(of: source) else { return (nil, nil) }
-        return (parent, (items[parent]?.children.firstIndex(of: source) ?? -1) + 1)
     }
 }
 typealias AppSettings = SidebarStore.Settings

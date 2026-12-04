@@ -2,9 +2,10 @@
 
 > 本文档描述 Physton fork（origin: `https://github.com/Physton/cra.git`）相对上游（upstream: `https://github.com/VictorKildahl/cra.git`）的**全部本地修改与维护方法**。
 >
-> - 基线：`upstream/main`（`d1d90693`）；本地 `main` 是其上的 4 个线性提交
-> - 同步方式：`git fetch upstream && git rebase upstream/main`，不要 merge
-> - 同步后 `git diff upstream/main HEAD --stat` 应只出现 **19 个文件**：18 个代码/测试 + 本文件
+> - 基线：`upstream/main`（`777c6491`）；本地 `main` 通过 merge 同步上游（最近一次合并提交 `87976e09`，2026-12-04）
+> - 同步方式：`git fetch upstream && git merge upstream/main`（历史含 merge 提交）
+> - 同步后 `git diff upstream/main HEAD --stat` 应只出现 **14 个文件**：13 个代码/测试 + 本文件
+> - 链接标签落位已由上游实现（#1106 前景弹窗跟到来源下方、#532 后台弹窗跟随设置），本地不再保留差异；不要把它加回来
 > - 本文件是本地唯一的差异文档：不要修改 `CLAUDE.md`、`docs/*.md` 等上游文档，也不要在其中追加本地说明
 
 ## 1. 本地修改概览
@@ -12,7 +13,6 @@
 | 修改 | 文件数 | 说明 |
 |---|---|---|
 | 侧边栏双窗格 | 7 | Pinned 与 Today 两个独立滚动窗格，中间是可拖动的固定分隔带 |
-| 链接标签落位 | 5 | `target=_blank` / `window.open` 的标签跟到 Today 来源标签下方 |
 | 多窗口全屏恢复 | 5 | 多块屏上的全屏窗口逐个串行恢复，并回到各自屏幕 |
 | 测试兼容 | 1 | `ExtensionIconsTests` 使用本地循环实现，而非上游参数化写法 |
 | 本文档 | 1 | 记录以上修改、不变量、冲突解法与验证方法 |
@@ -72,7 +72,7 @@ SpaceColumnView
 14. **拖动后的高度必须经过预算**：`place()` 读取 `draggedPinnedHeight`（或 `store.prefs.pinnedPaneHeight`）交给 `SidebarPaneBudget(pinnedOverride:)`，绝不自己设置 frame 高度。Today 有标签时 override 被 clamp 到可用空间减一个 `CraMetrics.rowHeight`，保证 Today 不消失。分隔带只在松手时（`commitDividerDrag`）写 `pinnedPaneHeight`，一次拖动只写一次 `windows.json`；双击调用 `resetDividerSplit` 并清掉两处副本。无 override 时回到内容自适应分配。
 15. **窗格靠分隔带的一侧不画发丝线**：Arc 的滚动边缘发丝线仍按窗格保留，但 pinned 的底边与 Today 的顶边是内部边缘：`updateHairlines()` 对 `.pinned` 强制 `bottom = false`、`.today` 强制 `top = false`。否则滚动中的窗格会在分隔带线旁再画一条，出现两三条分隔线。pinned 的顶边与 Today 的底边保留（面向 header 与侧边栏底部）。
 
-### 2.5 同步冲突解法（rebase playbook）
+### 2.5 同步冲突解法（playbook）
 
 上游把 `SpaceListView` 当单一列表编辑。以 upstream 为行渲染、hover、拖拽、autoscroll 与 Arc 度量的事实来源，在外层重新套上 scope 拆分。
 
@@ -116,7 +116,7 @@ SpaceColumnView
 
 ### 2.6 同步后验证（侧边栏）
 
-运行第 6 节的命令后，走一遍人工矩阵（功能是视觉的，测试不覆盖滚动视图）：
+运行第 5 节的命令后，走一遍人工矩阵（功能是视觉的，测试不覆盖滚动视图）：
 
 - 1 个、14 个、0 个 pinned；0、1、25 个 Today 标签。
 - 在 pinned 窗格滚轮/触控板：只有 pinned 移动；到边缘停住（无链式滚动、无回弹）。
@@ -152,22 +152,7 @@ SpaceColumnView
 
 若某步失败，先与引入该功能的提交对比，再改设计。
 
-## 3. 链接标签落位（target=_blank / window.open）
-
-Chromium 的 `target=_blank`/`window.open` 走 `OnBeforePopup` → `BrowserManager.popupHostForURL`。上游只调 `createTab` 不传位置，导致标签落在 Today 最上方；Arc 的行为是跟到被点击的 Today 标签下方（固定标签或无来源时才用默认位置）。本地把落位规则抽成 `SidebarStore.linkTabPlacement(from:)`，`openLinkTab` 与 `popupHostForURL` 共用。
-
-| 文件 | 差异 |
-|---|---|
-| `Sources/Cra/Services/SidebarStore.swift` | **新增** `linkTabPlacement(from:)`：来源标签在 Today（含 Today 里的文件夹，`rootContainer == .today`）时返回 `(parent, 来源下标 + 1)`，否则 `(nil, nil)` 交给 `createTab` 的默认位置（`newTabsAtTop`） |
-| `Sources/Cra/Services/BrowserManager.swift` | `openLinkTab` 与 `popupHostForURL` 都改为先取 `store.linkTabPlacement(from: source)` 再传给 `createTab`。**`popupHostForURL` 的 `parent/index` 是最初的 bug 点：上游不传，target=_blank 必须在这里跟到来源下方** |
-| `Tests/BrowserManagerLifecycleTests.swift`、`Tests/BrowserManagerSupport/AppServices.swift` | 契约测试 `linkTabBelowSourceCase`：fake store 记录 `parent/index` 并按序插入，验证弹窗标签落在 Today 来源下方；fake 新增 `todayItems` 与 `linkTabPlacement` |
-| `Tests/StoreTests.swift` | `linkTabPlacement` 表测试：Today 标签、Today 文件夹内标签、固定标签、无来源四种情况 |
-
-**同步冲突解法**：先接受 upstream 的 `openLinkTab`/`popupHostForURL`，再把两处 `createTab` 的 `parent:`/`index:` 恢复为 `place.parent`/`place.index`；`SidebarStore.linkTabPlacement` 保留。若上游自己也修了同类问题，按其实现与本地方向一致处理即可，确保两条路径一致。
-
-**同步后手动核对（Link tabs）**：在 Today 标签（以及 Today 文件夹内的标签）打开的 Chromium 页面点击 `target=_blank` 链接，新标签应紧跟在来源标签下方，而不是落到 Today 顶部；WebKit 页面行为一致；从固定标签打开时仍落到 Today 顶部。
-
-## 4. 多窗口全屏恢复
+## 3. 多窗口全屏恢复
 
 macOS 在一个窗口的全屏过渡进行中会拒绝另一个窗口的 `toggleFullScreen`（`windowDidFailToEnterFullScreen`）。上游在启动时同一轮循环里恢复全部全屏窗口，只有第一个成功，其余窗口留在普通桌面并叠在全屏窗口上；同时全屏时 `saveFrameNow` 直接 return，从不读取 `window.screen`，Mission Control 把全屏 Space 拖到另一显示器后 `windows.json` 仍保留旧屏幕的窗口化 frame，重启时第二个窗口回不到自己的屏幕。
 
@@ -184,37 +169,37 @@ macOS 在一个窗口的全屏过渡进行中会拒绝另一个窗口的 `toggle
 
 **同步后手动核对（双屏全屏）**：在两块屏的 Mac 上，每块屏放一个全屏 Cra 窗口，退出重开：两个都回到全屏且各在自己屏幕，不是一个窗口化后叠在另一个上面。在 Mission Control 把一个全屏 Space 拖到另一块屏后退出，下次它应在被拖到的屏幕全屏打开。`fullscreen-two-windows` 场景只有单屏，只能验证两个窗口都进全屏。
 
-## 5. 测试兼容（ExtensionIconsTests）
+## 4. 测试兼容（ExtensionIconsTests）
 
 `Packages/CraCore/Tests/CraCoreTests/ExtensionIconsTests.swift` 使用本地循环实现：上游用参数化 `@Test(arguments:)`，本地改为 `for (icons, files) in cases` 逐项 `#expect`。同步时保留本地实现，不要恢复上游写法。
 
-## 6. 同步流程与验证
+## 5. 同步流程与验证
 
 ```bash
-# 同步上游（线性历史，不要 merge）
-git fetch upstream && git rebase upstream/main
+# 同步上游（历史含 merge 提交）
+git fetch upstream && git merge upstream/main --no-edit
 
-# 差异面：应只出现本文件列出的 19 个文件
+# 差异面：应只出现本文件列出的 14 个文件
 git diff upstream/main HEAD --stat
 
 # 核心逻辑与侧边栏预算
 swift test --package-path Packages/CraCore
 scripts/lint.py
 
-# 多窗口全屏恢复：真实屏幕下跑（CI 单屏只验证两个窗口都进全屏；双屏人工项见第 4 节）
+# 多窗口全屏恢复：真实屏幕下跑（CI 单屏只验证两个窗口都进全屏；双屏人工项见第 3 节）
 CRA_SCENARIO_SCREEN=1 scripts/scenario.sh fullscreen-two-windows
 
-# 构建（见第 7 节签名说明）
+# 构建（见第 6 节签名说明）
 CRA_SIGN_IDENTITY="Apple Development: physton@163.com (7XSZ62JM7Y)" scripts/build.sh
 ```
 
-同步纪律：本地 commit 只包含本文档列出的文件与行为，不混入上游内容、格式化或无关重构。rebase 后差异清单必须仍是这 19 个文件；改写已推送历史时用 `git push --force-with-lease`，不要用裸 `--force`。
+同步纪律：本地 commit 只包含本文档列出的文件与行为，不混入上游内容、格式化或无关重构。同步后差异清单必须仍是这 14 个文件；改写已推送历史时用 `git push --force-with-lease`，不要用裸 `--force`。
 
-## 7. 本地构建与签名
+## 6. 本地构建与签名
 
 `scripts/build.sh` 默认 ad-hoc 签名，每次构建 cdhash 都变，macOS 会把它当成新 App：TCC（摄像头/麦克风/蓝牙/屏幕录制）、登录钥匙串里的 Chrome Safe Storage、登录项会反复失效或弹窗。用固定的个人 Apple 证书签名可让身份稳定；**不改 `build.sh`**（它本来就支持 `CRA_SIGN_IDENTITY`），保持上游文件零差异。
 
-### 7.1 使用的证书
+### 6.1 使用的证书
 
 | 项 | 值 |
 |---|---|
@@ -227,7 +212,7 @@ CRA_SIGN_IDENTITY="Apple Development: physton@163.com (7XSZ62JM7Y)" scripts/buil
 
 该证书是 Apple Development（开发）证书，只用于本机，不能分发或公证。
 
-### 7.2 构建命令
+### 6.2 构建命令
 
 ```bash
 CRA_SIGN_IDENTITY="Apple Development: physton@163.com (7XSZ62JM7Y)" scripts/build.sh
@@ -237,7 +222,7 @@ CRA_SIGN_IDENTITY="Apple Development: physton@163.com (7XSZ62JM7Y)" scripts/buil
 - `scripts/dev.sh` 仍硬编码 ad-hoc；如需 dev 构建也用该证书，要单独改 dev.sh（会产生本地差异，默认不做）。
 - 非 ad-hoc 分支会使用 `--options runtime --timestamp` + `resources/Cra.entitlements`，并在末尾校验所有 Mach-O 的 TeamIdentifier 与 Timestamp。该证书已实测通过（`TeamIdentifier=6SGP99KNR4`，Timestamp 正常，`codesign --verify --strict` 通过）。
 
-### 7.3 验证
+### 6.3 验证
 
 ```bash
 security find-identity -v -p codesigning | grep "Apple Development: physton@163.com"
@@ -248,7 +233,7 @@ codesign -dv --verbose=2 build/Cra.app 2>&1 | grep -E "Authority|TeamIdentifier|
 defaults read com.apple.dt.Xcode IDEProvisioningTeamByIdentifier
 ```
 
-### 7.4 首次运行与已知限制
+### 6.4 首次运行与已知限制
 
 - 第一次用新身份启动会重新弹一次钥匙串与 TCC 授权；钥匙串选「始终允许」，保留旧 Chrome Safe Storage 密钥与已保存密码。之后重建不再反复询问。
 - 构建后替换 `/Applications/Cra.app`，保持路径一致。
