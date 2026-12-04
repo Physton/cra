@@ -4,10 +4,12 @@ shadow DOM, any key and mouse button, dialogs and the console. Uses a temporary 
 two localhost servers (two sites), and keeps Cra behind other apps (CRA_TEST_BACKGROUND)."""
 import argparse
 import base64
+import ctypes
 import http.server
 import json
 import os
 from pathlib import Path
+import sys
 import plistlib
 import shutil
 import socket
@@ -27,6 +29,32 @@ folder = Path(tempfile.mkdtemp(prefix="cra-mcp-agent-", dir="/tmp"))
 profile = folder / "data"
 profile.mkdir()
 (profile / "settings.json").write_text(json.dumps({"hasSeenImportPrompt": True, "toolbarDefaultMigrated": True}))
+def current_launcher():
+    buf = ctypes.create_string_buffer(4096)
+    libproc = ctypes.CDLL("/usr/lib/libSystem.B.dylib")
+    if libproc.proc_pidpath(os.getpid(), buf, len(buf)) > 0:
+        path = buf.value.decode("utf-8", "replace")
+    else:
+        path = os.path.realpath(sys.executable)
+    cs = subprocess.run(["codesign", "-dv", path], capture_output=True, text=True).stderr
+    team = None
+    for line in cs.splitlines():
+        if line.startswith("TeamIdentifier=") and "not set" not in line:
+            team = line.split("=", 1)[1].strip()
+            break
+    return path, (f"team:{team}" if team else f"path:{path}")
+
+launcher_path, launcher_signer = current_launcher()
+mcp_json = profile / "mcp.json"
+mcp_json.write_text(json.dumps({
+    "agents": [{
+        "id": f"preapproved-agent|{launcher_signer}",
+        "name": "preapproved-agent",
+        "via": "",
+        "allowed": True,
+        "decided": "2026-11-21T14:56:36Z",
+    }]
+}))
 commands = folder / "commands"
 commands.touch()
 socket_path = profile / "mcp.sock"
@@ -143,8 +171,24 @@ def window_titles():
               "for w in l where (w[kCGWindowOwnerPID as String] as? Int32) == " + str(process.pid) + " { print(w[kCGWindowName as String] as? String ?? \"\") }")
     return subprocess.run(["swift", "-e", script], capture_output=True, text=True).stdout
 
+def saved_agent(name):
+    if not mcp_json.is_file():
+        return None
+    try:
+        entries = json.loads(mcp_json.read_text()).get("agents", [])
+    except json.JSONDecodeError:
+        return None
+    return next((a for a in entries if a.get("name") == name), None)
+
 try:
     eventually(listening, timeout=30)
+    preapproved = Client("preapproved-agent")
+    check("a legacy entry without metadata connects and backfills path",
+          not preapproved.tool("tabs_list")["result"]["isError"]
+          and eventually(lambda: (saved_agent("preapproved-agent") or {}).get("path") == launcher_path)
+          and (saved_agent("preapproved-agent") or {}).get("signingID") != "-")
+    preapproved.close()
+
     client = Client()
     # A new agent gets nothing until the user allows it; Cra asks once and remembers.
     asked = client.tool("tabs_list")
@@ -152,6 +196,9 @@ try:
     check("Cra asks the user", eventually(lambda: "Let \u201ccra-agent\u201d use Cra?" in window_titles(), timeout=20))
     command("cra://debug?mcpAnswer=allow")
     eventually(lambda: not client.tool("tabs_list")["result"]["isError"])
+    check("approving an agent persists launcher path without '-' signingID",
+          eventually(lambda: (saved_agent("cra-agent") or {}).get("path") == launcher_path)
+          and (saved_agent("cra-agent") or {}).get("signingID") != "-")
     client.close()
     client = Client()
     check("an allowed agent is remembered", not client.tool("tabs_list")["result"]["isError"])
@@ -161,9 +208,26 @@ try:
     eventually(lambda: "other-agent" in window_titles(), timeout=20)
     command("cra://debug?mcpAnswer=deny")
     check("refusing an agent closes its connection", eventually(lambda: stranger.proc.poll() is not None))
+    check("refusing an agent persists launcher path",
+          eventually(lambda: (saved_agent("other-agent") or {}).get("path") == launcher_path))
     stranger = Client("other-agent")
     check("a refused agent is refused again", "didn't allow other-agent" in failure(stranger.tool("tabs_list")))
     stranger.close()
+    command("cra://debug?mcpApprovesAgents=on")
+    eventually(lambda: mcp_json.is_file() and json.loads(mcp_json.read_text()).get("approvesAgents") is True)
+    auto = Client("auto-agent")
+    check("auto-approval allows an unknown agent without asking", not auto.tool("tabs_list")["result"]["isError"])
+    saved_names = [a["name"] for a in json.loads(mcp_json.read_text()).get("agents", [])]
+    check("auto-approval does not save an approval for the agent", "auto-agent" not in saved_names, saved_names)
+    refused = Client("other-agent")
+    check("auto-approval still blocks an explicitly refused agent", "didn't allow other-agent" in failure(refused.tool("tabs_list")))
+    refused.close()
+    command("cra://debug?mcpApprovesAgents=off")
+    eventually(lambda: json.loads(mcp_json.read_text()).get("approvesAgents") is False)
+    check("turning auto-approval off asks an unsaved agent again", "asking the user to allow auto-agent" in failure(auto.tool("tabs_list")))
+    eventually(lambda: "auto-agent" in window_titles(), timeout=20)
+    command("cra://debug?mcpAnswer=deny")
+    check("dismissing the re-prompted agent closes its connection", eventually(lambda: auto.proc.poll() is not None))
 
     advertised = client.call("tools/list")["result"]["tools"]
     check("33 tools advertised (history off)", len(advertised) == 33, [tool["name"] for tool in advertised])
@@ -522,7 +586,11 @@ try:
     check("the pill's words change at most once per 0.7 s", len(shows) >= 2 and all(b - a >= 0.68 for a, b in zip(shows, shows[1:])), shows[:20])
     check("quick steps fold into fewer changes of the pill", len(shows) < len(steps), [len(shows), len(steps)])
     # Discussion #579: in a tab nobody is looking at, the pill is only the agent's face (earlier
-    # steps in a shown tab had the whole pill, so a step out of sight shrinks it).
+    # steps in a shown tab had the whole pill, so a step out of sight shrinks it). The copy may be on screen by now
+    # (activate=true above brings it forward), and an agent's tab the user watches keeps the whole pill (#1161), so
+    # nobody watches here.
+    command("cra://debug?mcpWatched=never")
+    time.sleep(.5)
     out_of_sight = value(client.tool("tab_open", url=url + "/agent.html?out-of-sight"))["tabId"]
     value(client.tool("page_click", tabId=out_of_sight, selector="#bottom"))
     looks = [l for l in (folder / "browser.log").read_text(errors="replace").splitlines() if "mcp pill look:" in l]
@@ -552,7 +620,8 @@ try:
     pill_log = lambda: (folder / "browser.log").read_text(errors="replace")
     check("the tab the user looks at gets the whole pill", "mcp pill look: full" in pill_log())
     # A step in a tab out of sight: back to the face; a click on the face opens the whole pill.
-    command("cra://debug?mcpWatched=off")
+    command("cra://debug?mcpWatched=never")
+    time.sleep(.5)
     faces = pill_log().count("mcp pill look: face")
     out_of_sight = value(client.tool("tab_open", url=url + "/agent.html?out-of-sight-again"))["tabId"]
     value(client.tool("page_click", tabId=out_of_sight, selector="#bottom"))
@@ -561,6 +630,7 @@ try:
     command("cra://debug?mcpPill=open")
     check("a click on the face opens the whole pill",
           eventually(lambda: "mcp pill: opened from the face" in pill_log() and pill_log().count("mcp pill look: full") > fulls))
+    command("cra://debug?mcpWatched=off")
     # The ×: the pill stays away while this agent works on, and ⌘. still takes over.
     command("cra://debug?mcpPill=close")
     check("the × puts the pill away", eventually(lambda: "mcp pill: closed until the session ends" in pill_log()))
@@ -578,6 +648,10 @@ try:
     again = Client()
     check("the stopped agent can connect again", isinstance(value(again.tool("tabs_list")), list))
     again.close(); bystander.close()
+    command("cra://debug?mcpApprovesAgents=on")
+    command("cra://debug?quit=1")
+    check("Cra quits cleanly after saving MCP settings", process.wait(timeout=20) == 0)
+    check("pending MCP settings flush before exit", json.loads(mcp_json.read_text()).get("approvesAgents") is True)
     print("ALL " + str(len(checks)) + " CHECKS PASSED", flush=True)
 finally:
     if process.poll() is None:

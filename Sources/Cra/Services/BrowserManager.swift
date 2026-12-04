@@ -1938,6 +1938,9 @@ final class BrowserManager: NSObject, @preconcurrency CraBrowserDelegate, WebKit
             Perf.end(.tabWake, id.uuidString)
         }
         if !loading {
+            // Restoring a document from the back-forward cache can end loading
+            // without another main-frame DidFinishLoad.
+            browser.mainDocumentFinished()
             runtimes[id]?.progress = 0
             // A new tab's grace for client-side redirects starts when its first web page has loaded.
             if browser.currentURL.hasPrefix("http") { redirectStates[id]?.noteLoadFinished(at: clock.now) }
@@ -1982,7 +1985,10 @@ final class BrowserManager: NSObject, @preconcurrency CraBrowserDelegate, WebKit
         if committed { AppLinkPrompt.pageLoaded(browser) }
         guard let id = tabID(of: browser) else { return }
         // Another page starts (not the page's own address moving): its titles wait for its own visit.
-        if !committed { runtimes[id]?.historyTitle.leaves() }
+        if !committed {
+            browser.mainDocumentStarted()
+            runtimes[id]?.historyTitle.leaves()
+        }
         // Start-up phases: firstPageShown, then the page's navigation committed, then loaded.
         if committed, id == visibleTabID { Perf.phase("firstPageCommitted") }
         if committed {
@@ -2184,6 +2190,9 @@ final class BrowserManager: NSObject, @preconcurrency CraBrowserDelegate, WebKit
     func browser(_ browser: CraBrowser, didFinishLoadingURL url: String, title: String, statusCode: Int) {
         // CEF ends the load of the page a discard just closed: nothing loaded, and nothing was visited (#214).
         guard let id = tabID(of: browser), runtimes[id]?.discarded != true else { return }
+        let wasShowingLoad = browser.showsPageLoading
+        browser.mainDocumentFinished()
+        if wasShowingLoad != browser.showsPageLoading { delegate?.browserManagerDidUpdate(id) }
         log(id, "loaded \(site(url, id, browser)) (HTTP \(statusCode))")
         runtimes[id]?.historyTitle.finished(at: clock.now, visit: url)
         if statusCode != 0 { runtimes[id]?.extensionPageRetries = 0 }
@@ -2542,25 +2551,27 @@ final class BrowserManager: NSObject, @preconcurrency CraBrowserDelegate, WebKit
             if background { delegate?.browserManagerOpenedInBackground(tab.id) } else { show(tab.id, focus: true) }
             return host
         }
-        // A target=_blank link and window.open are tabs like any other: from a Today tab the
-        // popup's tab goes right below it, not at the top of Today. A ⌘-click or middle click with
-        // "Open background tabs below the current tab" on goes after the tabs `source` opened
-        // before (#532). Grouped with the tab it came from first, with Settings ▸ Links ▸
-        // "Group links you ⌘-click" on (LinkGroupFolder). From a tab in a Tidy Tabs group, where
-        // new tabs go is inside that group (LinkTabPlacement.inTabGroup).
-        let grouped = background && !standalone ? source.flatMap { store.linkGroupSlot(for: $0) } : nil
-        let place: (parent: UUID?, index: Int?)?
-        if let grouped {
-            place = (grouped.parent, grouped.index)
-        } else if background && store.settings.backgroundTabsBelowCurrent, let source {
-            place = store.linkTabSlot(below: source, afterEarlierLinks: true).map { ($0.parent, $0.index) }
-        } else if let source {
-            place = (standalone ? nil : store.linkTabGroupSlot(for: source)).map { ($0.parent, $0.index) }
-                ?? store.linkTabPlacement(from: source)
-        } else {
-            place = nil
+        // A tab in front of the page goes right below `source`, as Arc puts a link's tab (#1106). A ⌘-click or middle
+        // click goes where new tabs go, or with "Open background tabs below the current tab" on right below `source`,
+        // after the tabs it opened before (#532), grouped with the tab it came from first with Settings ▸ Links ▸
+        // "Group links you ⌘-click" on (LinkGroupFolder). From a tab in a Tidy Tabs group, where new tabs go is inside
+        // that group (LinkTabPlacement.inTabGroup). The order is CraCore's (LinkTabPlacement.popupSlots).
+        // Each kind is asked once, in order, until one gives a slot (asking can note a link for its ⌘-click group).
+        var grouped: LinkTabPlacement.Slot?
+        var slot: LinkTabPlacement.Slot?
+        if let source {
+            for kind in LinkTabPlacement.popupSlots(background: background, backgroundTabsBelowCurrent: store.settings.backgroundTabsBelowCurrent,
+                                                    standalone: standalone) where slot == nil {
+                switch kind {
+                case .linkGroup:
+                    grouped = store.linkGroupSlot(for: source)
+                    slot = grouped
+                case .belowSource(let afterEarlierLinks): slot = store.linkTabSlot(below: source, afterEarlierLinks: afterEarlierLinks)
+                case .sourcesTabGroup: slot = store.linkTabGroupSlot(for: source)
+                }
+            }
         }
-        let tab = store.createTab(url: url, in: sourceSpace, select: !background, parent: place?.parent, index: place?.index,
+        let tab = store.createTab(url: url, in: sourceSpace, select: !background, parent: slot?.parent, index: slot?.index,
                                   window: windowID, referrer: source)
         if background, !standalone, grouped == nil, let source { store.linkOpenedUngrouped(tab.id, from: source) }
         if !standalone {
@@ -3099,11 +3110,16 @@ final class BrowserManager: NSObject, @preconcurrency CraBrowserDelegate, WebKit
     func browserDidClose(_ browser: CraBrowser) {
         closingBrowsers[ObjectIdentifier(browser)] = nil
         guard let id = tabID(of: browser) else { return }
-        _ = release(id)
+        let released = release(id) != nil
         delegate?.browserManagerDidUpdate(id)
         delegate?.browserManagerPageWindowsChanged(focus: false)
-        // Its tab was being closed and the page let it (#944): whoever asked closes the tab.
-        if let ask = closeQuestions.removeValue(forKey: id) { ask.pageClosed(); return }
+        // Its tab was being closed and the page let it (#944): whoever asked closes the tab. The page went here, not in
+        // `unload` (which finds nothing left to release), so its line is said here: rename-waking-tab (#424) waits for it.
+        if let ask = closeQuestions.removeValue(forKey: id) {
+            if released { log(id, "closes its page") }
+            ask.pageClosed()
+            return
+        }
         // window.close() (a sign-in or payment popup finishing): the tab goes, like Chrome.
         if browser.closedByPage { log(id, "closed by its page"); delegate?.browserManagerPageClosedTab(id) }
     }
