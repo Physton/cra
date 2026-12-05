@@ -70,8 +70,39 @@ struct FloatingPanelFullScreenRoleTests {
         #expect(TrafficLightLayout.floatingPanelRole(windowFullScreen: true) == .auxiliary)
     }
 
+    /// The report (0.1.63, macOS 27): Cra reopened in full screen, the pointer touched the left edge and the hidden
+    /// sidebar came out, and the screen slid to the desktop: an empty desktop with Cra still in the menu bar, and the
+    /// sidebar blurring the desktop instead of the page. A full-screen-capable panel can't share a full-screen window's
+    /// Space, so macOS took the screen to the panel. Over a full-screen window it rides along, on that window's Space.
+    @Test(.bug("https://github.com/VictorKildahl/cra/issues/1177"))
+    func theSidebarOutOverAFullScreenWindowStaysOnItsSpace() {
+        let role = TrafficLightLayout.floatingPanelRole(windowFullScreen: true)
+        #expect(role == .auxiliary)
+        #expect(role != .primary)
+    }
+
     /// In a window it stays full-screen capable, which gives its green button the arrows (#1107).
     @Test func inAWindowItKeepsTheFullScreenArrows() {
         #expect(TrafficLightLayout.floatingPanelRole(windowFullScreen: false) == .primary)
+    }
+}
+
+/// The window's own traffic lights once full screen has ended with the sidebar hidden (GitHub #1177).
+struct WindowButtonsAfterFullScreenTests {
+    /// The report, on 0.1.64: out of full screen with the sidebar hidden, the lights stayed in the window over the
+    /// toolbar's buttons. They were hidden as the exit started (#1175) and AppKit, putting the title bar back into the
+    /// window, showed them again; nothing changed for Cra then, so it never hid them again. The end of a way into or
+    /// out of full screen sets them again.
+    @Test(.bug("https://github.com/VictorKildahl/cra/issues/1177"))
+    func theEndOfFullScreenSetsThemAgain() {
+        #expect(TrafficLightLayout.setsWindowButtons(hidden: true, applied: true, fullScreenChanged: true))
+    }
+
+    /// Otherwise only a change sets them, so the sidebar's slide animates them once.
+    @Test func otherwiseOnlyAChangeSetsThem() {
+        #expect(!TrafficLightLayout.setsWindowButtons(hidden: true, applied: true, fullScreenChanged: false))
+        #expect(!TrafficLightLayout.setsWindowButtons(hidden: false, applied: false, fullScreenChanged: false))
+        #expect(TrafficLightLayout.setsWindowButtons(hidden: true, applied: false, fullScreenChanged: false))
+        #expect(TrafficLightLayout.setsWindowButtons(hidden: false, applied: true, fullScreenChanged: false))
     }
 }

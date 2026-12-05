@@ -350,6 +350,11 @@ final class SidebarGlyphButton: NSView {
 
     /// cra://debug?glyphs=: the symbol it shows and its tip, as `symbol "tip"`.
     var debugReadout: String { "\(shownSymbol ?? "none") \"\(tip?.text ?? "")\"" }
+    /// cra://debug?groupHeaders=: the symbol it shows, with the stroked close mark as "xmark" or "minus".
+    var debugSymbol: String {
+        if let mark, !mark.isHidden { return markMinus ? "minus" : "xmark" }
+        return shownSymbol ?? "none"
+    }
 
     func setHelp(_ help: String) {
         if let tip { (tip.text, tip.keys) = ArcTooltipLabel.split(help) } else if !help.isEmpty { tip = ArcTooltipAnchorView.attach(to: self, help: help) }
@@ -465,7 +470,9 @@ final class SidebarGlyphButton: NSView {
 /// FaviconView for AppKit rows: the cached favicon, one-colour glyphs flipped to suit the fill,
 /// a globe while there is none.
 final class SidebarFaviconView: NSImageView {
-    private var shown: (NSImage?, Bool, Bool)?
+    private var shown: (NSImage?, Bool, Bool, Double)?
+    /// The opacity `show` last drew the icon at (UnloadedTabFade).
+    var shownOpacity: Double { shown?.3 ?? 1 }
 
     init(size: CGFloat = CraMetrics.favicon) {
         super.init(frame: NSRect(x: 0, y: 0, width: size, height: size))
@@ -479,9 +486,11 @@ final class SidebarFaviconView: NSImageView {
     override var mouseDownCanMoveWindow: Bool { false }
     override func hitTest(_ point: NSPoint) -> NSView? { nil }
 
-    func show(_ icon: NSImage?, flip: Bool, colors: SidebarColors) {
-        if let s = shown, s.0 === icon, s.1 == flip, s.2 == colors.isDark { return }
-        shown = (icon, flip, colors.isDark)
+    /// `opacity` below 1 draws the icon faded (UnloadedTabFade). It isn't the view's alpha, which a drag over the list sets
+    /// (DropDecor).
+    func show(_ icon: NSImage?, flip: Bool, colors: SidebarColors, opacity: Double = 1) {
+        if let s = shown, s.0 === icon, s.1 == flip, s.2 == colors.isDark, s.3 == opacity { return }
+        shown = (icon, flip, colors.isDark, opacity)
         let size = frame.width
         if let icon {
             imageScaling = .scaleProportionallyUpOrDown
@@ -489,9 +498,9 @@ final class SidebarFaviconView: NSImageView {
                 let t = icon.copy() as! NSImage
                 t.isTemplate = true
                 image = t
-                contentTintColor = colors.monoGlyph
+                contentTintColor = colors.monoGlyph.multipliedAlpha(opacity)
             } else {
-                image = icon
+                image = opacity < 1 ? Self.faded(icon, opacity) : icon
                 contentTintColor = nil
             }
             layer?.cornerRadius = size * 0.22
@@ -499,8 +508,15 @@ final class SidebarFaviconView: NSImageView {
         } else {
             imageScaling = .scaleNone
             image = SidebarSymbols.image("globe", size: size * 0.8)
-            contentTintColor = colors.textTertiary
+            contentTintColor = colors.textTertiary.multipliedAlpha(opacity)
             layer?.masksToBounds = false
+        }
+    }
+
+    private static func faded(_ icon: NSImage, _ opacity: Double) -> NSImage {
+        NSImage(size: icon.size, flipped: false) { rect in
+            icon.draw(in: rect, from: .zero, operation: .sourceOver, fraction: opacity)
+            return true
         }
     }
 
@@ -683,10 +699,15 @@ class SidebarRowView: NSView {
         wantsLayer = true
         layer?.cornerRadius = CraMetrics.rowCorner
         layer?.cornerCurve = .continuous
+        // The open row's shadow spills past the row (#831): clipped, it showed only in the 2 pt between the row's edge
+        // and its fill, cut flat, and the row read as inset. What the row draws inside rounds its own corners.
+        clipsToBounds = false
         fillLayer.cornerRadius = CraMetrics.rowCorner
         fillLayer.cornerCurve = .continuous
         // Changes show at once, as the view's own layer background did.
-        fillLayer.actions = ["backgroundColor": NSNull(), "position": NSNull(), "bounds": NSNull()]
+        fillLayer.actions = ["backgroundColor": NSNull(), "position": NSNull(), "bounds": NSNull(),
+                             "shadowOpacity": NSNull(), "shadowPath": NSNull(), "shadowOffset": NSNull(),
+                             "shadowColor": NSNull(), "shadowRadius": NSNull()]
         layer?.insertSublayer(fillLayer, at: 0)
     }
 
@@ -709,6 +730,16 @@ class SidebarRowView: NSView {
     func hoverChanged() { refreshBackground() }
     /// The row's resting fill (hover, selection).
     func baseFill() -> NSColor { .clear }
+    /// Dia's box around a closed group under the pointer (Open folders on cards, TabGroupCards.Header.boxOnHover): the
+    /// open group's card one row tall, in place of the fill, with the corners of a card `level` cards deep. Nil while
+    /// the row draws its fill.
+    func boxLevel() -> Int? { nil }
+    /// The fill layer is drawn as the box.
+    private var boxed = false
+    /// cra://debug?groupHeaders=: the box is drawn, read from the layer.
+    var drawsBox: Bool { fillLayer.borderWidth > 0 }
+    /// The closed group whose preview (FolderPreview) the pointer resting on this row opens; nil for every other row.
+    var previewFolderID: UUID? { nil }
     /// Pointer moved within a hovered row (split rows track which pane it is over).
     func hoverMoved(to point: NSPoint) {}
     /// The item a press at `point` drags; nil when the row can't be dragged.
@@ -726,7 +757,21 @@ class SidebarRowView: NSView {
     func refreshBackground() {
         var fill = baseFill()
         if decor.combine != nil { fill = .clear } else if decor.badge != nil, fill == .clear { fill = colors.selectedFill }
-        fillLayer.backgroundColor = fill.cgColor
+        let level = decor.combine == nil && decor.badge == nil ? boxLevel() : nil
+        if level != nil || boxed {
+            CATransaction.begin()
+            CATransaction.setDisableActions(true)
+            if let level {
+                SpaceListView.paintCard(fillLayer, dark: colors.isDark)
+                fillLayer.cornerRadius = SidebarFolderCards.cornerRadius(level: level)
+            } else {
+                fillLayer.borderWidth = 0
+                fillLayer.cornerRadius = CraMetrics.rowCorner
+            }
+            CATransaction.commit()
+            boxed = level != nil
+        }
+        if !boxed { fillLayer.backgroundColor = fill.cgColor }
     }
 
     /// Arc's bounce when a close button keeps the item (TabCellView, `deselect`): the row jumps to
@@ -749,24 +794,50 @@ class SidebarRowView: NSView {
         layer.add(spring, forKey: "bounce")
     }
 
-    /// The open row's soft shadow under its fill, on light themes only.
+    /// cra://debug?rowLook (#831): what the row draws now, read from its layers, "fill=<selected|hover|clear|box|other>
+    /// lifted=<0|1> panel=<floating|docked>".
+    var debugDrawnLook: String {
+        let drawn = fillLayer.backgroundColor
+        func same(_ c: NSColor) -> Bool { drawn.map { CFEqual($0, c.cgColor) } ?? (c.alphaComponent == 0) }
+        let f = boxed ? "box" : same(colors.selectedFill) ? "selected" : same(colors.hoverFill) ? "hover" : same(.clear) ? "clear" : "other"
+        let lifted = fillLayer.shadowOpacity > 0
+        return "fill=\(f) lifted=\(lifted ? 1 : 0) panel=\(window is FloatingSidebarPanel ? "floating" : "docked")"
+    }
+
+    /// cra://debug?rowShadow (#831): the shadow the row casts now, "opacity=<o> radius=<r> drop=<points below the row,
+    /// negative above>", or "none".
+    var debugShadow: String {
+        let l = fillLayer
+        guard l.shadowOpacity > 0, l.superlayer != nil else { return "none" }
+        let drop = l.contentsAreFlipped() ? l.shadowOffset.height : -l.shadowOffset.height
+        return String(format: "opacity=%.2f radius=%.1f drop=%.1f", l.shadowOpacity, l.shadowRadius, drop)
+    }
+
+    /// The open row's shadow under its fill, on light themes only: Arc's, tight and below the row, so the row reads
+    /// as lifted (CraCore SidebarRowShadow, #831). The fill casts it, not the view's own layer: AppKit owns that
+    /// layer's shadow and cleared it when the sidebar moved into the floating panel, so the open row there lay flat
+    /// among the others until a click.
     func setLifted(_ selected: Bool) {
         let lifted = selected && !colors.isDark && decor.combine == nil
-        layer?.shadowOpacity = lifted ? 0.06 : 0
+        fillLayer.shadowOpacity = lifted ? Float(SidebarRowShadow.layerOpacity) : 0
         if lifted {
-            layer?.shadowColor = NSColor.black.cgColor
-            layer?.shadowRadius = 3
-            layer?.shadowOffset = CGSize(width: 0, height: -1)
-            layer?.shadowPath = CGPath(roundedRect: fillRect, cornerWidth: CraMetrics.rowCorner, cornerHeight: CraMetrics.rowCorner, transform: nil)
+            fillLayer.shadowColor = NSColor.black.cgColor
+            fillLayer.shadowRadius = SidebarRowShadow.layerRadius
+            placeShadow()
         }
+    }
+
+    /// The shadow follows the fill's shape, and lies below it whichever way its layers are flipped.
+    private func placeShadow() {
+        let l = fillLayer
+        l.shadowPath = CGPath(roundedRect: l.bounds, cornerWidth: l.cornerRadius, cornerHeight: l.cornerRadius, transform: nil)
+        l.shadowOffset = CGSize(width: 0, height: SidebarRowShadow.layerOffsetHeight(contentsFlipped: l.contentsAreFlipped()))
     }
 
     override func layout() {
         super.layout()
         fillLayer.frame = fillRect
-        if layer?.shadowOpacity ?? 0 > 0 {
-            layer?.shadowPath = CGPath(roundedRect: fillRect, cornerWidth: CraMetrics.rowCorner, cornerHeight: CraMetrics.rowCorner, transform: nil)
-        }
+        if fillLayer.shadowOpacity > 0 { placeShadow() }
     }
 
     func applyDecor(_ d: DropDecor, animated: Bool) {
@@ -948,6 +1019,9 @@ struct TabRowModel: Equatable {
     var canShareInstead: Bool = false
     /// An MCP agent works in the tab: its face sits where the close button shows on hover.
     var agent: Bool = false
+    /// What else marks it while the agent works (Settings ▸ Agents ▸ Mark in the sidebar, Discussion #1123): a ring
+    /// round its icon or a tint over the row; `.none` with no agent.
+    var agentMark: MCPAgentPresence.SidebarMark = .none
     var audible: Bool
     var muted: Bool
     var unread: Bool
@@ -964,6 +1038,9 @@ struct TabRowModel: Equatable {
     var peekIcon: NSImage?
     /// Tidy Tab Titles just renamed it: the row plays Arc's rename once.
     var tidyRename: TidyTitlesService.Effect? = nil
+    /// The icon's and title's opacity: below 1 for a pinned tab with no live page while "Fade pinned tabs that aren’t
+    /// loaded" is on (UnloadedTabFade).
+    var fade: Double = 1
 }
 
 final class TabRowView: SidebarRowView, ArcTooltipTarget, NSTextFieldDelegate {
@@ -1036,7 +1113,7 @@ final class TabRowView: SidebarRowView, ArcTooltipTarget, NSTextFieldDelegate {
         refreshIcon()
         slash.color = (colors.isDark ? NSColor.white : .black).withAlphaComponent(0.3)
         titleLabel.stringValue = m.title
-        titleLabel.textColor = colors.textPrimary
+        titleLabel.textColor = colors.textPrimary.multipliedAlpha(m.fade)
         refreshSubtitle()
         setAccessibilityLabel(m.title)
         // The open tab's row reads as selected, as Arc's does (#1085).
@@ -1305,11 +1382,11 @@ final class TabRowView: SidebarRowView, ArcTooltipTarget, NSTextFieldDelegate {
     private func refreshIcon() {
         guard let m = model else { return }
         if overIcon && !separating {
-            favicon.show(m.homeIcon, flip: m.homeFlipIcon, colors: colors)
+            favicon.show(m.homeIcon, flip: m.homeFlipIcon, colors: colors, opacity: m.fade)
         } else if let icon = m.liveIcon {
             favicon.showPluginMark(icon, colors: colors)
         } else {
-            favicon.show(m.icon, flip: m.flipIcon, colors: colors)
+            favicon.show(m.icon, flip: m.flipIcon, colors: colors, opacity: m.fade)
         }
         slash.isHidden = !m.navigatedAway || overIcon || (isHovered && !m.highlighted)
     }
@@ -1383,6 +1460,9 @@ final class TabRowView: SidebarRowView, ArcTooltipTarget, NSTextFieldDelegate {
     }()
     private var showsCaptureDot = false
     /// `cra://debug?recordingDot`: the dot shows, and where it and the favicon are in the row.
+    /// `cra://debug?fadedRows`: the icon and the title are drawn faded (UnloadedTabFade).
+    var drawsFaded: Bool { favicon.shownOpacity < 1 && (titleLabel.textColor?.alphaComponent ?? 1) < colors.textPrimary.alphaComponent }
+
     var recordingDotReadout: String {
         guard showsCaptureDot else { return "dot=0 icon=\(Int(favicon.frame.minX))" }
         let pulsing = captureDot.layer?.animation(forKey: "pulse") != nil
@@ -1432,6 +1512,32 @@ final class TabRowView: SidebarRowView, ArcTooltipTarget, NSTextFieldDelegate {
         return shown.isEmpty ? "none" : shown.map { "\($0.1)@\(Int($0.0.frame.minX))" }.joined(separator: " ")
     }
     private lazy var agentFace = AgentFaceView()
+    /// Mark in the sidebar ▸ Ring around the icon, or ▸ Tinted row (Discussion #1123), made the first time it shows.
+    private var agentRing: AgentRingLayer?
+    private var agentTint: AgentTintLayer?
+
+    private func syncAgentMark(_ mark: MCPAgentPresence.SidebarMark) {
+        if mark == .ring, agentRing == nil {
+            let ring = AgentRingLayer()
+            layer?.addSublayer(ring)
+            agentRing = ring
+        }
+        if mark == .tint, agentTint == nil {
+            let tint = AgentTintLayer()
+            layer?.insertSublayer(tint, at: 1)
+            agentTint = tint
+        }
+        agentRing?.isHidden = mark != .ring
+        agentTint?.isHidden = mark != .tint
+        if mark == .ring || mark == .tint { needsLayout = true }
+    }
+
+    /// Scenarios (cra://debug?rowAgentMark=<row>): what marks the row besides the face: "ring", "tint" or "none".
+    var agentMarkReadout: String {
+        if let r = agentRing, !r.isHidden { return "ring around=\(favicon.frame.contains(r.frame) ? 0 : 1)" }
+        if let t = agentTint, !t.isHidden { return "tint" }
+        return "none"
+    }
     private lazy var unreadDot: NSView = {
         let dot = NSView(frame: NSRect(x: 0, y: 0, width: 6, height: 6))
         dot.wantsLayer = true
@@ -1478,6 +1584,7 @@ final class TabRowView: SidebarRowView, ArcTooltipTarget, NSTextFieldDelegate {
             agentFace.show(fill: colors.textPrimary)
             shown.append(agentFace)
         }
+        syncAgentMark(m.agentMark)
         // A tab with a Peek open keeps its badge on hover, as Arc's does: the × comes in after it, not in its place (#944).
         if let peek = m.peekIcon, !m.editing {
             peekBadge.show(peek, flip: false, colors: colors)
@@ -1536,6 +1643,8 @@ final class TabRowView: SidebarRowView, ArcTooltipTarget, NSTextFieldDelegate {
         }
         var x = CGFloat(lead.iconX)
         favicon.frame = NSRect(x: x, y: (h - CraMetrics.favicon) / 2, width: CraMetrics.favicon, height: CraMetrics.favicon)
+        if let ring = agentRing, !ring.isHidden { ring.place(around: favicon.frame, radius: 3) }
+        if let tint = agentTint, !tint.isHidden { tint.place(over: fillRect, radius: CraMetrics.rowCorner) }
         if m.navigatedAway {
             // Arc: 4 pt, the slash, then the name 5 pt on (2 pt later than without it).
             x += CraMetrics.favicon + 4
@@ -1726,6 +1835,8 @@ struct FolderRowModel: Equatable {
     /// Closed with tabs kept in sight under it (FolderPeek): Arc draws three dots in the glyph.
     var peeked: Bool
     var live: Bool
+    /// A ⌘-click group (LinkGroupFolder): Dia's ✕ under the pointer closes its tabs (Discussion #1104).
+    var linkGroup = false
     var tint: NSColor
     var fill: NSColor
     var back: NSColor
@@ -1735,7 +1846,10 @@ struct FolderRowModel: Equatable {
     var liveWarning: LiveFolderWarning?
     var liveHelp: String
     var liveIcon: NSImage? = nil
-    var symbol: FolderSymbol? = nil
+    /// Change Icon…'s pick: Arc's glyph or an SF Symbol.
+    var symbol: FolderIconPick? = nil
+    /// Settings ▸ Tabs ▸ "Open folders on cards": Dia's header (TabGroupCards.header).
+    var cards = false
 }
 
 final class FolderRowView: SidebarRowView, NSTextFieldDelegate {
@@ -1744,6 +1858,10 @@ final class FolderRowView: SidebarRowView, NSTextFieldDelegate {
     private let titleLabel = NSTextField.sidebarLabel(size: CraMetrics.titleSize, weight: .medium)
     private var renameField: NSTextField?
     private var accessory: NSView?
+    private var header = TabGroupCards.header(.folder, expanded: false, cards: false)
+    /// The name's weight as drawn: Arc's medium, or Dia's semibold on cards.
+    private var semibold = false
+    private var chevron: GroupChevronView?
 
     override init(key: SpaceListView.RowKey, list: SpaceListView, colors: SidebarColors) {
         super.init(key: key, list: list, colors: colors)
@@ -1773,13 +1891,19 @@ final class FolderRowView: SidebarRowView, NSTextFieldDelegate {
         let toggled = model.map { $0.id == m.id && $0.expanded != m.expanded } ?? false
         model = m
         if toggled, m.expanded { FolderPreviewController.shared.folderDidExpand(m.id) }
+        header = TabGroupCards.header(m.live ? .liveFolder : m.linkGroup ? .linkGroup : .folder, expanded: m.expanded, cards: m.cards)
         let emblem: FolderEmblem? = m.live
             ? m.liveIcon.map { FolderEmblem(image: $0, coloring: .template) }
-            : m.symbol.map { FolderEmblem(image: $0.image, coloring: .template) }
-        glyph.show(expanded: m.expanded, peeked: m.peeked, emblem: emblem,
+            : m.symbol?.image.map { FolderEmblem(image: $0, coloring: .template) }
+        glyph.show(expanded: m.expanded, peeked: m.peeked && header.peekDots, emblem: emblem,
                    tint: m.tint, fillColor: m.fill, backColor: m.back, animated: toggled && window != nil)
         titleLabel.stringValue = m.title
         titleLabel.textColor = colors.textPrimary
+        if header.semibold != semibold {
+            semibold = header.semibold
+            titleLabel.font = .systemFont(ofSize: CraMetrics.titleSize, weight: semibold ? .semibold : .medium)
+        }
+        chevron = GroupChevronView.update(chevron, header.chevron, in: self, colors: colors)
         setAccessibilityLabel(m.title)
         refreshAccessibilityState(m)
         if m.editing != (renameField != nil) { m.editing ? beginRename(m.renameText) : endRename() }
@@ -1796,6 +1920,16 @@ final class FolderRowView: SidebarRowView, NSTextFieldDelegate {
     override var fillLeading: CGFloat { CGFloat(model?.depth ?? 0) * CraMetrics.indent }
     var iconRect: NSRect { glyph.frame }
     override func baseFill() -> NSColor { isHovered ? colors.hoverFill : .clear }
+    override var previewFolderID: UUID? {
+        guard let m = model, !m.expanded, !m.editing, m.tabCount > 0 else { return nil }
+        return m.id
+    }
+
+    /// On cards every open folder and group around the row is a card, so it lies on one card per level of depth.
+    override func boxLevel() -> Int? {
+        guard let m = model, header.boxOnHover, isHovered, !m.editing else { return nil }
+        return m.depth
+    }
 
     override func hoverChanged() {
         super.hoverChanged()
@@ -1803,7 +1937,8 @@ final class FolderRowView: SidebarRowView, NSTextFieldDelegate {
     }
 
     /// A live folder's refresh button (spinner while it runs, warning after a failure);
-    /// a closed folder's tab count on hover.
+    /// a ⌘-click group's ✕ on hover, Tidy's, which closes its tabs (Discussion #1104);
+    /// a closed folder's tab count on hover, which Dia's header doesn't have.
     private func rebuildAccessory() {
         accessory?.removeFromSuperview()
         accessory = nil
@@ -1834,7 +1969,9 @@ final class FolderRowView: SidebarRowView, NSTextFieldDelegate {
                     LiveFolderManager.shared.refresh(id)
                 }
             }
-        } else if hover && !m.expanded {
+        } else if hover && header.close {
+            accessory = closeButton(id, list: list)
+        } else if hover && !m.expanded && header.countOnHover {
             let l = NSTextField.sidebarLabel(size: 11, weight: .medium)
             l.stringValue = "\(m.tabCount)"
             l.textColor = colors.textTertiary
@@ -1844,6 +1981,29 @@ final class FolderRowView: SidebarRowView, NSTextFieldDelegate {
         _ = list
         if let a = accessory { addSubview(a) }
         needsLayout = true
+    }
+
+    /// Tidy's ✕ (GroupHeaderRowView): the group's tabs close as the ✕ on each would close it, so they go to the archive
+    /// and the group goes with its last link (LinkGroupFolder). A pinned tab or a favorite its links came from isn't in
+    /// the group and stays.
+    private func closeButton(_ id: UUID, list: SpaceListView) -> SidebarGlyphButton {
+        let close = SidebarGlyphButton(symbol: "xmark", size: 26, iconSize: 13, help: "", colors: colors) { [weak list] in
+            guard let list else { return }
+            list.closeTabs(list.store.tabs(under: id).map(\.id))
+        }
+        close.setCloseMark(minus: false, help: "Close tab group")
+        return close
+    }
+
+    /// cra://debug?pressGroupClose=: the ✕ under the pointer pressed, as a click on it does. False when the row has none.
+    func debugPressClose() -> Bool {
+        let resting = isHovered
+        isHovered = true
+        let button = accessory as? SidebarGlyphButton
+        let pressed = header.close && button != nil
+        if pressed { button?.action() }
+        isHovered = resting
+        return pressed
     }
 
     override func layout() {
@@ -1856,13 +2016,18 @@ final class FolderRowView: SidebarRowView, NSTextFieldDelegate {
         var right = bounds.width
         if let a = accessory {
             let s = a.frame.size
-            // A live folder's button is centred over its tabs' unread dots and close buttons (17 pt in).
-            right -= (m.live ? 4 : 8) + s.width
+            // A live folder's button and a ⌘-click group's ✕ are centred over its tabs' unread dots and close buttons
+            // (17 pt in).
+            right -= (m.live || header.close ? 4 : 8) + s.width
             a.frame = NSRect(x: right, y: (h - s.height) / 2, width: s.width, height: s.height)
             right -= 11
         }
         let th = titleLabel.intrinsicContentSize.height
         titleLabel.frame = NSRect(x: x - SidebarText.inset, y: (h - th) / 2, width: max(0, right - 8 - 11 - x) + 2 * SidebarText.inset, height: th)
+        if let c = chevron {
+            c.place(after: titleLabel, x: x, room: max(0, right - 8 - 11 - x), height: h)
+            c.isHidden = renameField != nil
+        }
         if let f = renameField {
             let fh = f.intrinsicContentSize.height
             f.frame = NSRect(x: x - SidebarText.inset, y: (h - fh) / 2, width: max(0, bounds.width - 8 - x + SidebarText.inset), height: fh)
@@ -1874,7 +2039,7 @@ final class FolderRowView: SidebarRowView, NSTextFieldDelegate {
         f.isBordered = false
         f.drawsBackground = false
         f.focusRingType = .none
-        f.font = .systemFont(ofSize: CraMetrics.titleSize, weight: .medium)
+        f.font = .systemFont(ofSize: CraMetrics.titleSize, weight: semibold ? .semibold : .medium)
         f.textColor = colors.textPrimary
         f.delegate = self
         f.cell?.isScrollable = true
@@ -1923,7 +2088,7 @@ final class FolderRowView: SidebarRowView, NSTextFieldDelegate {
     // A click opens or closes the folder at once. A double-click on the name renames it and puts the
     // folder back as the first click found it (ToggleRowClick); on the glyph every click toggles,
     // however fast they come (0.1.18 dropped a whole-row double-click rename: fast open/close clicks
-    // started renames).
+    // started renames). Dia's chevron is the glyph's too: every click on it toggles, and none renames.
     override func click(_ event: NSEvent, at point: NSPoint) {
         guard let m = model, let list else { return }
         if m.editing {
@@ -1936,7 +2101,8 @@ final class FolderRowView: SidebarRowView, NSTextFieldDelegate {
         // Only a quick pair on the name renames (#1087): two slower clicks open and close the folder.
         let sincePrevious = lastClickAt.map { event.timestamp - $0 }
         lastClickAt = event.timestamp
-        switch ToggleRowClick.action(clickCount: event.clickCount, onName: point.x >= glyph.frame.maxX, firstClickToggled: firstToggled,
+        let onName = point.x >= glyph.frame.maxX && chevron?.takes(point) != true
+        switch ToggleRowClick.action(clickCount: event.clickCount, onName: onName, firstClickToggled: firstToggled,
                                      sincePreviousClick: sincePrevious,
                                      renameWindow: ToggleRowClick.renameWindow(system: NSEvent.doubleClickInterval)) {
         case .toggle:
@@ -1957,6 +2123,19 @@ final class FolderRowView: SidebarRowView, NSTextFieldDelegate {
     private var toggledAt: TimeInterval?
     /// When this row was last clicked, to time a double-click on the name (#1087).
     private var lastClickAt: TimeInterval?
+
+    /// cra://debug?groupHeaders=: this header as drawn (GroupChevronView.readout), its tab count and button read from
+    /// the row with the pointer put on it for the moment of the readout.
+    var debugHeader: String? {
+        guard let m = model else { return nil }
+        let resting = isHovered
+        isHovered = true
+        let count = accessory is NSTextField
+        let hover = (drawsBox ? ["box"] : []) + ((accessory as? SidebarGlyphButton).map { [$0.debugSymbol] } ?? [])
+        isHovered = resting
+        return GroupChevronView.readout(m.title, dia: header.chevron != nil, icon: glyph, label: titleLabel, chevron: chevron,
+                                        row: self, count: count, hover: hover)
+    }
 
     override func contextMenu(at point: NSPoint) -> NSMenu? {
         guard let m = model, let list, let item = list.store.item(m.id) else { return nil }
@@ -3423,12 +3602,15 @@ struct GroupHeaderRowModel: Equatable {
 /// header's tone, at the tabs' icon inset, a tab row's height). Hovered, it offers "Create Folder"
 /// and "Close tab group"; its menu has "Remove header". Arc 1.171, offline copy, 4 Nov 2026.
 /// On Open folders on cards (#1093) the folder glyph comes before the name, and a click on the row opens or closes the
-/// group as one on a folder's row does.
+/// group as one on a folder's row does. The header is then Dia's, as a folder's is (TabGroupCards.header): the name in
+/// semibold at the tabs' text size where a folder's name sits and in its tone, and the chevron after it.
 final class GroupHeaderRowView: SidebarRowView {
     private(set) var model: GroupHeaderRowModel?
     private let titleLabel = NSTextField.sidebarLabel(size: 13, weight: .semibold)
     private var buttons: [SidebarGlyphButton] = []
+    private var header = TabGroupCards.header(.tidyTabs, expanded: true, cards: false)
     private var glyph: FolderGlyphView?
+    private var chevron: GroupChevronView?
 
     override init(key: SpaceListView.RowKey, list: SpaceListView, colors: SidebarColors) {
         super.init(key: key, list: list, colors: colors)
@@ -3443,25 +3625,44 @@ final class GroupHeaderRowView: SidebarRowView {
         guard m != model else { return }
         // The same group opening or closing turns its glyph, as a folder's turns; a row taking another group doesn't.
         let toggled = model.map { $0.id == m.id && $0.expanded != m.expanded } ?? false
+        let cardsChanged = (model?.cards ?? false) != m.cards
         model = m
+        if toggled, m.expanded { FolderPreviewController.shared.folderDidExpand(m.id) }
+        header = TabGroupCards.header(.tidyTabs, expanded: m.expanded, cards: m.cards)
         titleLabel.stringValue = m.title
-        titleLabel.textColor = colors.sectionTitle
+        titleLabel.textColor = m.cards ? colors.textPrimary : colors.sectionTitle
+        if cardsChanged {
+            titleLabel.font = .systemFont(ofSize: m.cards ? CraMetrics.titleSize : 13, weight: .semibold)
+            // The header's buttons follow it: the ones showing go, and a pointer resting on the row gets them again.
+            buttons.forEach { $0.removeFromSuperview() }
+            buttons = []
+            hoverChanged()
+        }
         setAccessibilityLabel(m.title)
         showHeaderMark(m, animated: toggled && window != nil)
+        chevron = GroupChevronView.update(chevron, header.chevron, in: self, colors: colors)
         refreshAccessibilityState(m)
+        refreshBackground()
         needsLayout = true
     }
+
+    /// A Tidy Tabs group lives only in Today's top level, on no card.
+    override func boxLevel() -> Int? { header.boxOnHover && isHovered ? 0 : nil }
+
+    /// Closed, which only cards allow, it lists its tabs in the preview as a closed folder does.
+    override var previewFolderID: UUID? { model.flatMap { $0.expanded ? nil : $0.id } }
 
     /// On cards, the folder glyph before the name, open or closed with the group, in the space's folder tones; with
     /// cards off, Arc's header has none.
     private func showHeaderMark(_ m: GroupHeaderRowModel, animated: Bool) {
-        guard m.cards else {
+        guard header.icon else {
             glyph?.removeFromSuperview()
             glyph = nil
             return
         }
         let g = glyph ?? FolderGlyphView(frame: NSRect(x: 0, y: 0, width: CraMetrics.favicon, height: 20))
-        g.show(expanded: m.expanded, peeked: m.peeked, tint: m.tint, fillColor: m.fill, backColor: m.back, animated: animated)
+        g.show(expanded: m.expanded, peeked: m.peeked && header.peekDots, tint: m.tint, fillColor: m.fill, backColor: m.back,
+               animated: animated)
         if g.superview !== self { addSubview(g) }
         glyph = g
     }
@@ -3507,7 +3708,7 @@ final class GroupHeaderRowView: SidebarRowView {
                 list.closeTabs(list.store.tabs(under: id).map(\.id))
             }
             close.setCloseMark(minus: false, help: "Close tab group")
-            buttons = [folder, close]
+            buttons = (header.createFolder ? [folder] : []) + (header.close ? [close] : [])
             buttons.forEach(addSubview)
             needsLayout = true
         } else if !isHovered {
@@ -3533,6 +3734,7 @@ final class GroupHeaderRowView: SidebarRowView {
         }
         let th = titleLabel.intrinsicContentSize.height
         titleLabel.frame = NSRect(x: x - SidebarText.inset, y: (h - th) / 2, width: max(0, right - 8 - x) + 2 * SidebarText.inset, height: th)
+        chevron?.place(after: titleLabel, x: x, room: max(0, right - 8 - x), height: h)
     }
 
     /// On cards a click opens or closes the group, as one on a folder's glyph does; Arc's header takes no click.
@@ -3551,6 +3753,142 @@ final class GroupHeaderRowView: SidebarRowView {
     override func contextMenu(at point: NSPoint) -> NSMenu? {
         guard let m = model, let list else { return nil }
         return SidebarMenus.tabGroup(m.id, list: list)
+    }
+
+    /// cra://debug?groupHeaders=: this header as drawn (GroupChevronView.readout), its hover buttons read from the row
+    /// with the pointer put on it for the moment of the readout.
+    var debugHeader: String? {
+        guard let m = model else { return nil }
+        let resting = isHovered
+        isHovered = true
+        let hover = (drawsBox ? ["box"] : []) + buttons.map(\.debugSymbol)
+        isHovered = resting
+        return GroupChevronView.readout(m.title, dia: header.chevron != nil, icon: glyph, label: titleLabel, chevron: chevron,
+                                        row: self, count: false, hover: hover)
+    }
+
+    /// cra://debug?pressGroupClose=: the ✕ under the pointer pressed, as a click on it does. False when the row has none.
+    func debugPressClose() -> Bool {
+        let resting = isHovered
+        isHovered = true
+        let close = header.close ? buttons.last : nil
+        close?.action()
+        isHovered = resting
+        return close != nil
+    }
+}
+
+/// Dia's chevron right after a group's name, on Open folders on cards (TabGroupCards.Header.chevron): ⌄ open, › closed,
+/// 9 pt semibold in the tertiary tone, 4 pt after the text. The name's frame is only as wide as its text, so the chevron
+/// follows the name. A click on it is the row's. The tone shows through the glyph on a layer, as Tidy's broom does.
+final class GroupChevronView: NSView {
+    static let gap: CGFloat = 4
+    /// Each direction, rasterized once into a box of whole points: only its alpha shows, through the colour of `ink`.
+    private static let openImage = glyph("chevron.down")
+    private static let closedImage = glyph("chevron.right")
+    private(set) var shown: TabGroupCards.Header.Chevron = .open
+    private let ink = CALayer()
+    private let inkMask = CALayer()
+    /// The name's text width, measured once per name and font instead of on every layout pass.
+    private var measured: (text: String, font: NSFont?, width: CGFloat)?
+
+    private static func glyph(_ name: String) -> NSImage {
+        let symbol = SidebarSymbols.image(name, size: 9, weight: .semibold)
+        let s = symbol?.size ?? .zero
+        let img = NSImage(size: NSSize(width: ceil(s.width), height: ceil(s.height)), flipped: false) { rect in
+            symbol?.draw(in: NSRect(x: 0, y: (rect.height - s.height) / 2, width: s.width, height: s.height))
+            return true
+        }
+        img.isTemplate = true
+        return img
+    }
+
+    init() {
+        super.init(frame: .zero)
+        wantsLayer = true
+        ink.mask = inkMask
+        layer?.addSublayer(ink)
+    }
+
+    required init?(coder: NSCoder) { fatalError() }
+
+    override func hitTest(_ point: NSPoint) -> NSView? { nil }
+
+    /// The chevron `chevron` asks for in `row`: `view` redrawn, a new one, or none.
+    static func update(_ view: GroupChevronView?, _ chevron: TabGroupCards.Header.Chevron?, in row: NSView, colors: SidebarColors) -> GroupChevronView? {
+        guard let chevron else {
+            view?.removeFromSuperview()
+            return nil
+        }
+        let v = view ?? GroupChevronView()
+        v.shown = chevron
+        let image = chevron == .open ? openImage : closedImage
+        v.setFrameSize(image.size)
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        v.inkMask.contents = image
+        v.ink.backgroundColor = colors.textTertiary.cgColor
+        CATransaction.commit()
+        v.needsLayout = true
+        if v.superview !== row { row.addSubview(v) }
+        return v
+    }
+
+    /// Whole pixels, as FolderGlyphView's `px()`: a dragged sidebar width cuts a long name at a fractional point.
+    private func px(_ v: CGFloat) -> CGFloat {
+        let scale = window?.backingScaleFactor ?? 2
+        return (v * scale).rounded() / scale
+    }
+
+    override func viewDidChangeBackingProperties() {
+        super.viewDidChangeBackingProperties()
+        // The row places the chevron again, on the new scale's pixels.
+        superview?.needsLayout = true
+        needsLayout = true
+    }
+
+    override func layout() {
+        super.layout()
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        ink.frame = bounds
+        inkMask.frame = ink.bounds
+        inkMask.contentsScale = window?.backingScaleFactor ?? 2
+        CATransaction.commit()
+    }
+
+    /// Narrows `title`, whose text starts at `x`, to its text and puts the chevron after it, the two within `room`
+    /// points: a long name is cut short before the chevron.
+    func place(after title: NSTextField, x: CGFloat, room: CGFloat, height h: CGFloat) {
+        let name = title.stringValue, font = title.font
+        if measured?.text != name || measured?.font != font {
+            measured = (name, font, ceil(title.attributedStringValue.size().width))
+        }
+        let text = px(max(0, min(measured?.width ?? 0, room - Self.gap - frame.width)))
+        title.frame = NSRect(x: x - SidebarText.inset, y: title.frame.minY, width: text + 2 * SidebarText.inset, height: title.frame.height)
+        frame = NSRect(x: px(x + text + Self.gap), y: px((h - frame.height) / 2), width: frame.width, height: frame.height)
+    }
+
+    /// A click near the chevron, a gap's width either side of it.
+    func takes(_ point: NSPoint) -> Bool { !isHidden && point.x >= frame.minX - Self.gap && point.x <= frame.maxX + Self.gap }
+
+    /// "<title>[<arc|dia> icon=<0|1|1+dots> <weight> <pt> h<row height> chevron=<none|open+<gap>|closed+<gap>>
+    /// count=<0|1> hover=<none|parts>]": a group's header as its row draws it, Arc's or Dia's, with Arc's peek dots in its
+    /// glyph and the gap in points from the name's text to the chevron. `count` and `hover` are what the row's own views
+    /// show with the pointer put on it: the tab count, and Dia's box ("box") and the buttons' symbols
+    /// (SidebarGlyphButton.debugSymbol).
+    static func readout(_ title: String, dia: Bool, icon: NSView?, label: NSTextField, chevron: GroupChevronView?, row: NSView,
+                        count: Bool, hover: [String]) -> String {
+        let weights: [(String, NSFont.Weight)] = [("regular", .regular), ("medium", .medium), ("semibold", .semibold), ("bold", .bold)]
+        let font = label.font
+        let weight = font.flatMap { f in weights.first { NSFont.systemFont(ofSize: f.pointSize, weight: $0.1) == f }?.0 } ?? "other"
+        let iconShown = icon.map { $0.superview === row && !$0.isHidden } ?? false
+        let dots = (icon as? FolderGlyphView)?.showsDots == true ? "+dots" : ""
+        let shown = chevron.map { c in
+            "\(c.shown == .open ? "open" : "closed")+\(Int((c.frame.minX - (label.frame.maxX - SidebarText.inset)).rounded()))"
+        } ?? "none"
+        return "\(title)[\(dia ? "dia" : "arc") icon=\(iconShown ? 1 : 0)\(dots) \(weight) \(Int(font?.pointSize ?? 0)) h\(Int(row.bounds.height))"
+            + " chevron=\(shown) count=\(count ? 1 : 0) hover=\(hover.isEmpty ? "none" : hover.joined(separator: ","))]"
     }
 }
 
@@ -3605,4 +3943,9 @@ final class PinPlaceholderRowView: SidebarRowView {
         icon.frame = NSRect(x: x, y: 0, width: 14, height: bounds.height)
         label.frame = NSRect(x: x + 20, y: (bounds.height - ls.height) / 2, width: ls.width, height: ls.height)
     }
+}
+
+private extension NSColor {
+    /// The colour with its alpha scaled, for a faded row (UnloadedTabFade); 1 returns it as it is.
+    func multipliedAlpha(_ f: Double) -> NSColor { f >= 1 ? self : withAlphaComponent(alphaComponent * f) }
 }

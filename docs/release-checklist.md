@@ -265,6 +265,10 @@ built release app with a test profile. Note anything that fails in the release's
   still pointer leave the top row selected too; move the pointer a little and the row under it
   takes the selection. HoverGateTests pins the rule; this checks AppKit's events on a real screen.
 
+- **#1217:** in Google Sheets (signed in), put `60%` in A1 and `0.04` in A2, copy A1, select A2 and press ⌥⌘V: A2
+  shows `4%` (Paste format only), as in Chrome. In a plain field on another site ⌥⌘V still pastes, and with nothing
+  focused it opens the copied link (#610). The `paste-and-go` scenario checks a field that keeps the key; this is Sheets.
+
 ### Peek, Little Window, Picture in Picture, split view, Capture
 
 - **#741:** with a video in Picture in Picture and another app in front, pinch over the window: nothing happens, as in
@@ -388,6 +392,10 @@ built release app with a test profile. Note anything that fails in the release's
   dragging them doesn't bring Cra forward.
 - **#198:** in a Meet call with automatic picture-in-picture on, leaving the tab opens Meet's
   PiP and coming back closes it. The tab shows the recording dot and doesn't sleep.
+- **#1054:** in a real Meet call with automatic picture-in-picture off, switch to another tab: the
+  sidebar player shows the call's card (the tab's icon, a microphone and a camera). Its microphone
+  mutes Meet and shows `mic.slash`; Meet's own mute button changes the card too; its camera turns
+  Meet's camera off (`video.slash.fill`). Leaving the call removes the card.
 - **#134:** with another app in front, the PiP edges show resize cursors, and a click on play
   doesn't move the window.
 - **#516:** on a trackpad, swipe the PiP with two fingers hard into each edge of the screen, into
@@ -483,13 +491,14 @@ built release app with a test profile. Note anything that fails in the release's
   Cancel cancels the download.
 - **#574:** what a page shows over itself needs a real site or macOS's own prompts, so the
   scenarios (`page-dialogs`, `page-dialog-sign-in`, …) can't reach these: on meet.google.com,
-  Present now shows Chrome's picker over the page (after macOS's Screen Recording prompt the first
-  time), and Cancel ends it; on webauthn.io, Register shows Chrome's passkey dialog over the page,
+  Present now shows macOS's own sharing picker (no Screen Recording prompt, #1194), and Cancel ends it; on webauthn.io, Register shows Chrome's passkey dialog over the page,
   then Touch ID; a site that asks for a client certificate shows the certificate picker over the page.
 - **Web features without a scenario** (docs/web-features.md: macOS's own prompts or a real site; each
   line names its row in Tests/web-features.tsv):
-  - web feature: screen share picker. On meet.google.com, Present now ▸ A window shows the picker over
-    the page and shares the window picked; Stop sharing ends it.
+  - **#1194:** on macOS 15 or later, with Cra not allowed in System Settings ▸ Privacy ▸ Screen Recording, Present
+    now on meet.google.com (or a Slack huddle's share screen) shows macOS's own picker, not Chrome's dialog of
+    thumbnails, and asks for no permission; the window or screen picked is shared, and Stop sharing ends it.
+    (`page-share-screen-native-picker` shares through Chromium's fake picker: macOS's own needs a human.)
   - web feature: passkey with Touch ID. On webauthn.io, Register and then Authenticate each show the
     passkey sheet over the page and take Touch ID.
   - web feature: client certificate. On a site that asks for one (badssl.com's client certificate

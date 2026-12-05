@@ -108,6 +108,7 @@ enum StoreTests {
         pinnedURL()
         tabFavicons()
         folderSymbols()
+        folderSystemSymbols()
         moveTabToSpace()
         moveTabToFolder()
         moveFolderToSpace()
@@ -154,6 +155,8 @@ enum StoreTests {
         clearTodayArchivesInOnePass()
         settingsSync()
         twoUsersOfOneMacSync()
+        syncKeepsChangesHereWhenTheOtherMacWroteFromAnOlderBundle(exchanged: true)
+        syncKeepsChangesHereWhenTheOtherMacWroteFromAnOlderBundle(exchanged: false)
         syncKeepsASplitMadeWhileTheOtherMacLooked()
         thinSplitsGoOnLoad()
         syncLeavesBlankWindowsOnTheirMac()
@@ -165,6 +168,7 @@ enum StoreTests {
         archiveTabsAboveAndOthers()
         splitIconAndReset()
         numberedSidebarItems()
+        collapsedShortcutTabs()
         clearTodayKeepsSelectedAndPlaying()
         tabsMenuCountsStopEarly()
         allFoldersExpanded()
@@ -3931,6 +3935,28 @@ enum StoreTests {
         expect(store.closeSuccessor(ofPinned: pl.id, window: main) == nil, "a pinned split hands over to nothing (Arc)")
     }
 
+    /// Change Icon…'s search on a folder (PR #1185): any SF Symbol, saved beside Arc's glyph, one replacing the other.
+    @MainActor private static func folderSystemSymbols() {
+        let store = AppComposition(clock: ManualScheduler()).store
+        let folder = store.createFolder(named: "Home", in: store.focusedSpace.pinnedContainerID)
+        store.setFolderSymbol(.code, for: folder.id)
+        store.setFolderIconPick(.system("house.fill"), for: folder.id)
+        expect(store.item(folder.id)?.folderIconPick == .system("house.fill") && store.item(folder.id)?.folderSymbol == nil,
+               "an SF Symbol replaces Arc's glyph")
+        store.setFolderIconPick(.system("leaf"), for: store.focusedSpace.pinnedContainerID)
+        expect(store.item(store.focusedSpace.pinnedContainerID)?.folderSystemSymbol == nil, "SF Symbols are only set on folders")
+        store.saveAll()
+        let reloaded = AppComposition(clock: ManualScheduler()).store
+        expect(reloaded.item(folder.id)?.folderIconPick == .system("house.fill"), "a folder's SF Symbol survives a store reload")
+        reloaded.setFolderSymbol(.star, for: folder.id)
+        expect(reloaded.item(folder.id)?.folderIconPick == .arc(.star) && reloaded.item(folder.id)?.folderSystemSymbol == nil,
+               "Arc's glyph replaces the SF Symbol")
+        reloaded.setFolderIconPick(.system("house.fill"), for: folder.id)
+        reloaded.setFolderIconPick(nil, for: folder.id)
+        expect(reloaded.item(folder.id)?.folderIconPick == nil, "Remove Icon clears an SF Symbol")
+        reloaded.saveAll()
+    }
+
     @MainActor
     private static func folderSymbols() {
         let store = AppComposition(clock: ManualScheduler()).store
@@ -5062,6 +5088,73 @@ enum StoreTests {
         let one = sequential.archive.prefix(3).map { again.firstIndex(of: $0.id) ?? -1 }
         let many = batch.archive.prefix(3).map { lot.firstIndex(of: $0.id) ?? -1 }
         expect(one == many && one == [2, 1, 0], "a batch archives in the order one-by-one archiving did (\(one) vs \(many))")
+    }
+
+    // promise: #1199
+    /// Two users of one Mac through OneDrive (Discord #help, 4 Dec): the first pinned two tabs and turned on a setting,
+    /// and wrote a bundle at every change, more than SyncHistory.limit; the second, whose folder hadn't brought any of
+    /// it yet, wrote from the bundle both had before. That bundle had no base on the first Mac any more and replaced its
+    /// sidebar and settings whole. Now the bundle both Macs had outlasts the limit, so the merge keeps both Macs'
+    /// changes and a tab closed on the second goes on the first too (`exchanged`). With no bundle in common (the second
+    /// never wrote between), nothing here is lost: the two are put together and nothing is deleted.
+    @MainActor
+    private static func syncKeepsChangesHereWhenTheOtherMacWroteFromAnOlderBundle(exchanged: Bool) {
+        let what = "older bundle (\(exchanged ? "after an exchange" : "no bundle in common"))"
+        let folder = FileManager.default.temporaryDirectory.appendingPathComponent("cra-sync-\(UUID().uuidString)", isDirectory: true)
+        let delayed = FileManager.default.temporaryDirectory.appendingPathComponent("cra-sync-\(UUID().uuidString)", isDirectory: true)
+        try? FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: folder); try? FileManager.default.removeItem(at: delayed) }
+        let clockA = ManualScheduler(), clockB = ManualScheduler(now: clockA.now)
+        let a = SidebarStore(clock: clockA)
+        let shared = a.createTab(url: "https://example.com/shared", title: "Shared")
+        let syncA = SettingsSyncService(store: a, clock: clockA, device: "MacBook Pro", deviceID: "user-1")
+        expect(syncA.enable(folder: folder) == .synced, "\(what): the first user writes its bundle")
+        let b = SidebarStore(clock: clockB)
+        let syncB = SettingsSyncService(store: b, clock: clockB, device: "MacBook Pro", deviceID: "user-2")
+        guard case .bundleFound = syncB.enable(folder: folder) else { return expect(false, "\(what): the second user finds the bundle") }
+        syncB.useRemote()
+        if exchanged {
+            clockB.advance(by: 10)
+            let fromB = b.createTab(url: "https://example.com/from-b", title: "From B")
+            syncB.poll()
+            clockA.advance(by: 10)
+            syncA.poll()
+            expect(a.item(fromB.id) != nil, "\(what): the second user's tab reaches the first")
+        }
+        // What the second user's folder holds from here on: OneDrive brings it nothing for hours.
+        let bundle = folder.appendingPathComponent(SettingsSync.folderName, isDirectory: true)
+        try? FileManager.default.copyItem(at: bundle, to: delayed)
+
+        clockA.advance(by: 20)
+        let pins = [a.createTab(url: "https://example.com/pin-1", title: "Pin 1", pinned: true),
+                    a.createTab(url: "https://example.com/pin-2", title: "Pin 2", pinned: true)]
+        a.settings.fadeUnloadedPinnedTabs = true
+        syncA.poll()
+        var busy: [UUID] = []
+        for i in 0..<(SyncHistory.limit + 4) {
+            clockA.advance(by: 30)
+            busy.append(a.createTab(url: "https://example.com/busy-\(i)", title: "Busy \(i)").id)
+            syncA.poll()
+        }
+
+        try? FileManager.default.removeItem(at: bundle)
+        try? FileManager.default.copyItem(at: delayed, to: bundle)
+        clockB.advance(by: 3600)
+        b.archiveTab(shared.id, reason: .manual)
+        syncB.poll()
+        clockA.advance(by: 3600)
+        syncA.poll()
+        expect(pins.allSatisfy { a.item($0.id) != nil }, "\(what): the first user's new pinned tabs stay")
+        expect(a.settings.fadeUnloadedPinnedTabs, "\(what): and the setting it turned on stays on")
+        expect(busy.allSatisfy { a.item($0) != nil }, "\(what): and every tab opened there since")
+        if exchanged { expect(a.item(shared.id) == nil, "\(what): the tab the second user closed goes on the first too") }
+        expect(a.integrityProblems().isEmpty, "\(what): the first user's sidebar is sound: \(a.integrityProblems())")
+        clockB.advance(by: 60)
+        syncB.poll()
+        expect(pins.allSatisfy { b.item($0.id) != nil } && b.settings.fadeUnloadedPinnedTabs,
+               "\(what): the pins and the setting reach the second user with the next bundle")
+        syncA.disable()
+        syncB.disable()
     }
 
     /// Two macOS users on one MacBook, each with its own Cra and the same folder synced by OneDrive (Discord #help,
@@ -7935,6 +8028,40 @@ enum StoreTests {
         expect(store.numberedTabs(in: sid) == [x.id, fb.id, yt.id, a.id, c.id], "a split takes one number, opening its first pane")
         store.selectTab(tg.id)
         expect(store.numberedTabs(in: sid) == [x.id, tg.id, yt.id, a.id, c.id], "and then the pane focused last")
+    }
+
+    @MainActor
+    private static func collapsedShortcutTabs() {
+        let store = AppComposition(clock: ManualScheduler()).store
+        let space = store.createSpace(title: "Shortcuts", emoji: "📁")
+        let folder = store.createFolder(named: "Folder", in: space.pinnedContainerID, index: 0)
+        let inside = store.createTab(url: "https://inside.example", in: space.id, parent: folder.id)
+        let pinned = store.createTab(url: "https://pin.example", in: space.id, parent: space.pinnedContainerID, index: 1)
+        let today = store.createTab(url: "https://today.example", in: space.id)
+        store.setExpanded(folder.id, true)
+        expect(store.numberedTabs(in: space.id) == [inside.id, pinned.id, today.id], "expanded folder contents take shortcut positions")
+        store.setExpanded(folder.id, false)
+        expect(store.numberedTabs(in: space.id) == [pinned.id, today.id], "shortcuts skip hidden folder contents")
+        expect(!store.recentTabs(in: space.id, limit: 5).contains(inside.id), "Control-Tab skips a hidden recent tab")
+        store.togglePinnedCollapsed(space.id)
+        store.selectTab(pinned.id)
+        store.selectTab(today.id)
+        final class Flag: @unchecked Sendable { var changed = false }
+        let hidden = Flag()
+        let count = withObservationTracking {
+            store.visibleTabCount(in: space.id, upTo: 2)
+        } onChange: { hidden.changed = true }
+        store.items.notify(inside.id)
+        expect(count == 2 && !hidden.changed, "counting a peeked pin and Today must not read hidden folder tabs")
+        let other = store.addWindow(spaceID: space.id, frame: nil)
+        expect(store.listedPinnedItems(in: space, window: other.id).isEmpty, "the new window has no peeked pin")
+        expect(!store.recentTabsInAllSpaces(limit: 20, window: other.id).contains(pinned.id), "the all-spaces switcher skips pins hidden in its window")
+        store.moveItem(today.id, to: folder.id, index: 0)
+        expect(store.numberedTabs(in: space.id) == [today.id, pinned.id], "distinct open and peeked pins follow their branches in sidebar order")
+        store.moveItem(pinned.id, to: space.pinnedContainerID, index: 0)
+        expect(store.numberedTabs(in: space.id) == [pinned.id, today.id], "reordering the peek before the folder reverses the shortcut order")
+        store.unpinTab(pinned.id)
+        expect(store.listedPinnedItems(in: space).map(\.id) == [today.id], "a moved peek no longer counts as a pinned row")
     }
 
     /// Arc's Today tab menu: "Archive Tabs Below" archives every Today row under the one clicked.

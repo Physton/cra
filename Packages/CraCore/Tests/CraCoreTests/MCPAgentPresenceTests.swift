@@ -313,6 +313,32 @@ struct MCPAgentPresenceTests {
         #expect(pill.go(to: inbox) == "face: Claude Code is clicking “Result”")
     }
 
+    /// Settings ▸ Agents ▸ "Show the pill only on pages the agent works in" on (Discussion #1123): a pill per tab the
+    /// agent works in, drawn only while that tab is on screen; a page the agent doesn't work in shows nothing, and a
+    /// step that names no tab has no pill. Off, #579's look above.
+    @Test(.bug("https://github.com/VictorKildahl/cra/discussions/579"), .bug("https://github.com/VictorKildahl/cra/discussions/1123"))
+    func aPillOnlyOverATabTheAgentWorksIn() {
+        let pulls = UUID(), flights = UUID(), bank = UUID()
+        // The agent works in two tabs; the user reads a third (their bank). On the bank: nothing at all. #579 put the
+        // agent's face there, and a click on it showed another tab's step and Take Over over the bank's page.
+        let agentTabs = [pulls, flights]
+        #expect(MCPAgentPresence.drawnPills(agentTabs, watched: { $0 == bank }).isEmpty)
+        // On an agent's tab: its own pill. In a split with both agent tabs: both, each over its own pane.
+        #expect(MCPAgentPresence.drawnPills(agentTabs, watched: { $0 == flights }) == [flights])
+        #expect(MCPAgentPresence.drawnPills(agentTabs, watched: { $0 == pulls || $0 == flights }) == [pulls, flights])
+    }
+
+    /// ⌘. takes over only from the tab with the keys when its pill is drawn; on a page the agent doesn't work in it
+    /// stops that page loading, as without an agent (#579 took over from any tab in the window).
+    @Test(.bug("https://github.com/VictorKildahl/cra/discussions/579"), .bug("https://github.com/VictorKildahl/cra/discussions/1123"))
+    func theStopKeyTakesOverOnlyOnTheAgentsTab() {
+        let agent = UUID(), bank = UUID()
+        #expect(MCPAgentPresence.takeOverTab(focused: agent, drawn: [agent]) == agent)
+        #expect(MCPAgentPresence.takeOverTab(focused: bank, drawn: [agent]) == nil)
+        #expect(MCPAgentPresence.takeOverTab(focused: bank, drawn: []) == nil)
+        #expect(MCPAgentPresence.takeOverTab(focused: nil, drawn: [agent]) == nil)
+    }
+
     @Test func aWatchedPageScrollsOnlyToWhatIsOutOfView() throws {
         let view = CGSize(width: 1000, height: 800)
         // In view: nothing moves.
@@ -366,6 +392,26 @@ struct MCPAgentPresenceTests {
         #expect(!Glow.shows(enabled: true, pillUp: false, tabWatched: true))
         #expect(!Glow.shows(enabled: true, pillUp: false, tabWatched: false))
         #expect(!Glow.shows(enabled: false, pillUp: false, tabWatched: false))
+    }
+
+    /// Victor, 3 Dec 2026: the glow went in and out at every step. Several agents in one window (a Discord run in the
+    /// tab in front, an X run in tabs out of sight) took the glow off the front page at each step of the other, and its
+    /// looks brought it back over the page they last knew of; a step that named no tab (tab_open) took it away too.
+    @Test func thePageGlowMarksATabInFrontThatAnAgentWorksInWhateverTheLastStepNamed() {
+        typealias Glow = MCPAgentPresence.PageGlow
+        let front = UUID(), hidden = UUID(), other = UUID(), right = UUID()
+        // The step's tab in front: that page.
+        #expect(Glow.tab(stepped: front, shown: [front], working: [front]) == front)
+        // A step in a tab out of sight, while an agent works in the page in front: the glow stays on that page.
+        #expect(Glow.tab(stepped: hidden, shown: [front], working: [front, hidden]) == front)
+        // A step that names no tab (tab_open) leaves it there as well: the row in front still wears the face.
+        #expect(Glow.tab(stepped: nil, shown: [front], working: [front]) == front)
+        // No agent works in the page in front (another tab came to the front, or its time ran out): no glow.
+        #expect(Glow.tab(stepped: hidden, shown: [other], working: [hidden]) == nil)
+        #expect(Glow.tab(stepped: nil, shown: [other], working: []) == nil)
+        // In a split the step's own pane comes first, else the first pane an agent works in.
+        #expect(Glow.tab(stepped: right, shown: [front, right], working: [front, right]) == right)
+        #expect(Glow.tab(stepped: hidden, shown: [front, right], working: [right, hidden]) == right)
     }
 
     @Test func thePageGlowBrightensAtAStepUnlessMotionIsReduced() {
