@@ -109,10 +109,20 @@ final class TabRuntime {
     var movingToWebKit = false
     /// The next of those loads (LiveScheduler runs work only while its handle is kept).
     var extensionPageRetry: ScheduledWork?
-    /// Chromium's translate state for the page (#310), for Arc's translate button and popover.
-    var translation: PageTranslation?
+    /// Chromium's translate state for the page (#310).
+    var chromiumTranslation: PageTranslation?
+    /// A translation Cra made on the Mac (#1201), while the page shows it.
+    var onDeviceTranslation: OnDeviceTranslation.Page?
+    /// What Arc's translate button and popover draw: Chromium's state, with Cra's own translation on top.
+    var translation: PageTranslation? {
+        chromiumTranslation.map { OnDeviceTranslation.state($0, page: onDeviceTranslation) }
+    }
     /// Pop-ups Chromium's blocker held back on the page (#357), for the blocked pop-ups button.
     var blockedPopups = BlockedPopups()
+    /// Reader over the page while it is open (#1202; the window's ReaderOverlayView), and how much article the page had
+    /// when it last loaded (ReaderArticle.probeScript, nil until it answers): the URL field offers Reader from there.
+    var reader: NSView?
+    var readerScore: Double?
     /// Chrome-style hosting: the page's own window (nil until created, or for Alloy).
     var hostWindow: NSWindow? { browser.hostWindow }
     /// The window the page shows in: its Chrome window over the card (CEF's Chrome-style hosting) or the Cra window
@@ -283,6 +293,7 @@ final class BrowserManager: NSObject, @preconcurrency CraBrowserDelegate, WebKit
         self.clock = clock ?? LiveScheduler.shared
         super.init()
         PageMiddleClick.install()
+        PageLastClick.install()
         documentObserver = NotificationCenter.default.addObserver(forName: SidebarStore.documentReplaced, object: store, queue: nil) { [weak self] _ in
             MainActor.assumeIsolated { self?.reassertLivePages() }
         }
@@ -526,6 +537,15 @@ final class BrowserManager: NSObject, @preconcurrency CraBrowserDelegate, WebKit
             runtimes[previous]?.hiddenAt = clock.now
             // Where the page was scrolled to goes with its history.
             saveHistory(previous)
+            // A page in its own full screen leaves it as its tab goes out of sight, as in Arc and Chrome: ⌘T and Return
+            // from a video in full screen opened the new page in the window the video took full screen, with the sidebar
+            // hidden. The window comes back unless the user made it full screen first (PageFullscreenWindow), and the
+            // video goes to Picture in Picture as from any tab. A space switch takes it out too; a WebKit page's full
+            // screen is WebKit's own window and never comes through here.
+            if fullscreenTabs.remove(previous) != nil {
+                runtimes[previous]?.browser.exitFullscreen()
+                delegate?.browserManager(fullscreen: false, tabID: previous)
+            }
             if let copy = tabIDs.first(where: { !visibleTabIDs.contains($0) && isSplitCopy($0, of: previous) }) {
                 if !handOver(previous, to: copy) { hibernate(previous) }
             } else if autoPictureInPicture {
@@ -2098,6 +2118,10 @@ final class BrowserManager: NSObject, @preconcurrency CraBrowserDelegate, WebKit
         if !committed {
             browser.mainDocumentStarted()
             runtimes[id]?.historyTitle.leaves()
+            // A new document has the page's own words (#1201).
+            runtimes[id]?.onDeviceTranslation = nil
+            // Another page: Reader showed the one before (#1202).
+            leaveReader(id)
         }
         // Start-up phases: firstPageShown, then the page's navigation committed, then loaded.
         if committed, id == visibleTabID { Perf.phase("firstPageCommitted") }
@@ -2297,6 +2321,13 @@ final class BrowserManager: NSObject, @preconcurrency CraBrowserDelegate, WebKit
         delegate?.browserManagerDidUpdate(id)
     }
 
+    func browser(_ browser: CraBrowser, didNavigateWithinPageToURL url: String, replaced: Bool) {
+        guard let id = tabID(of: browser), !browser.isIncognito, let rt = runtimes[id], rt.discarded != true,
+              rt.historyTitle.movedWithinPage(to: url, replaced: replaced, at: clock.now) else { return }
+        // The document's title until the page sets the new page's, as Chromium's entry keeps it.
+        store.recordVisit(url: url, title: browser.currentTitle, profile: store.profileID(item: id))
+    }
+
     func browser(_ browser: CraBrowser, didFinishLoadingURL url: String, title: String, statusCode: Int) {
         // CEF ends the load of the page a discard just closed: nothing loaded, and nothing was visited (#214).
         guard let id = tabID(of: browser), runtimes[id]?.discarded != true else { return }
@@ -2304,6 +2335,7 @@ final class BrowserManager: NSObject, @preconcurrency CraBrowserDelegate, WebKit
         browser.mainDocumentFinished()
         if wasShowingLoad != browser.showsPageLoading { delegate?.browserManagerDidUpdate(id) }
         log(id, "loaded \(site(url, id, browser)) (HTTP \(statusCode))")
+        probeReader(id, browser)
         runtimes[id]?.historyTitle.finished(at: clock.now, visit: url)
         if statusCode != 0 { runtimes[id]?.extensionPageRetries = 0 }
         if let rt = runtimes[id] {
@@ -2435,7 +2467,8 @@ final class BrowserManager: NSObject, @preconcurrency CraBrowserDelegate, WebKit
         delegate?.browserManager(findAction: action)
     }
 
-    /// The tabs whose pages are in their own full screen (a video's): they leave it when they go (#636).
+    /// The tabs whose pages are in their own full screen (a video's): they leave it when they go (#636), and when
+    /// they go out of sight (show).
     private var fullscreenTabs: Set<UUID> = []
 
     func browser(_ browser: CraBrowser, didChangeFullscreen fullscreen: Bool) {
@@ -2584,9 +2617,10 @@ final class BrowserManager: NSObject, @preconcurrency CraBrowserDelegate, WebKit
     /// the blocked pop-ups opened together (BlockedPopups.openings); nil does that for a tab behind
     /// the page with "Open background tabs below the current tab" on (#532). `sourceSpace` is the space
     /// `source` is in, read before tabs opened together with this one moved the window: a favorite shared
-    /// by every space (#154) is in the window's space. Nil reads it now.
+    /// by every space (#154) is in the window's space. Nil reads it now. `inGroup`: where new tabs go in `source`'s group, for a link
+    /// ⌥⇧-clicked there (GroupLinkClick); it takes the place of the ⌘-click group and the slot below `source`.
     func openLinkTab(_ url: String, from source: UUID?, inBackground background: Bool, afterEarlierLinks: Bool? = nil,
-                     sourceSpace: UUID? = nil) {
+                     sourceSpace: UUID? = nil, inGroup: LinkTabPlacement.Slot? = nil) {
         // cra:// is Cra's scripting scheme (DevTools Protocol, key presses); a page must not drive it.
         if url.lowercased().hasPrefix("cra:") { return }
         let sourceSpace = sourceSpace ?? source.flatMap { store.spaceID(ofItem: $0) }
@@ -2609,7 +2643,7 @@ final class BrowserManager: NSObject, @preconcurrency CraBrowserDelegate, WebKit
         // closes it and shows `source` again (#273).
         // With Settings ▸ Links ▸ "Group links you ⌘-click" on, a link opened behind the page goes into a group with
         // the tab it came from (LinkGroupFolder, after Dia).
-        let grouped = background && !standalone ? source.flatMap { store.linkGroupSlot(for: $0) } : nil
+        let grouped = inGroup ?? (background && !standalone ? source.flatMap { store.linkGroupSlot(for: $0) } : nil)
         let slot = grouped ?? source.flatMap {
             store.linkTabSlot(below: $0, afterEarlierLinks: afterEarlierLinks ?? (background && store.settings.backgroundTabsBelowCurrent))
         }
@@ -2668,7 +2702,8 @@ final class BrowserManager: NSObject, @preconcurrency CraBrowserDelegate, WebKit
         // click goes where new tabs go, or with "Open background tabs below the current tab" on right below `source`,
         // after the tabs it opened before (#532), grouped with the tab it came from first with Settings ▸ Links ▸
         // "Group links you ⌘-click" on (LinkGroupFolder). From a tab in a Tidy Tabs group, where new tabs go is inside
-        // that group (LinkTabPlacement.inTabGroup). The order is CraCore's (LinkTabPlacement.popupSlots).
+        // that group (LinkTabPlacement.inTabGroup); with "Open folders on cards" on, from a tab in any group in Today,
+        // where new tabs go in that group, its top or its end (LinkTabPlacement.inGroup). The order is CraCore's (LinkTabPlacement.popupSlots).
         // Each kind is asked once, in order, until one gives a slot (asking can note a link for its ⌘-click group).
         var grouped: LinkTabPlacement.Slot?
         var slot: LinkTabPlacement.Slot?
@@ -2940,7 +2975,22 @@ final class BrowserManager: NSObject, @preconcurrency CraBrowserDelegate, WebKit
     func browser(_ browser: CraBrowser, opensPeekForURL url: String, shiftClick: Bool, newTab: Bool) -> Bool {
         // Incognito pages peek too, as in Arc; the Peek is on their off-the-record profile (#907).
         guard let id = tabID(of: browser) else { return false }
+        if shiftClick, opensTabInGroup(url, in: browser, tab: id) { return true }
         return delegate?.browserManagerOpensPeek(url: url, fromTab: id, pageURL: browser.currentURL, shiftClick: shiftClick, newTab: newTab) ?? false
+    }
+
+    /// Settings ▸ Links ▸ "⌥⇧-click opens tab in group" (GroupLinkClick, after Dia): a link ⌥⇧-clicked in a tab of a group,
+    /// which every engine reports as a Shift-click, opens as a tab where new tabs go in that group (its top or its end, as
+    /// "New tabs at the top" says), behind the page, as a ⌘-clicked
+    /// link opens one. No Peek opens, and the page stays where it is, as for a Peek. The keys are the click's own
+    /// (PageLastClick); the store decides (SidebarStore.groupLinkClickSlot).
+    private func opensTabInGroup(_ url: String, in browser: CraBrowser, tab id: UUID) -> Bool {
+        let click = PageLastClick.last(in: browser.containerView)
+        guard let slot = store.groupLinkClickSlot(url, from: id, clickModifiers: click.modifiers, clickAge: click.age) else { return false }
+        PageLastClick.taken()
+        log(id, "link ⌥⇧-clicked: a tab in its group")
+        openLinkTab(url, from: id, inBackground: true, inGroup: slot)
+        return true
     }
 
     /// Arc's ⌥⌘-click (Settings ▸ Links, #373): a link clicked with ⌥⌘ opens in a Little Window when the switch is
@@ -3268,5 +3318,45 @@ enum PageMiddleClick {
     }
 
     /// One click, one pane.
+    static func taken() { time = -1 }
+}
+
+/// The last left click (its release) or Return in any of Cra's windows: the view under it, the keys held and when. A
+/// ⌥⇧-click reaches Cra as a Shift-click, with no keys: the engine notes the same press for its own hooks (a ⌥⌘-click's
+/// Little Window, an Option-click's split) but doesn't hand it to the Peek's, so "⌥⇧-click opens tab in group" reads it
+/// here (GroupLinkClick).
+@MainActor
+enum PageLastClick {
+    private static weak var view: NSView?
+    private static var time: TimeInterval = -1
+    private static var modifiers: UInt = 0
+    private static var monitor: Any?
+
+    static func install() {
+        guard monitor == nil else { return }
+        monitor = NSEvent.addLocalMonitorForEvents(matching: [.leftMouseUp, .keyDown]) { event in
+            let click = event.type == .leftMouseUp
+            // Return and the keypad's Enter open a focused link as a click does.
+            guard click || event.keyCode == 36 || event.keyCode == 76, let window = event.window else { return event }
+            if click {
+                let root = window.contentView?.superview ?? window.contentView
+                view = root?.hitTest(event.locationInWindow)
+            } else {
+                view = window.firstResponder as? NSView
+            }
+            modifiers = event.modifierFlags.rawValue
+            time = event.timestamp
+            return event
+        }
+    }
+
+    /// Seconds since the last click or Return and its keys, when it landed in `page` (a page's view); age -1 when it
+    /// didn't. Split panes share a window, so the pane is the page under the click.
+    static func last(in page: NSView) -> (age: TimeInterval, modifiers: UInt) {
+        guard time >= 0, let view, view.isDescendant(of: page) else { return (-1, 0) }
+        return (ProcessInfo.processInfo.systemUptime - time, modifiers)
+    }
+
+    /// One click, one tab.
     static func taken() { time = -1 }
 }

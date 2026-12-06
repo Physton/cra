@@ -106,6 +106,20 @@ struct MobileChromeTests {
         #expect(incognito >= MobileSearchSheet.incognitoTrailingInset + 28 + MobileSearchSheet.incognitoLabelGap + 52)
     }
 
+    /// While the field is empty its text area stops short of the mic, so a right-to-left keyboard's
+    /// "Search..." and caret, at the right end, sit left of the mic and the incognito mask rather
+    /// than on them. Once typed, the clear button's 49 pt again.
+    @Test(.bug("https://github.com/VictorKildahl/cra/issues/1243"))
+    func theEmptyFieldsTextStopsShortOfTheMic() {
+        let field = CGRect(x: 0, y: 0, width: 360, height: 48)
+        let mic = MobileSearchSheet.micFrame(field: field)
+        let reserve = MobileSearchSheet.textTrailingReserve(incognitoWordWidth: nil, maskWidth: 28, micShown: true)
+        let textEnd = field.maxX - reserve
+        #expect(textEnd <= mic.midX - MobileSearchSheet.micGlyphHalfWidth - MobileSearchSheet.micTextGap)
+        #expect(textEnd < MobileSearchSheet.incognitoToggleFrame(field: field).minX)
+        #expect(MobileSearchSheet.textTrailingReserve(incognitoWordWidth: nil, maskWidth: 28, micShown: false) == 49)
+    }
+
     /// A drawer pulled up and let go heads for its open place at once instead of waiting where the
     /// finger left it for the keyboard, which froze it for a moment after a flick.
     @Test func aDrawerLetGoHeadsForItsPlaceBeforeTheKeyboardComes() {
@@ -1195,6 +1209,29 @@ struct MobileTabCarouselTests {
         #expect(MobileTabCarousel.restingIndex(position: 1.69, velocity: 1260, start: 2, count: 5, in: screen) == 1)
         // A short flick from a card still reaches the next one.
         #expect(MobileTabCarousel.restingIndex(position: 2.05, velocity: -400, start: 2, count: 5, in: screen) == 3)
+    }
+
+    /// A fast flick from a third of the way in carries 5–6 cards in Arc Search; Cra's coasted
+    /// a tenth of a second at any speed, so it took a long drag from the edge to get there. Up to
+    /// the recording's hardest flick a flick still moves one card.
+    @Test(.bug("https://github.com/VictorKildahl/cra/issues/1218"))
+    func aFastFlickCarriesSeveralCards() {
+        let phone = CGSize(width: 393, height: 852)
+        // From a third of the way between cards 9 and 8 of twelve, towards older tabs.
+        for (speed, least, most) in [(CGFloat(3500), 4, 5), (4000, 5, 6), (5000, 6, 8)] {
+            let index = MobileTabCarousel.restingIndex(position: 8.67, velocity: speed, start: 9, count: 12, in: phone)
+            #expect((least...most).contains(9 - index), "\(speed) pt/s carried \(9 - index) cards")
+        }
+        #expect(MobileTabCarousel.restingIndex(position: 8.67, velocity: 1970, start: 9, count: 12, in: phone) == 8)
+        #expect(MobileTabCarousel.flickReach(speed: -4000) == MobileTabCarousel.flickReach(speed: 4000))
+        // The row starts its coast at the finger's speed and slows into the card without passing it.
+        let pitch = MobileTabCarousel.pitch(in: phone)
+        let from: CGFloat = 8.67, velocity = -4000 / pitch
+        let index = MobileTabCarousel.restingIndex(position: from, velocity: 4000, start: 9, count: 12, in: phone)
+        let coast = MobileTabCarousel.Settle(from: from, velocity: velocity, target: CGFloat(index))
+        let dt = 0.0001
+        #expect(abs((coast.position(after: dt) - from) / dt - velocity) < 0.01, "it starts at the finger's speed")
+        #expect(stride(from: 0.0, to: 4, by: 1.0 / 60).allSatisfy { coast.position(after: $0) >= coast.target })
     }
 
     /// Let go, Arc Search's row keeps the finger's speed and slows into the card's place by the
