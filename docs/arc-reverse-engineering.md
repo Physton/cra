@@ -34,6 +34,11 @@ Legend: [O] observed in shipped artifact or data file, [I] inference, [U] unknow
 - [O] Every space owns one pinned container and one unpinned ("Today") container; ordering = childrenIds; folders nest via parentID.
 - [O] A pinned tab keeps savedURL/savedTitle as its home; strings: resetTab, resetCurrentTab, replacePinnedTab,
   PinnedTabNavigationProfile, renamePinnedTabsEnabled=1.
+- [O live] Arc 1.177.0, 5 Dec 2026 (a page on 127.0.0.1, then its server stopped and a reload failed with connection
+  refused): while the error page shows, the row shows the host, 127.0.0.1. StorableSidebar.json keeps the last good
+  page's savedTitle through the failure, and the row shows that title again when the page loads. Cra saved the error
+  page's title as the tab's name. Cra: ErrorPageTitle and SidebarItem.errorPageTitle, pinned by ErrorPageTitleTests
+  and Tests/Scenarios/failed-page-keeps-title.scenario.
 - [O] Section chrome: UnpinnedSectionDivider/Header (the line between pinned and Today), SidebarClearButton,
   SidebarTidyButton, SidebarPlusButton (new tab button with menu: newTab/newFolder/newEasel/newNote/newSpace),
   PinnedSectionExpansionState, spacesWithCollapsedPinnedSections.
@@ -3543,6 +3548,12 @@ curves fitted per frame. "p" = Library reveal progress, 0 = space, 1 = Library o
 - [O, #942, the reporter's second recording] Past the Library (rubber band) the rail flexes: 48 pt of overscroll
   moved the Media label, the grid and the rail panel's right edge 48 pt, and its left edge none (the panel's
   gradient stretches). Cra: `LibrarySwipe.railStretch`, the rail's wash reaching back to the column's edge.
+- [O, #1254 follow-up] In the [docked-sidebar comparison](https://github.com/user-attachments/assets/b4c0a097-d02c-4646-b9a7-6c714631fd6d)
+  (Arc is the right column; times are clip timestamps, not settle measurements), the Space's window controls are clear at
+  1.33 s, faint under the incoming Filter at 1.58 s, and gone at 2.08 s. The Library's controls come in on its own row
+  at 2.17 s. In the Cra 0.1.65 reference (left column) the controls stay bright in a fixed position above Search and Filter.
+  Cra uses the existing Space row fade for the outgoing controls, and the Library row's offset for the incoming ones;
+  this does not change the swipe travel, settle or the hidden-sidebar transition.
 - [O, #942] An incognito window swipes into its Library too, and that Library has Media, Downloads and Easels only
   (the reporter). Cra: `LibrarySwipe.pages(incognito:blank:)`, `LibraryPage.offered(incognito:)`.
 - [O] Commit, slow release (no velocity): p > 0.5. 412 px (p 0.494) snaps back, 424 px (0.508) opens; the same 0.5
@@ -5302,6 +5313,10 @@ ScreenCaptureKit region recorder that also drives the pointer and logs each move
   during the wait; it used to delay the first frame), and the spring starts 25 ms late so its first frames reach
   the screen (they appeared 25–55 % out). Cra measured after (120 fps, built-in display): first frame ~165–185 ms
   after the pointer arrives, at 16 %, then Arc's curve a frame ahead; the 86 ms brush shows nothing.
+  #1229 (reporter, 60 fps, same Mac: Arc ~0.25 s, Cra ~0.38 s from the edge to the first move): a pointer resting
+  in the strip sends no events, so the wait ended at the poll's next look, 0–43 ms after the 0.1 s with its 10 ms
+  tolerance (~20 ms on average). `FloatingSidebarRevealDwell.due` now says when it ends and the controller looks
+  once then, with no tolerance (`lookWhenTheWaitEnds`).
 - [O 120 fps] Reveal motion (right edge per frame, jump-in): 2, 64, 99, 132, 162, 188, 209, 227, 241, ·, 260, 265,
   269, 271, 273 (peak ~117 ms), back to 269 by ~230 ms. Fitted spring (mass 1): stiffness 759, damping 46.3,
   initial velocity 23.3 (ζ 0.84), every frame within 9 pt.
