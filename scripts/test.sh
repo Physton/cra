@@ -87,6 +87,7 @@ if [ "${1:-}" != core ]; then
   suite "DNS provider menu" scripts/test-dns-provider-menu.sh
   suite "Policies" scripts/test-policies.sh
   suite "Import skipped list" scripts/test-skipped-list.sh
+  suite "Import lists" scripts/test-import-list.sh
   suite "Content blocker" scripts/test-content-blocker.sh
   suite "WebKit stores" scripts/test-webkit-stores.sh
   suite "WebKit media presentations" scripts/test-webkit-media.sh
@@ -120,6 +121,7 @@ if [ "${1:-}" != core ]; then
   suite "CEF download" python3 Tests/test_cef_download.py
   suite "CEF update check" python3 Tests/test_cef_update_check.py
   suite "Sponsors" python3 Tests/test_sponsors.py
+  suite "CI retry of jobs no runner took" python3 Tests/test_ci_unstarted_jobs.py
   suite "Harness compile cache" scripts/test-harness-cache.sh
   suite "Harness incremental builds" scripts/test-harness-incremental.sh
   suite "App icon cache" scripts/test-app-icon-cache.sh
