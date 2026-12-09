@@ -23,6 +23,7 @@ final class AppIconManager {
         let known = Self.presets.contains { $0.id == stored } || (stored == Self.customID && custom != nil)
         selectedID = known ? stored : Self.defaultID
         customImage = custom
+        launchedWithArgument = UserDefaults.standard.volatileDomain(forName: UserDefaults.argumentDomain)[Keys.selected] != nil
     }
 
     /// The picked icon as the Dock tile gets it, nil while the Dock draws the bundle's own (Segments, in the
@@ -38,6 +39,37 @@ final class AppIconManager {
 
     /// How often applicationIconImage was set this launch, for cra://debug?dockTile (sets=, #739).
     @ObservationIgnored private var applicationIconSets = 0
+
+    /// The Dock was given the pick as macOS draws it in the icon style, not its picture (#1399), for
+    /// cra://debug?dockTileArt.
+    @ObservationIgnored private var dockImageDrawnByMacOS = false
+
+    /// Whether the drawing the plug-in shows after Cra quits is the pick as it is drawn now, and what was done to the
+    /// defaults for it, for cra://debug?dockTileKept.
+    @ObservationIgnored private var keptDrawing = false
+    @ObservationIgnored private var keptDrawingRecord: AppIconBundle.KeptDrawingRecord?
+
+    /// Whether the pick is the one in Cra's defaults, which the plug-in reads: not one a launch was given as an
+    /// argument (-appIcon, as the scenarios pass it), and not one picked since without being remembered.
+    private var remembered: Bool {
+        AppIconBundle.pickIsRemembered(launchedWithArgument: launchedWithArgument, lastPickRemembered: lastPickRemembered)
+    }
+    @ObservationIgnored private let launchedWithArgument: Bool
+    @ObservationIgnored private var lastPickRemembered: Bool?
+
+    /// Counts the drawings handed to drawingQueue, so one that is saved after a later pick doesn't report as the
+    /// current pick's.
+    @ObservationIgnored private var drawingsKept = 0
+
+    /// Counts the icon style changes (System Settings > Appearance), so Settings > Icon draws a layered pick again:
+    /// image(for:) reads it.
+    private var iconStyleChanges = 0
+
+    /// What macOS drew for the layered picks, until the icon style changes: Settings > Icon asks at every pick, and each
+    /// is a 512 px drawing.
+    @ObservationIgnored private var drawings: [String: NSImage] = [:]
+
+    @ObservationIgnored private var iconStyleObserver: IconStyleObserver?
 }
 
 extension AppIconManager {
@@ -76,6 +108,8 @@ extension AppIconManager {
     private enum Keys {
         static let selected = "appIcon"
         static let customPath = "appIconCustomPath"
+        static let drawnID = "appIconDrawnID"
+        static let drawnPath = "appIconDrawnPath"
     }
 
     private static var changedNotification: Notification.Name {
@@ -84,12 +118,30 @@ extension AppIconManager {
 
     private static var customURL: URL { AppPaths.file("AppIcon.png") }
 
+    /// The layered pick as macOS last drew it for the Dock, kept for the Dock tile plug-in: in the Dock's plug-in host
+    /// NSWorkspace draws nothing for the pick's bundle, which left an empty tile whenever the plug-in drew it.
+    private static var drawnURL: URL { AppPaths.file("AppIconDrawn.png") }
+
     /// At start-up, before the Dock first draws the running app's tile. A Finder icon 0.1.54 or 0.1.55 put on
     /// Cra.app comes off (#724).
     func applyAtLaunch() {
         bundleIconStale = Self.hasFinderIcon(Bundle.main.bundleURL)
+        // Before applyToBundle: its note is lost if the take-off finishes before CraLog.startSession opens the log, which
+        // is how long the main thread takes from here, and registering the observer took long enough to lose it.
+        iconStyleObserver = IconStyleObserver { [weak self] in self?.iconStyleChanged() }
         setDockImage()
         applyToBundle()
+    }
+
+    /// The icon style changed. The Dock redraws the bundle's own icon by itself, but a pick macOS drew for the app is a
+    /// picture of the style it was drawn in, so it is drawn and given again (#1399).
+    func iconStyleChanged() {
+        drawings = [:]
+        iconStyleChanges += 1
+        guard Self.layeredBundle(for: selectedID) != nil else { return }
+        setDockImage()
+        notifyDockTile()
+        CraLog.note("app icon: \(selectedID) drawn again in the icon style")
     }
 
     /// Cra just came back to the Dock (Keep Cra in the menu bar, #231). macOS registers the app
@@ -103,7 +155,38 @@ extension AppIconManager {
     func image(for id: String) -> NSImage? {
         // app-icons/segments.png (macOS 14, 15) and segments-glass.png (macOS 26, the Icon Composer icon) are the bundled
         // icon on the grid, for the picker; the Dock draws the bundle's own icon itself (apply(), #865).
-        id == Self.customID ? customImage : imageURL(for: id).flatMap(NSImage.init(contentsOf:))
+        if id == Self.customID { return customImage }
+        _ = iconStyleChanges
+        if let bundle = Self.layeredBundle(for: id) {
+            if let drawn = drawings[id] { return drawn }
+            if let drawn = Self.drawnByMacOS(bundle) { drawings[id] = drawn; return drawn }
+        }
+        return imageURL(for: id).flatMap(NSImage.init(contentsOf:))
+    }
+
+    private static var macOSMajor: Int { ProcessInfo.processInfo.operatingSystemVersion.majorVersion }
+
+    /// app-icons/<id>.prefPane when macOS draws the pick from its Icon Composer icon (AppIconBundle.drawsLayered). A
+    /// build without it (`swift build` alone; scripts/build.sh and scripts/dev.sh make it) gets the picture.
+    private static func layeredBundle(for id: String) -> URL? {
+        guard AppIconBundle.drawsLayered(id, macOSMajor: macOSMajor) else { return nil }
+        return Bundle.main.url(forResource: id, withExtension: AppIconBundle.layeredBundleExtension, subdirectory: "app-icons")
+    }
+
+    /// The bundle's icon as macOS draws it now, in the icon style, at the pictures' 512 px. Drawn into a bitmap here:
+    /// the image NSWorkspace gives draws in whatever style is current each time it's drawn, and what the Dock got should
+    /// change only when it is given again (iconStyleChanged).
+    private static func drawnByMacOS(_ bundle: URL) -> NSImage? {
+        let px = 512
+        guard let rep = bitmap(px), let ctx = NSGraphicsContext(bitmapImageRep: rep) else { return nil }
+        NSGraphicsContext.saveGraphicsState()
+        NSGraphicsContext.current = ctx
+        ctx.imageInterpolation = .high
+        NSWorkspace.shared.icon(forFile: bundle.path).draw(in: NSRect(x: 0, y: 0, width: px, height: px))
+        NSGraphicsContext.restoreGraphicsState()
+        let image = NSImage(size: NSSize(width: px, height: px))
+        image.addRepresentation(rep)
+        return image
     }
 
     private func imageURL(for id: String) -> URL? {
@@ -119,6 +202,7 @@ extension AppIconManager {
         guard id == Self.defaultID || id == Self.customID || Self.presets.contains(where: { $0.id == id }) else { return }
         guard id != Self.customID || customImage != nil else { return }
         selectedID = id
+        lastPickRemembered = remember
         if remember { UserDefaults.standard.set(id, forKey: Keys.selected) }
         apply()
     }
@@ -221,6 +305,8 @@ extension AppIconManager {
     private func setDockImage() {
         dockImage = AppIconBundle.dockImage(picked: selectedID, defaultID: Self.defaultID, bundleIconStale: bundleIconStale)
             .flatMap(image(for:))
+        dockImageDrawnByMacOS = dockImage != nil && Self.layeredBundle(for: selectedID) != nil
+        keepDrawing()
         // Setting applicationIconImage puts AppKit's image view on the tile in place of
         // Chromium's download view, whose badge would then be gone until Cra quits; it goes
         // back, drawing the new icon. nil puts the bundle's icon back.
@@ -234,6 +320,68 @@ extension AppIconManager {
         if let chromiumView {
             NSApp.dockTile.contentView = chromiumView
             NSApp.dockTile.display()
+        }
+    }
+
+    /// Encoding and writing the drawing, off the main thread and one after another, so an older drawing never lands on
+    /// a newer one.
+    private static let drawingQueue = DispatchQueue(label: "dk.kildahl.cra.app-icon-drawing", qos: .utility)
+
+    /// The drawing goes into this copy's data folder. The defaults, which a test copy shares with the installed Cra,
+    /// only name it for a remembered pick (AppIconBundle.keptDrawingRecord), and only once the file is written.
+    private func keepDrawing() {
+        keptDrawing = false
+        keptDrawingRecord = nil
+        drawingsKept += 1
+        guard dockImageDrawnByMacOS, let drawing = dockImage?.cgImage(forProposedRect: nil, context: nil, hints: nil) else { return }
+        let kept = drawingsKept, id = selectedID, remembered = remembered, url = Self.drawnURL
+        Self.drawingQueue.async {
+            guard let png = NSBitmapImageRep(cgImage: drawing).representation(using: .png, properties: [:]),
+                  (try? png.write(to: url, options: .atomic)) != nil else { return }
+            let defaults = UserDefaults.standard
+            let record = AppIconBundle.keptDrawingRecord(remembered: remembered, recordedPath: defaults.string(forKey: Keys.drawnPath),
+                                                         path: url.path)
+            switch record {
+            case .write:
+                defaults.set(id, forKey: Keys.drawnID)
+                defaults.set(url.path, forKey: Keys.drawnPath)
+            case .forget:
+                defaults.removeObject(forKey: Keys.drawnID)
+                defaults.removeObject(forKey: Keys.drawnPath)
+            case .leave:
+                break
+            }
+            DispatchQueue.main.async {
+                MainActor.assumeIsolated {
+                    let manager = AppIconManager.shared
+                    // The plug-in read the defaults at the pick, before this drawing was in them, and keeps what it
+                    // showed then until it is told again.
+                    manager.notifyDockTile()
+                    CraLog.note("app icon: \(id) drawing kept, Dock tile told")
+                    guard manager.drawingsKept == kept else { return }
+                    manager.keptDrawing = true
+                    manager.keptDrawingRecord = record
+                }
+            }
+        }
+    }
+
+    /// For cra://debug?dockTileArt=<label>: how the Dock was given the pick: macos (drawn by macOS from the bundle's
+    /// icon), picture, or none (left to the Dock).
+    func dockTileArtReadout() -> String {
+        dockImage == nil ? "none" : dockImageDrawnByMacOS ? "macos" : "picture"
+    }
+
+    /// For cra://debug?dockTileKept=<label>: whether the pick's drawing is kept for the plug-in, and what was done to
+    /// the defaults (write, forget, leave; none when nothing was kept), read after the drawings queued before it.
+    func logKeptDrawing(_ label: String) {
+        Self.drawingQueue.async {
+            DispatchQueue.main.async {
+                MainActor.assumeIsolated {
+                    let manager = AppIconManager.shared
+                    CraLog.note("dock tile kept \(label): \(manager.keptDrawing ? 1 : 0) record=\(manager.keptDrawingRecord.map { "\($0)" } ?? "none")")
+                }
+            }
         }
     }
 
@@ -345,5 +493,27 @@ extension AppIconManager {
         let scale = fill ? max(rect.width / size.width, rect.height / size.height) : min(rect.width / size.width, rect.height / size.height)
         let w = size.width * scale, h = size.height * scale
         return NSRect(x: rect.midX - w / 2, y: rect.midY - h / 2, width: w, height: h)
+    }
+}
+
+/// Calls back on the main thread when the icon style (System Settings > Appearance > Icon & widget style: Default,
+/// Dark, Clear, Tinted) changes. Nothing is posted for it; the global default that holds it changes, and macOS tells a
+/// key-value observer of the standard defaults, which read the global domain (#1399).
+private final class IconStyleObserver: NSObject {
+    private static let key = "AppleIconAppearanceTheme"
+    private let changed: @MainActor () -> Void
+
+    init(_ changed: @escaping @MainActor () -> Void) {
+        self.changed = changed
+        super.init()
+        UserDefaults.standard.addObserver(self, forKeyPath: Self.key, options: [], context: nil)
+    }
+
+    deinit { UserDefaults.standard.removeObserver(self, forKeyPath: Self.key) }
+
+    override func observeValue(forKeyPath keyPath: String?, of object: Any?, change: [NSKeyValueChangeKey: Any]?,
+                               context: UnsafeMutableRawPointer?) {
+        let changed = changed
+        DispatchQueue.main.async { MainActor.assumeIsolated { changed() } }
     }
 }

@@ -57,7 +57,32 @@ extension AppDelegate {
             let id = main.browsers.visibleTabID
             let view = id.flatMap { main.browsers.runtime(for: $0) }?.browser.containerView
             let inCard = id.map { !main.browsers.waitsForItsPane($0) && view?.window === main.window } ?? false
-            CraLog.note("page drawn \(label): inCard=\(inCard ? 1 : 0) drawn=\(hosts(view?.layer) ? 1 : 0)")
+            CraLog.note("page drawn \(label): inCard=\(inCard ? 1 : 0) drawn=\(hosts(view?.layer) ? 1 : 0)\(Self.pageFrameReadout(view))")
+            return true
+        }
+        // pageClick=<label>&x=<pt>&y=<pt>: a mouse press and release at that point of the front tab's page (top left
+        // origin), handed to the page's view as AppKit hands it a click it hit-tested there, not through Chromium's
+        // input as page_click goes. With Cra in the background (scenarios) the window drops a click sent to it (#1431).
+        if let label = dict["pageClick"] {
+            let id = main.browsers.visibleTabID
+            let container = id.flatMap { main.browsers.runtime(for: $0) }?.browser.containerView
+            guard let container, let page = EmbeddedPages.renderView(in: container), let window = page.window else {
+                CraLog.note("page click \(label): no page")
+                return true
+            }
+            let x = Double(dict["x"] ?? "") ?? Double(page.bounds.midX)
+            let y = Double(dict["y"] ?? "") ?? Double(page.bounds.midY)
+            let flipped = page.isFlipped ? y : Double(page.bounds.height) - y
+            let at = page.convert(NSPoint(x: x, y: flipped), to: nil)
+            let time = ProcessInfo.processInfo.systemUptime
+            for type in [NSEvent.EventType.leftMouseDown, .leftMouseUp] {
+                if let e = NSEvent.mouseEvent(with: type, location: at, modifierFlags: [], timestamp: time,
+                                              windowNumber: window.windowNumber, context: nil, eventNumber: 0,
+                                              clickCount: 1, pressure: type == .leftMouseDown ? 1 : 0) {
+                    if type == .leftMouseDown { page.mouseDown(with: e) } else { page.mouseUp(with: e) }
+                }
+            }
+            CraLog.note("page click \(label): sent at \(Int(x)),\(Int(y)) hit=\(window.contentView?.hitTest(at).map { String(describing: type(of: $0)) } ?? "none")")
             return true
         }
         // actionState=<extension id>: what the extension set on its toolbar action, as Cra's buttons show it
@@ -429,6 +454,8 @@ extension AppDelegate {
         if let v = dict["translucentSidebar"] { store.settings.translucentSidebar = v == "on"; return true }
         // reduceTransparency=on|off|system: stands in for System Settings ▸ Accessibility ▸ Display ▸ Reduce transparency.
         if let v = dict["reduceTransparency"] { ReduceTransparency.shared.force(v == "system" ? nil : v == "on"); return true }
+        // reduceMotion=on|off|system: stands in for System Settings ▸ Accessibility ▸ Display ▸ Reduce motion.
+        if let v = dict["reduceMotion"] { ReduceMotion.force(v == "system" ? nil : v == "on"); return true }
         // nowPlayingTint=arc|theme: Settings ▸ Tabs ▸ "Player in the space's colour" switched (Ideas #366).
         if let v = dict["nowPlayingTint"].flatMap(NowPlayingTint.init(rawValue:)) { store.settings.nowPlayingTint = v; return true }
         // sidebarPlayer=on|off: Settings ▸ Tabs ▸ "Sidebar player" switched (#1317).
@@ -503,6 +530,8 @@ extension AppDelegate {
         // narrowSidebarOn=1|0: Settings ▸ Tabs ▸ "Fit more in a narrow sidebar" switched (Discussions #988).
         // spaceDock=<label>: "space dock <label>: <mark>@<width> … buttons=<library><plus>", the window's dock.
         if let v = dict["narrowSidebarOn"] { store.settings.narrowSidebar = v == "1"; return true }
+        // favoritesPerRow=<n>: Settings ▸ Tabs ▸ Favorites per row moved there, as the slider does (Discord #help, Abid).
+        if let v = dict["favoritesPerRow"].flatMap(Int.init) { store.settings.favoritesPerRow = FavoritesLayout.clampedPerRow(v); return true }
         // favoritesGrid=<label>: "favorites grid <label>: tiles=<n> perRow=<k> tile=<w>x<h>", the shown favorites.
         if let label = dict["favoritesGrid"] {
             CraLog.note("favorites grid \(label): \(FavoritesGridView.debugGrid(ui: main.sidebarUI) ?? "none")")
@@ -770,5 +799,24 @@ extension AppDelegate {
             return true
         }
         return false
+    }
+
+    /// pageDrawn's placement part (#1431): where the page's view sits in its tab's card, and where Chromium's
+    /// CALayerHost (the page's frames) sits under that view. An adopted page drew its whole frame shifted.
+    static func pageFrameReadout(_ container: NSView?) -> String {
+        guard let container, let page = EmbeddedPages.renderView(in: container), let layer = page.layer else { return "" }
+        func find(_ l: CALayer) -> CALayer? {
+            if String(describing: type(of: l)) == "CALayerHost" { return l }
+            for s in l.sublayers ?? [] { if let f = find(s) { return f } }
+            return nil
+        }
+        let inCard = page.convert(page.bounds, to: container)
+        var line = " view=\(Int(inCard.minX)),\(Int(inCard.minY)) \(Int(page.bounds.width))x\(Int(page.bounds.height))"
+        if let host = find(layer) {
+            let r = host.convert(host.bounds, to: layer)
+            let top = layer.isGeometryFlipped || page.isFlipped ? r.minY : layer.bounds.height - r.maxY
+            line += " host=\(Int(r.minX)),\(Int(top)) \(Int(r.width))x\(Int(r.height))"
+        }
+        return line
     }
 }

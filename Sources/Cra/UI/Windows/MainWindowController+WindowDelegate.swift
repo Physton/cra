@@ -83,7 +83,7 @@ extension MainWindowController {
 
     /// A page handed over by a window that is closing.
     func takePage(_ rt: TabRuntime) {
-        browsers.adopt(rt.browser, for: rt.tabID, from: "another window's")
+        browsers.adopt(rt)
         refresh()
     }
 
@@ -120,11 +120,13 @@ extension MainWindowController {
         // full screen changes the window's frame, and saveFrameNow keeps a full-screen one out.
         if let windowedFrame { store.updateWindow(windowID) { $0.frame = NSStringFromRect(windowedFrame) } }
         CraLog.note("full screen: entering")
+        fullScreenTransitioning = true
         updateFullscreenLayout(.willEnter)
         (window as? CraWindow)?.fullScreenChanged()
     }
     func windowWillExitFullScreen(_ notification: Notification) {
         CraLog.note("full screen: leaving")
+        fullScreenTransitioning = true
         updateFullscreenLayout(.willExit)
         (window as? CraWindow)?.fullScreenWillExit()
     }
@@ -133,17 +135,27 @@ extension MainWindowController {
         // in a black full-screen Space (#1289, #1318), which this line shows in a diagnostics export.
         if let w = window {
             let screen = w.screen?.frame ?? .zero
+            let fills = FullScreenEntry.fills(window: w.frame, screen: screen, topInset: w.screen?.safeAreaInsets.top ?? 0)
             CraLog.note(String(format: "full screen: in, window %.0fx%.0f on a %.0fx%.0f screen (%@)", w.frame.width, w.frame.height,
-                               screen.width, screen.height, w.frame == screen ? "fills it" : "doesn't fill it"))
+                               screen.width, screen.height, fills ? "fills it" : "doesn't fill it"))
         }
         updateFullscreenLayout(.didEnter)
         (window as? CraWindow)?.fullScreenChanged()
         shell.needsLayout = true
+        floatingSidebar?.windowFullScreenChanged()
         // Remembered for the next launch (#426), unless a page's video took the window there.
         if !pageFullscreenWindow.enteredForPage { store.updateWindow(windowID) { $0.fullScreen = true } }
+        fullScreenTransitioning = false
+        windowFullscreenEscape.reset()
+        let restored = restoringFullScreen
+        restoringFullScreen = false
         if let toast = pendingNoticeToast {
             pendingNoticeToast = nil
             showNoticeToast(toast)
+        } else if let toast = WindowFullscreenEscape.entryToast(enteredForPage: pageFullscreenWindow.enteredForPage, restored: restored) {
+            // The user's own full screen (#1398): Arc says how to leave it, as for a page's.
+            CraLog.note("window notice: \(toast.text)")
+            showToast(toast.text)
         }
         runAfterFullScreen()
         // The launch restore's next window waits for this transition to end.
@@ -156,16 +168,21 @@ extension MainWindowController {
     // fill a window that stayed one.
     func windowDidFailToEnterFullScreen(_ window: NSWindow) {
         CraLog.note("full screen: failed to enter")
+        fullScreenTransitioning = false
+        restoringFullScreen = false
         updateFullscreenLayout(.didFailToEnter)
         (self.window as? CraWindow)?.fullScreenChanged()
+        floatingSidebar?.windowFullScreenChanged()
         if pageFullscreenWindow.windowFailedToEnterFullScreen(), let id = contentFullscreenTab {
             browsers.runtime(for: id)?.browser.exitFullscreen()
         }
-        runAfterFullScreen()
+        entryFailed()
+        // The launch restore's queue lets this window's turn pass (and tries it once more at the queue's end).
         app.fullScreenRestoreEnded(windowID, entered: false)
     }
     func windowDidFailToExitFullScreen(_ window: NSWindow) {
         CraLog.note("full screen: failed to leave")
+        fullScreenTransitioning = false
         updateFullscreenLayout(.didFailToExit)
         (self.window as? CraWindow)?.fullScreenChanged()
         // Asked to close (#1238): it closes all the same.
@@ -173,6 +190,7 @@ extension MainWindowController {
     }
     func windowDidExitFullScreen(_ notification: Notification) {
         CraLog.note("full screen: left")
+        fullScreenTransitioning = false
         (window as? CraWindow)?.showLightsAsAppKitDoes()
         updateFullscreenLayout(.didExit)
         (window as? CraWindow)?.fullScreenChanged()
@@ -185,7 +203,9 @@ extension MainWindowController {
         contentFullscreenTab = nil
         if shell.contentFullscreen { shell.contentFullscreen = false }
         floatingSidebar?.sidebarVisibilityChanged()
+        floatingSidebar?.windowFullScreenChanged()
         pageFullscreenWindow.windowLeftFullScreen()
+        windowFullscreenEscape.reset()
         shell.needsLayout = true
         // Out of full screen to close (#1238): now it closes, after AppKit has finished with the way out.
         if leavingFullScreenToClose { DispatchQueue.main.async { [weak self] in self?.closeAfterLeavingFullScreen() } }
@@ -643,12 +663,19 @@ extension MainWindowController {
     /// `then` runs once the window is on its full-screen Space (a new window's command bar, #528),
     /// or right away when it doesn't go there.
     func enterSavedFullScreen(then: (() -> Void)? = nil) {
+        guard !isTornDown else { return }
         guard let window else { then?(); return }
         let inFullScreen = window.styleMask.contains(.fullScreen)
         switch fullScreenEntry.ask(visible: window.isVisible, wantsFullScreen: store.window(windowID).fullScreen,
-                                   inFullScreen: inFullScreen) {
+                                   inFullScreen: inFullScreen, onActiveSpace: window.isOnActiveSpace) {
         case .skip:
             then?()
+        case .notYet:
+            // Asked in the turn that showed it, before it is on the Space it shows on: on macOS 27 AppKit then made the
+            // full-screen Space and failed the entry, leaving the window windowed in it (#1289).
+            DispatchQueue.main.asyncAfter(deadline: .now() + FullScreenEntry.askAgainAfter) { [weak self] in
+                self?.enterSavedFullScreen(then: then)
+            }
         case .wait:
             // ⌘N asks with its command bar and the window asks again as it shows; toggling again mid-move left the
             // window window-sized in a black Space on macOS 27 (#1289). What this ask wanted joins the first one's.
@@ -658,17 +685,52 @@ extension MainWindowController {
                 afterFullScreen = { earlier?(); then() }
             }
         case .toggle:
-            CraLog.note("full screen ask: entering")
+            CraLog.note("full screen ask: entering (\(window.isOnActiveSpace ? "on" : "not on") the active Space)")
             afterFullScreen = then
-            window.toggleFullScreen(nil)
+            // On a later turn, as Chromium posts its own toggle: the turn that showed the window has ended by then.
+            DispatchQueue.main.async { [weak self] in
+                guard let self, !self.isTornDown, let window = self.window else { return }
+                if Self.failFullScreenEntryForTests > 0 {
+                    // Scenarios: AppKit fails the entry, as it did on macOS 27 (#1289).
+                    Self.failFullScreenEntryForTests -= 1
+                    self.windowDidFailToEnterFullScreen(window)
+                    return
+                }
+                self.restoringFullScreen = true
+                window.toggleFullScreen(nil)
+            }
         }
     }
 
+    /// Scenarios (#1289): how many of Cra's own full-screen entries AppKit fails, as macOS 27 failed ⌘N's
+    /// (cra://debug?failFullScreenEntry=<n>).
+    static var failFullScreenEntryForTests = 0
+
+    /// The window got to full screen: what was to happen there happens.
     private func runAfterFullScreen() {
         fullScreenEntry.ended()
         let then = afterFullScreen
         afterFullScreen = nil
         then?()
+    }
+
+    /// AppKit failed the entry. Cra's own (enterSavedFullScreen's) is tried once more when the move has settled; after
+    /// that, what was to happen there happens in the window as it is. The person's own (the green button) is left failed.
+    private func entryFailed() {
+        let ours = fullScreenEntry.entering
+        guard ours, fullScreenEntry.failed(screenLocked: Self.screenIsLocked) == .retry else {
+            if !ours { fullScreenEntry.ended() }
+            let then = afterFullScreen
+            afterFullScreen = nil
+            then?()
+            return
+        }
+        CraLog.note("full screen: failed to enter, trying once more")
+        let then = afterFullScreen
+        afterFullScreen = nil
+        DispatchQueue.main.asyncAfter(deadline: .now() + FullScreenEntry.retryAfter) { [weak self] in
+            self?.enterSavedFullScreen(then: then)
+        }
     }
 
     /// The window closed while others stay open: its pages close (the tabs stay in

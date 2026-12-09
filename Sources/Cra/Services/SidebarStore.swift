@@ -260,6 +260,10 @@ final class SidebarStore {
     /// Pinned tabs (or favorites) closed while open, kept in the sidebar and unloaded.
     /// ⇧⌘T and ⌘Z reopen them, in reverse chronological order with archived tabs and Peek.
     private(set) var closedPinnedTabs: [ReopenClosedTab.ClosedPinnedTab] = []
+    /// The tabs closed in incognito windows, in memory only, for ⇧⌘T there (#1369).
+    @ObservationIgnored private var closedIncognito = IncognitoClosedTabs()
+    /// How many tabs closed in incognito windows ⇧⌘T can still bring back.
+    var closedIncognitoTabs: Int { closedIncognito.total }
 
     @ObservationIgnored private var lastRemovedFavorite: RemovedFavorite?
 
@@ -516,6 +520,7 @@ extension SidebarStore {
             for i in ids { items[i] = nil }
             spaces[sid] = nil
             incognitoSpaceIDs.remove(sid)
+            closedIncognito.forget(sid)
             blankSpaceIDs.remove(sid)
             touch()
         }
@@ -1094,7 +1099,7 @@ extension SidebarStore {
         let otherSite = it.tab?.url != was.tab?.url
             && it.tab.flatMap { URL(string: $0.url)?.host } != was.tab.flatMap { URL(string: $0.url)?.host }
         items[id] = it
-        if retitled, let p = it.parentID, items[p]?.isLinkGroup == true { linkGroupChanged(p) }
+        if retitled, let g = LinkGroupFolder.group(of: id, item: { self.items[$0] }) { linkGroupChanged(g) }
         // The window's layout (refresh) only depends on a tab becoming or ceasing to be an
         // empty pane; the rows and the toolbar observe the tab themselves.
         if it.isEmptyTab != was.isEmptyTab { revision &+= 1 }
@@ -1288,6 +1293,10 @@ extension SidebarStore {
         s.symbol = data.symbol
         s.widthFactors = Dictionary(uniqueKeysWithValues: data.widthFactors.compactMap { k, v in copies[k].map { ($0, v) } })
         s.grid = data.grid
+        s.stacks = data.stacks.map { st in
+            SplitStacks(lines: st.lines.map { $0.compactMap { copies[$0] } }.filter { !$0.isEmpty }, lineFactors: st.lineFactors,
+                        paneFactors: Dictionary(uniqueKeysWithValues: st.paneFactors.compactMap { k, v in copies[k].map { ($0, v) } }))
+        }
         s.focusTabID = data.focusTabID.flatMap { copies[$0] } ?? split.children.first
         split.data = .split(s)
         items[split.id] = split
@@ -1626,8 +1635,8 @@ extension SidebarStore {
         if fromParent == newParent, let old = oldIndex, old < at { at -= 1 }
         at = min(max(0, at), parent.children.count)
         parent.children.insert(id, at: at)
-        // On cards a ⌘-click group that a group is dropped into is the person's, and stays (LinkGroupFolder.taking).
-        items[newParent] = LinkGroupFolder.taking(it, into: parent, cards: settings.folderCards)
+        // A ⌘-click group that a folder is dropped into is the person's, and stays (LinkGroupFolder.taking).
+        items[newParent] = LinkGroupFolder.taking(it, into: parent)
         it.parentID = newParent
         if var t = it.tab {
             // Moving into a pinned section makes the current page the home.
@@ -1933,6 +1942,17 @@ extension SidebarStore {
     func setSplitGridFactors(_ splitID: UUID, _ factors: SplitGridFactors?) {
         guard var split = items[splitID], var s = split.split else { return }
         s.grid = factors
+        split.data = .split(s)
+        items[splitID] = split
+        touch()
+    }
+
+    /// A stacked split's lines and sizes (Links ▸ "Stack panes in a split"); nil goes back to Arc's row or column.
+    func setSplitStacks(_ splitID: UUID, _ stacks: SplitStacks?) {
+        guard var split = items[splitID], var s = split.split else { return }
+        s.stacks = stacks.map { $0.pruned(to: split.children) }
+        // The panes in reading order, down each stack, so the sidebar's row and pane order match what shows.
+        if let order = s.stacks?.order, order.count == split.children.count { split.children = order }
         split.data = .split(s)
         items[splitID] = split
         touch()
@@ -2280,8 +2300,8 @@ extension SidebarStore {
         items[folder.id] = folder
         var p = items[parent]!
         p.children.insert(folder.id, at: min(index ?? p.children.count, p.children.count))
-        // On cards a ⌘-click group that gets a group inside it is the person's, and stays (LinkGroupFolder.taking).
-        items[parent] = LinkGroupFolder.taking(folder, into: p, cards: settings.folderCards)
+        // A ⌘-click group that gets a folder inside it is the person's, and stays (LinkGroupFolder.taking).
+        items[parent] = LinkGroupFolder.taking(folder, into: p)
         prefs.expandedFolders.insert(folder.id)
         // A collapsed pinned list would hide the new folder (and its rename field).
         if case .pinned(let sid)? = rootContainer(of: parent) { prefs.collapsedPinnedSpaces.remove(sid) }
@@ -3074,8 +3094,12 @@ extension SidebarStore {
         detach(id)
         items[id] = nil
         forgetClosedPinnedTab(id)
-        // Empty panes never had a page and incognito pages leave no trace: nothing for the Library.
-        if !it.isEmptyTab, !isIncognito(space: sid) {
+        // Empty panes never had a page and incognito pages leave no trace: nothing for the Library. An incognito tab is
+        // kept in memory for its window's ⇧⌘T only, as Arc and Chrome do (#1369).
+        if !it.isEmptyTab, isIncognito(space: sid) {
+            closedIncognito.closed(ArchivedItem(archivedAt: clock.now, reason: reason, sourceSpaceID: sid, wasPinned: pinned, item: it,
+                                                sourceFolderID: folder, sourceIndex: index))
+        } else if !it.isEmptyTab {
             archive.insert(ArchivedItem(archivedAt: clock.now, reason: reason, sourceSpaceID: sid, wasPinned: pinned, item: it,
                                         sourceFolderID: folder, sourceIndex: index), at: 0)
             if !settings.reopenClosedTabKeepsSelection || selectedIn.contains(where: { w, space in focusedSpaceID(window: w) == space }) {
@@ -3164,6 +3188,14 @@ extension SidebarStore {
         }
         let entry = archive.remove(at: idx)
         closedWhileUnselected.remove(id)
+        return putBackClosed(entry, in: sid, select: select, inPlace: inPlace)
+    }
+
+    /// Puts a closed tab back in space `sid`: restoreArchived's for the Archive, reopenLastClosed's for an incognito
+    /// window (#1369). `window` is the one it is selected in, the active one when nil.
+    @discardableResult
+    private func putBackClosed(_ entry: ArchivedItem, in sid: UUID, select: Bool, inPlace: Bool, window: UUID? = nil) -> SidebarItem {
+        let space = spaces[sid]!
         var it = entry.item
         // Back into the folder it was closed from, if that's still in the space.
         let folder = entry.sourceFolderID.flatMap { items[$0]?.isFolder == true && spaceID(ofItem: $0) == sid ? $0 : nil }
@@ -3191,7 +3223,7 @@ extension SidebarStore {
         let index = place.map { min(max(0, $0), p.children.count) } ?? (entry.wasPinned ? p.children.count : 0)
         p.children.insert(it.id, at: index)
         items[parent] = p
-        if select { selectTab(it.id) } else { touch() }
+        if select { selectTab(it.id, window: window) } else { touch() }
         return it
     }
 
@@ -3368,6 +3400,13 @@ extension SidebarStore {
     func reopenLastClosed(in windowID: UUID? = nil, peek: ReopenClosedTab.ClosedPeek? = nil,
                           undo: Bool = false) -> ReopenClosedTab.Restoration? {
         let w = self.window(windowID).id
+        // An incognito window brings back what was closed in it, and only that (#1369).
+        let here = focusedSpaceID(window: w)
+        if isIncognito(space: here) {
+            guard let entry = closedIncognito.reopen(in: here) else { return nil }
+            let it = putBackClosed(entry, in: here, select: true, inPlace: true, window: w)
+            return .archived(it.id)
+        }
         let currentSelected = selectedTabID(window: w)
         // #601, not in Arc: only what was closed in the window's space, which ⇧⌘T then stays in.
         // An archived tab counts by the space it was closed from; a pinned tab or a Peek's tab by

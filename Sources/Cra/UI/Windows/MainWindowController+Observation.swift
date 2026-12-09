@@ -30,6 +30,15 @@ extension MainWindowController {
         }
     }
 
+    /// Advanced ▸ Power saving mode: a see-through window without the system shadow, always or on battery (#1068).
+    /// See-through is the window's own opacity, which also follows the window going inactive (ShellView.onOpacityChange).
+    func refreshShadow() {
+        guard let w = window else { return }
+        let saving = store.settings.powerSaving.isActive(onBattery: PowerSource.shared.onBattery)
+        let shadow = WindowShadow.casts(seeThrough: !w.isOpaque, powerSaving: saving)
+        if w.hasShadow != shadow { w.hasShadow = shadow }
+    }
+
     func refresh() {
         LinkSummaryPreviewController.shared.validate(windowID: windowID)
         guard !isTornDown, !isPutAway else { return }
@@ -79,19 +88,10 @@ extension MainWindowController {
             // The command bar follows macOS (#187); only its selected row and info badge take the
             // space's palette, also when the space changes under an open bar.
             commandBar.theme = space.theme.shown
-            // Vibrant themes see through to the desktop like Arc; others are opaque.
-            shell.vibrancy.isHidden = !palette.vibrant
-            shell.vibrancyLift.isHidden = !palette.vibrant
-            shell.setTheme(vibrantDark: palette.vibrant && palette.isDark, vibrantLight: palette.vibrant && !palette.isDark, solid: palette.solid,
-                           lightMaterial: palette.lightMaterial, darkGradient: palette.darkGradient, glass: palette.glass,
-                           oneColour: palette.oneColour, macOSDark: palette.macOSDark)
-            shell.setSpaceWindowBackground(palette.vibrant ? nil : NSColor(palette.gradientColors.first ?? .gray))
+            shell.setSpaceTheme(palette)
         }
 
-        // Advanced ▸ Power saving mode: a see-through window without the system shadow, always or on battery (#1068).
-        let saving = store.settings.powerSaving.isActive(onBattery: PowerSource.shared.onBattery)
-        let shadow = WindowShadow.casts(seeThrough: palette.vibrant, powerSaving: saving)
-        if let w = window, w.hasShadow != shadow { w.hasShadow = shadow }
+        refreshShadow()
 
         let ring = NSColor(space.theme.shadedDark)
         if shell.focusRingColor != ring { shell.focusRingColor = ring }
@@ -124,7 +124,7 @@ extension MainWindowController {
         syncReaders()
         shell.splitGrid = store.settings.splitGrid
         shell.setPanes(panes, factors: factors, orientation: split?.split?.orientation ?? .horizontal, grid: split?.split?.grid,
-                       focused: selected, empty: empty, animated: true)
+                       stacks: store.settings.splitStacks ? split?.split?.stacks : nil, focused: selected, empty: empty, animated: true)
         // A page is on screen in one window at a time. Arc keeps the tab selected in every window
         // that has it open: the window in use holds the page, the others show a blurred snapshot
         // until they are used again (windowDidBecomeKey takes the page back).
@@ -158,6 +158,7 @@ extension MainWindowController {
         // One pill per window (#579): the whole pill only over the agent's tab, from the moment it is in front.
         followAgentPill()
         shell.layoutContentChildren()
+        floatingSidebar?.finishMaterialHandoff(to: space.id)
         // A pill per page (#1123), after the layout: each agent tab's pill over its pane as the panes now lie, or away.
         followAgentPills()
         // The glow on the page an agent controls: only while a tab an agent works in is in front, in or out at once.

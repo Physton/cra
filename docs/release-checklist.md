@@ -13,7 +13,7 @@ built release app with a test profile. Note anything that fails in the release's
 ### Themes and window chrome
 
 - **#739:** with Settings ▸ General ▸ App Icon on Segments (check `defaults read dk.kildahl.cra appIcon`: a pick is
-  drawn as it is, by design), System Settings ▸ Appearance ▸ Icon & widget style set to Dark, then Clear and Tinted,
+  drawn as it is, by design, except Original, #1399), System Settings ▸ Appearance ▸ Icon & widget style set to Dark, then Clear and Tinted,
   turns Cra's Dock icon dark, glassy and tinted like the other apps' (the Icon Composer icon, resources/AppIcon.icon,
   compiled into Assets.car; AppIconCatalogTests). Default is Gilad's white glass tile, with the white border round the
   C in every style (PR #935). On macOS 14 or 15 the .icns rendered from the same icon shows. Built on Xcode 27, check it on macOS 26 too, not only 27.
@@ -369,6 +369,13 @@ built release app with a test profile. Note anything that fails in the release's
   window leaves its Space first. ⌥⌘N from another app opens a Little Window at once, with the
   Dock icon. Closing it takes the icon away again. New Window in the item's menu brings the
   windows back, and Quit Cra there quits.
+- **#1399, Original in the Dock:** with Settings ▸ Icon on Original, System Settings ▸ Appearance ▸ Icon & widget style
+  set to Default, Dark, Clear and Tinted in turn shows the Dock's Cra tile in each style with glass, as Segments does,
+  and it follows a change while Cra runs (resources/AppIcon-Original.icon, compiled by scripts/compile-original-app-icon.sh
+  into app-icons/original.prefPane; scripts/test-original-app-icon.sh). After ⌘Q the tile keeps Original as it was last
+  drawn, never an empty black tile (the Dock's plug-in host can't draw the bundle; Cra keeps its drawing for it), also after
+  the next launch; changing the style while Cra is quit leaves the kept drawing until the next launch. On macOS 14 or 15
+  Original is the flat picture in the Dock and in Settings ▸ Icon. The other icons stay flat pictures.
 - **#319:** with a custom app icon and Keep Cra in the menu bar on, ⌘Q, then New Window from the
   item's menu: ⌘-Tab and the Dock show the custom icon, not Segments
   (app-icon-dock-return.scenario only sees that Cra set it again). Then download a file: during
@@ -525,6 +532,13 @@ built release app with a test profile. Note anything that fails in the release's
     (`page-share-screen-native-picker` shares through Chromium's fake picker: macOS's own needs a human.)
   - web feature: passkey with Touch ID. On webauthn.io, Register and then Authenticate each show the
     passkey sheet over the page and take Touch ID.
+  - iCloud Keychain passkeys (web-browser.public-key-credential, Apple approved it 8 Dec 2026;
+    scripts/check-entitlements.sh stops a release without it): on webauthn.io, Register offers to save the
+    passkey in iCloud Keychain (macOS asks once to let Cra use passkeys from iCloud Keychain); it then shows in the
+    Passwords app, Authenticate signs in with it, and a site where the Mac already has an iCloud passkey (saved
+    from Safari) signs in with that one. Needs Touch ID and the user's iCloud account.
+  - #188: the iCloud Passwords extension (Chrome Web Store) connects to the Passwords app: it asks for the
+    6-digit code, then fills a saved password. Needs the user's iCloud account.
   - web feature: client certificate. On a site that asks for one (badssl.com's client certificate
     page), the certificate picker shows over the page, and Cancel shows the site's error.
   - web feature: Bluetooth chooser. On a Web Bluetooth demo (googlechrome.github.io/samples/web-bluetooth),
@@ -608,6 +622,10 @@ built release app with a test profile. Note anything that fails in the release's
   shows "Synced" on both and never asks which sidebar to keep after the first answer. Needs
   real iCloud: the harness only stands in for a file that is still downloading.
 - **PR #289:** the same with a folder in Dropbox, OneDrive or a similar service instead of iCloud.
+- **#1368:** with the signed release installed over one that showed a "Cra" folder in iCloud Drive, and Sync with iCloud
+  on: Finder's iCloud Drive no longer lists "Cra" (after Cra has launched once), System Settings ▸ Apple Account ▸
+  iCloud ▸ Manage lists Cra, and a tab opened on this Mac still shows on a Mac running the previous release and in the
+  iPhone's Spaces from your Mac. Needs real iCloud and the Developer ID profile.
 - **Easels in sync:** with a signed build on two Macs and Sync with iCloud on, an easel with a
   few pictures and captures made on one Mac opens on the other with every picture, within about
   a minute; a title changed on each Mac shows on both; deleting it in Library ▸ Easels removes it
