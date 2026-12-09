@@ -57,9 +57,6 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, BrowserM
     var swipeKnobReveal: DispatchWorkItem?
     /// Whether a touch over the sidebar hides the lists' knob (#77), or leaves it showing (#544).
     var listKnob = ListKnobGate()
-    /// The frame the window last had while not in full screen: what windows.json keeps while it
-    /// is in full screen, so a window quit there comes back to the display it was on.
-    var windowedFrame: NSRect?
     /// Whether the window is full screen for a page's own (a video's), and leaves it with the page (#636).
     var pageFullscreenWindow = PageFullscreenWindow()
     /// Whether the sidebar and the shell lay out for full screen, from AppKit's calls and the window's style mask.
@@ -180,7 +177,6 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, BrowserM
         } else {
             window.center()
         }
-        windowedFrame = window.frame
         window.delegate = self
         sidebarUI.windowID = session.id
         sidebarUI.isIncognito = session.isIncognito

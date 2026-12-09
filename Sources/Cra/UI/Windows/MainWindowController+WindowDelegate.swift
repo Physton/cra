@@ -116,9 +116,6 @@ extension MainWindowController {
 
     // The sidebar header's toggle moves into the traffic lights' place while they are gone (Arc).
     func windowWillEnterFullScreen(_ notification: Notification) {
-        // A move or resize just before the green button settles in windows.json now: entering
-        // full screen changes the window's frame, and saveFrameNow keeps a full-screen one out.
-        if let windowedFrame { store.updateWindow(windowID) { $0.frame = NSStringFromRect(windowedFrame) } }
         CraLog.note("full screen: entering")
         fullScreenTransitioning = true
         updateFullscreenLayout(.willEnter)
@@ -158,14 +155,10 @@ extension MainWindowController {
             showToast(toast.text)
         }
         runAfterFullScreen()
-        // The launch restore's next window waits for this transition to end.
-        app.fullScreenRestoreEnded(windowID, entered: true)
     }
-    // AppKit refuses to enter full screen while another window's transition runs. AppKit can also announce an
-    // entry and then fail it, as when the window goes back into full screen at launch (#426)
-    // behind a locked screen: the toggle and the lights go back to the window's places, and a
-    // video that took the window there leaves its full screen too, as in Chrome, rather than
-    // fill a window that stayed one.
+    // AppKit can announce an entry and then fail it, as when the window goes back into full screen at launch (#426)
+    // behind a locked screen: the toggle and the lights go back to the window's places, and a video that took the
+    // window there leaves its full screen too, as in Chrome, rather than fill a window that stayed one.
     func windowDidFailToEnterFullScreen(_ window: NSWindow) {
         CraLog.note("full screen: failed to enter")
         fullScreenTransitioning = false
@@ -177,8 +170,6 @@ extension MainWindowController {
             browsers.runtime(for: id)?.browser.exitFullscreen()
         }
         entryFailed()
-        // The launch restore's queue lets this window's turn pass (and tries it once more at the queue's end).
-        app.fullScreenRestoreEnded(windowID, entered: false)
     }
     func windowDidFailToExitFullScreen(_ window: NSWindow) {
         CraLog.note("full screen: failed to leave")
@@ -194,7 +185,6 @@ extension MainWindowController {
         (window as? CraWindow)?.showLightsAsAppKitDoes()
         updateFullscreenLayout(.didExit)
         (window as? CraWindow)?.fullScreenChanged()
-        if let window, !window.styleMask.contains(.fullScreen) { windowedFrame = window.frame }
         // Put away into the menu bar, it leaves full screen only to order out: it comes back in it. So does a last
         // window that left it only to close (#1238).
         if !isPutAway, !leavingFullScreenToClose { store.updateWindow(windowID) { $0.fullScreen = false } }
@@ -520,7 +510,6 @@ extension MainWindowController {
     /// The frame lives in the store's observed prefs, which every sidebar row reads (selection):
     /// it is stored once a resize or move settles, not on every step of it.
     private func saveFrame() {
-        if let window, !window.styleMask.contains(.fullScreen) { windowedFrame = window.frame }
         frameSaveWork?.cancel()
         let work = DispatchWorkItem { [weak self] in self?.saveFrameNow() }
         frameSaveWork = work
@@ -531,30 +520,8 @@ extension MainWindowController {
     func saveFrameNow() {
         frameSaveWork?.cancel()
         frameSaveWork = nil
-        guard let window else { return }
-        guard !window.styleMask.contains(.fullScreen) else {
-            saveFullScreenWindowedFrame()
-            return
-        }
-        windowedFrame = window.frame
+        guard let window, !window.styleMask.contains(.fullScreen) else { return }
         store.updateWindow(windowID) { $0.frame = NSStringFromRect(window.frame) }
-    }
-
-    /// A window quit in full screen keeps the windowed frame on the display it is full screen on:
-    /// a full-screen Space carried to another display in Mission Control leaves `window.frame`
-    /// as that whole display, and the frame from before is then on the wrong one.
-    private func saveFullScreenWindowedFrame() {
-        guard let window, let screen = window.screen else { return }
-        let saved = store.window(windowID).frame.map { NSRectFromString($0) }
-        let frame = FullScreenWindowFrame.windowedFrame(windowedFrame ?? saved ?? window.frame, saved: saved, on: screen.frame)
-        store.updateWindow(windowID) { $0.frame = NSStringFromRect(frame) }
-    }
-
-    /// A full-screen Space carried to another display belongs there at the next launch.
-    func windowDidChangeScreen(_ notification: Notification) {
-        guard let changed = notification.object as? NSWindow, changed === window,
-              changed.styleMask.contains(.fullScreen) else { return }
-        saveFullScreenWindowedFrame()
     }
 
     func windowShouldClose(_ sender: NSWindow) -> Bool {
@@ -654,8 +621,8 @@ extension MainWindowController {
         guard isPutAway else { return }
         isPutAway = false
         refresh()
-        // Called as the window is about to show (browserWindowWillShow), which puts the windows
-        // that were in full screen back one at a time (AppDelegate's restoreSavedFullScreens).
+        // Called as the window is about to show (browserWindowWillShow).
+        DispatchQueue.main.async { [weak self] in self?.enterSavedFullScreen() }
     }
 
     /// A window that was in full screen when Cra quit (or went to the menu bar) goes back into it

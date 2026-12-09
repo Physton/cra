@@ -2,9 +2,10 @@
 
 > 本文档描述 Physton fork（origin: `https://github.com/Physton/cra.git`）相对上游（upstream: `https://github.com/VictorKildahl/cra.git`）的**全部本地修改与维护方法**。
 >
-> - 基线：`upstream/main`（`777c6491`）；本地 `main` 通过 merge 同步上游（最近一次合并提交 `87976e09`，2026-12-04）
+> - 基线：`upstream/main`（`63699ef2`）；本地 `main` 通过 merge 同步上游（最近一次合并提交 `9ed636b3`，2026-12-09）
 > - 同步方式：`git fetch upstream && git merge upstream/main`（历史含 merge 提交）
-> - 同步后 `git diff upstream/main HEAD --stat` 应只出现 **14 个文件**：13 个代码/测试 + 本文件
+> - 同步后 `git diff upstream/main HEAD --stat` 应只出现 **9 个文件**：8 个代码/测试 + 本文件
+> - 多窗口全屏恢复已由上游实现（`FullScreenEntry`：等待窗口进入活动 Space、入口失败重试一次）；本地不再保留 `FullScreenRestore` 队列与按屏幕保存窗口化 frame 的代码，不要把它们加回来
 > - 链接标签落位已由上游实现（#1106 前景弹窗跟到来源下方、#532 后台弹窗跟随设置），本地不再保留差异；不要把它加回来
 > - 本文件是本地唯一的差异文档：不要修改 `CLAUDE.md`、`docs/*.md` 等上游文档，也不要在其中追加本地说明
 
@@ -13,7 +14,6 @@
 | 修改 | 文件数 | 说明 |
 |---|---|---|
 | 侧边栏双窗格 | 7 | Pinned 与 Today 两个独立滚动窗格，中间是可拖动的固定分隔带 |
-| 多窗口全屏恢复 | 5 | 多块屏上的全屏窗口逐个串行恢复，并回到各自屏幕 |
 | 测试兼容 | 1 | `ExtensionIconsTests` 使用本地循环实现，而非上游参数化写法 |
 | 本文档 | 1 | 记录以上修改、不变量、冲突解法与验证方法 |
 
@@ -116,7 +116,7 @@ SpaceColumnView
 
 ### 2.6 同步后验证（侧边栏）
 
-运行第 5 节的命令后，走一遍人工矩阵（功能是视觉的，测试不覆盖滚动视图）：
+运行第 4 节的命令后，走一遍人工矩阵（功能是视觉的，测试不覆盖滚动视图）：
 
 - 1 个、14 个、0 个 pinned；0、1、25 个 Today 标签。
 - 在 pinned 窗格滚轮/触控板：只有 pinned 移动；到边缘停住（无链式滚动、无回弹）。
@@ -152,54 +152,34 @@ SpaceColumnView
 
 若某步失败，先与引入该功能的提交对比，再改设计。
 
-## 3. 多窗口全屏恢复
-
-macOS 在一个窗口的全屏过渡进行中会拒绝另一个窗口的 `toggleFullScreen`（`windowDidFailToEnterFullScreen`）。上游在启动时同一轮循环里恢复全部全屏窗口，只有第一个成功，其余窗口留在普通桌面并叠在全屏窗口上；同时全屏时 `saveFrameNow` 直接 return，从不读取 `window.screen`，Mission Control 把全屏 Space 拖到另一显示器后 `windows.json` 仍保留旧屏幕的窗口化 frame，重启时第二个窗口回不到自己的屏幕。
-
-本地把恢复串行化（`FullScreenRestore` 一次只放行一个窗口，被 AppKit 拒绝的请求在队尾重试一次），并在全屏窗口进入全屏、`windowDidChangeScreen`、退出全屏与退出程序时按 `window.screen` 保存"所在显示器的窗口化 frame"（`FullScreenWindowFrame`）。
-
-| 文件 | 差异 |
-|---|---|
-| `Packages/CraCore/Sources/CraCore/FullScreenRestore.swift`、`Packages/CraCore/Tests/CraCoreTests/FullScreenRestoreTests.swift` | **新增**：`FullScreenRestore` 串行队列（`add`/`next`/`ended(entered:)`，一次只放行一个窗口，失败排到队尾重试一次）与 `FullScreenWindowFrame.windowedFrame(_:saved:on:)`（frame 已在当前显示器则原样保留，否则保留尺寸、居中到该显示器） |
-| `Sources/Cra/App/AppDelegate.swift` | 新增 `fullScreenRestore` 属性与 `restoreSavedFullScreens()` / `enterNextSavedFullScreen()` / `fullScreenRestoreEnded(_:entered:)`；启动时用 `restoreSavedFullScreens()` 替换原来的 `for w in mainWindows { w.enterSavedFullScreen() }` 同步循环；`browserWindowWillShow` 在菜单栏窗口全部回来后 async 触发一次恢复 |
-| `Sources/Cra/UI/Windows/MainWindowController.swift` | 新增 `windowedFrame`（最近一次窗口化 frame 缓存）；`saveFrame`/`saveFrameNow` 在全屏时走 `saveFullScreenWindowedFrame()`（按 `window.screen` 写回窗口化 frame），不再直接 return；新增 `windowDidChangeScreen`（全屏 Space 被拖到另一显示器时立即改记）、`windowWillEnterFullScreen` 先把缓存写盘、`windowDidEnterFullScreen`/`windowDidFailToEnterFullScreen` 通知 AppDelegate 放行下一个；`bringBack` 不再自己 `toggleFullScreen`，交给 AppDelegate 队列 |
-| `Tests/Scenarios/fullscreen-two-windows.scenario` | **新增**：seed 两个 `fullScreen: true` 的窗口，启动后断言 `window state ... main0/main1 fullscreen=1`（`requires screen`，单屏 CI 也能验证串行恢复） |
-
-**同步冲突解法**：先接受 upstream 的窗口生命周期代码，再把本地恢复入口接回——启动与菜单栏只走 `restoreSavedFullScreens()` 串行队列；`windowDidEnterFullScreen` 与 `windowDidFailToEnterFullScreen` 必须通知 `fullScreenRestoreEnded`；`saveFrameNow` 遇到全屏窗口必须调用 `saveFullScreenWindowedFrame()`，并保留 `windowedFrame` 缓存与 `windowDidChangeScreen`。若上游自己实现了全屏恢复，按"一次一个窗口 + 按 `window.screen` 记窗口化 frame"这两个行为为准处理，不要直接采信上游的同步循环。
-
-**同步后手动核对（双屏全屏）**：在两块屏的 Mac 上，每块屏放一个全屏 Cra 窗口，退出重开：两个都回到全屏且各在自己屏幕，不是一个窗口化后叠在另一个上面。在 Mission Control 把一个全屏 Space 拖到另一块屏后退出，下次它应在被拖到的屏幕全屏打开。`fullscreen-two-windows` 场景只有单屏，只能验证两个窗口都进全屏。
-
-## 4. 测试兼容（ExtensionIconsTests）
+## 3. 测试兼容（ExtensionIconsTests）
 
 `Packages/CraCore/Tests/CraCoreTests/ExtensionIconsTests.swift` 使用本地循环实现：上游用参数化 `@Test(arguments:)`，本地改为 `for (icons, files) in cases` 逐项 `#expect`。同步时保留本地实现，不要恢复上游写法。
 
-## 5. 同步流程与验证
+## 4. 同步流程与验证
 
 ```bash
 # 同步上游（历史含 merge 提交）
 git fetch upstream && git merge upstream/main --no-edit
 
-# 差异面：应只出现本文件列出的 14 个文件
+# 差异面：应只出现本文件列出的 9 个文件
 git diff upstream/main HEAD --stat
 
 # 核心逻辑与侧边栏预算
 swift test --package-path Packages/CraCore
 scripts/lint.py
 
-# 多窗口全屏恢复：真实屏幕下跑（CI 单屏只验证两个窗口都进全屏；双屏人工项见第 3 节）
-CRA_SCENARIO_SCREEN=1 scripts/scenario.sh fullscreen-two-windows
-
-# 构建（见第 6 节签名说明）
+# 构建（见第 5 节签名说明）
 CRA_SIGN_IDENTITY="Apple Development: physton@163.com (7XSZ62JM7Y)" scripts/build.sh
 ```
 
-同步纪律：本地 commit 只包含本文档列出的文件与行为，不混入上游内容、格式化或无关重构。同步后差异清单必须仍是这 14 个文件；改写已推送历史时用 `git push --force-with-lease`，不要用裸 `--force`。
+同步纪律：本地 commit 只包含本文档列出的文件与行为，不混入上游内容、格式化或无关重构。同步后差异清单必须仍是这 9 个文件；改写已推送历史时用 `git push --force-with-lease`，不要用裸 `--force`。
 
-## 6. 本地构建与签名
+## 5. 本地构建与签名
 
 `scripts/build.sh` 默认 ad-hoc 签名，每次构建 cdhash 都变，macOS 会把它当成新 App：TCC（摄像头/麦克风/蓝牙/屏幕录制）、登录钥匙串里的 Chrome Safe Storage、登录项会反复失效或弹窗。用固定的个人 Apple 证书签名可让身份稳定；**不改 `build.sh`**（它本来就支持 `CRA_SIGN_IDENTITY`），保持上游文件零差异。
 
-### 6.1 使用的证书
+### 5.1 使用的证书
 
 | 项 | 值 |
 |---|---|
@@ -212,7 +192,7 @@ CRA_SIGN_IDENTITY="Apple Development: physton@163.com (7XSZ62JM7Y)" scripts/buil
 
 该证书是 Apple Development（开发）证书，只用于本机，不能分发或公证。
 
-### 6.2 构建命令
+### 5.2 构建命令
 
 ```bash
 CRA_SIGN_IDENTITY="Apple Development: physton@163.com (7XSZ62JM7Y)" scripts/build.sh
@@ -222,7 +202,7 @@ CRA_SIGN_IDENTITY="Apple Development: physton@163.com (7XSZ62JM7Y)" scripts/buil
 - `scripts/dev.sh` 仍硬编码 ad-hoc；如需 dev 构建也用该证书，要单独改 dev.sh（会产生本地差异，默认不做）。
 - 非 ad-hoc 分支会使用 `--options runtime --timestamp` + `resources/Cra.entitlements`，并在末尾校验所有 Mach-O 的 TeamIdentifier 与 Timestamp。该证书已实测通过（`TeamIdentifier=6SGP99KNR4`，Timestamp 正常，`codesign --verify --strict` 通过）。
 
-### 6.3 验证
+### 5.3 验证
 
 ```bash
 security find-identity -v -p codesigning | grep "Apple Development: physton@163.com"
@@ -233,7 +213,7 @@ codesign -dv --verbose=2 build/Cra.app 2>&1 | grep -E "Authority|TeamIdentifier|
 defaults read com.apple.dt.Xcode IDEProvisioningTeamByIdentifier
 ```
 
-### 6.4 首次运行与已知限制
+### 5.4 首次运行与已知限制
 
 - 第一次用新身份启动会重新弹一次钥匙串与 TCC 授权；钥匙串选「始终允许」，保留旧 Chrome Safe Storage 密钥与已保存密码。之后重建不再反复询问。
 - 构建后替换 `/Applications/Cra.app`，保持路径一致。
