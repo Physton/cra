@@ -2,10 +2,13 @@ import CraCore
 import Testing
 
 /// GitHub #1399: Original ships as an Icon Composer bundle, so macOS 26 and later draw it in the icon style (glass
-/// included) where a flat picture stayed opaque in the Dock. Only Original: the other picks stay pictures.
+/// included) where a flat picture stayed opaque in the Dock. Since PR #1410 (Victor, 9 Dec 2026) so does every mark on a
+/// background Settings ▸ Icon composes; Segments, Arc's ready-made set and your own icon stay pictures.
 struct AppIconLayeredTests {
     @Test(.bug("https://github.com/VictorKildahl/cra/issues/1399")) func originalIsDrawnByMacOSFrom26() {
-        #expect(AppIconBundle.layeredIDs == ["original"])
+        for id in ["original", "midnight", "mono", "violet"] {
+            #expect(AppIconBundle.layeredIDs.contains(id), "\(id)")
+        }
         #expect(AppIconBundle.drawsLayered("original", macOSMajor: 26))
         #expect(AppIconBundle.drawsLayered("original", macOSMajor: 27))
     }
@@ -18,7 +21,7 @@ struct AppIconLayeredTests {
     }
 
     @Test(.bug("https://github.com/VictorKildahl/cra/issues/1399")) func theOtherPicksStayPictures() {
-        for id in ["segments", "midnight", "mono", "violet", "candy", "hologram", "neon", "fluted-glass", "schoolbook",
+        for id in ["segments", "candy", "hologram", "neon", "fluted-glass", "schoolbook",
                    "colorful", "canary", "early-birds", "custom"] {
             #expect(!AppIconBundle.drawsLayered(id, macOSMajor: 27), "\(id)")
         }

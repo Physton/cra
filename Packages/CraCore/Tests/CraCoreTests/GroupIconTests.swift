@@ -146,6 +146,43 @@ struct GroupIconTests {
         }
     }
 
+    /// Site icons on folders off (Discord, Ady): on cards every folder and group keeps Arc's folder in place of its first
+    /// tab's logo, a ⌘-click group's tab and an empty group's slot, in Today as in Pinned; an icon picked for it still
+    /// shows, and only that one opens a tab's picker, whose Remove gives the folder back. The switch is on by default,
+    /// changes nothing with cards off, and the emoji Max adds still lands, as a pick of its own.
+    @Test func withSiteIconsOffAFolderOnCardsKeepsArcsFolderSaveAnIconPicked() throws {
+        let s = sidebar(), all = lookup(s.items)
+        func shown(_ g: SidebarItem, cards: Bool = true) -> GroupIcon {
+            GroupIcon.shown(g, item: all, cards: cards, siteIcons: false)
+        }
+        for g in [s.group1, s.group2, s.project, s.design, s.empty, s.inner, s.live, s.reading] {
+            #expect(shown(g) == .folder, "\(g.title ?? "")")
+            #expect(!GroupIcon.picksLikeATab(g, item: all, cards: true, siteIcons: false), "\(g.title ?? "")")
+        }
+        var plainWork = s.work
+        plainWork.groupIconKey = nil
+        #expect(shown(plainWork) == .folder)
+        #expect(shown(s.trip) == .picked("custom-emoji-trip"))
+        #expect(shown(s.work) == .picked("custom-emoji-work"))
+        #expect(GroupIcon.picksLikeATab(s.trip, item: all, cards: true, siteIcons: false))
+        var trip = s.trip
+        GroupIcon.choose(.logo, on: &trip)
+        #expect(shown(trip) == .folder, "Remove gives Arc's folder back")
+        #expect(shown(s.trip, cards: false) == .folder)
+        #expect(GroupIcon.shown(s.design, item: all, cards: true) == .tab(s.designTab.id, key: "figma.example"),
+                "the default is Dia's logo")
+
+        #expect(AppSettings().siteIconsOnFolders)
+        let old = try JSONDecoder().decode(AppSettings.self, from: Data(#"{"folderCards": true}"#.utf8))
+        #expect(old.siteIconsOnFolders, "a settings.json from before the switch keeps the logos")
+        var off = AppSettings()
+        off.siteIconsOnFolders = false
+        #expect(try !JSONDecoder().decode(AppSettings.self, from: JSONEncoder().encode(off)).siteIconsOnFolders)
+        #expect(UsageStats.reportedSettings.contains("siteIconsOnFolders"))
+        #expect(SettingsIndex.entries.contains { $0.title == "Site icons on folders" })
+        #expect(GroupEmoji.takes(s.design, item: all, cards: true), "the emoji Max adds is a pick of its own")
+    }
+
     /// A picked icon wins over a ⌘-click group's tab; a ⌘-click group whose pinned tab is gone shows its first tab; one
     /// that is no longer a ⌘-click group, renamed or given a group inside it, shows its first tab as any group does.
     @Test func aCommandClickGroupShowsTheTabClickedFrom() {
@@ -201,5 +238,49 @@ struct GroupIconTests {
             easel.data = .tab(d)
         }
         #expect(GroupIcon.shown(group, item: lookup(items + [easel]), cards: true) == .tab(easel.id, key: "custom-emoji-plan"))
+    }
+
+    /// #1426: the logo a group gets on cards is only the icon it starts with. Arc's folder picked in Change Icon… shows,
+    /// and stays, with the tab's logo still there to go back to; the picker keeps opening for it, so the folder can be
+    /// changed again; and an emoji picked, or Remove, replaces the folder.
+    @Test(.bug("https://github.com/VictorKildahl/cra/issues/1426"))
+    func theFolderCanBePickedInPlaceOfTheLogoAndChangedBack() {
+        let s = sidebar(), all = lookup(s.items)
+        var group1 = s.group1
+        #expect(GroupIcon.shown(group1, item: all, cards: true) == .tab(s.source.id, key: "search.example"))
+        #expect(GroupIcon.choose(.folder, on: &group1) == nil)
+        #expect(GroupIcon.shown(group1, item: all, cards: true) == .folder)
+        #expect(GroupIcon.picksLikeATab(group1, item: all, cards: true), "Change Icon… still offers the logo and icons")
+        #expect(GroupEmoji.takes(group1, item: all, cards: true) == false, "no emoji asked for over the folder picked")
+        #expect(GroupIcon.choose(.picked("custom-emoji-g1"), on: &group1) == nil)
+        #expect(GroupIcon.shown(group1, item: all, cards: true) == .picked("custom-emoji-g1"))
+        #expect(group1.groupShowsFolder == nil)
+        #expect(GroupIcon.choose(.folder, on: &group1) == "custom-emoji-g1", "the emoji it replaces is thrown away")
+        #expect(group1.groupIconKey == nil)
+        #expect(GroupIcon.choose(.logo, on: &group1) == nil)
+        #expect(GroupIcon.shown(group1, item: all, cards: true) == .tab(s.source.id, key: "search.example"))
+        var trip = s.trip
+        #expect(GroupIcon.choose(.logo, on: &trip) == "custom-emoji-trip")
+        #expect(GroupIcon.shown(trip, item: all, cards: true) == .tab(s.tripTab.id, key: "booking.example"))
+        var off = s.group1
+        GroupIcon.choose(.folder, on: &off)
+        #expect(GroupIcon.shown(off, item: all, cards: false) == .folder)
+        #expect(!GroupIcon.picksLikeATab(s.live, item: all, cards: true), "a live folder keeps Arc's folder picker")
+        #expect(!GroupIcon.picksLikeATab(s.group1, item: all, cards: false), "cards off: Arc's folder picker")
+    }
+
+    /// #1426: the folder picked is saved in sidebar.json, only when picked, and loads back; a sidebar.json without it
+    /// loads as a group that shows its logo.
+    @Test(.bug("https://github.com/VictorKildahl/cra/issues/1426"))
+    func theFolderPickedIsSavedOnlyWhenPicked() throws {
+        var group = SidebarItem.folder("Trip", parent: UUID())
+        let plain = String(decoding: try JSONEncoder().encode(group), as: UTF8.self)
+        #expect(!plain.contains("groupShowsFolder"))
+        GroupIcon.choose(.folder, on: &group)
+        let data = try JSONEncoder().encode(group)
+        #expect(String(decoding: data, as: UTF8.self).contains("\"groupShowsFolder\":true"))
+        #expect(try JSONDecoder().decode(SidebarItem.self, from: data).groupShowsFolder == true)
+        group.groupShowsFolder = false
+        #expect(!String(decoding: try JSONEncoder().encode(group), as: UTF8.self).contains("groupShowsFolder"))
     }
 }

@@ -13,6 +13,7 @@ import sys
 import plistlib
 import shutil
 import socket
+import struct
 import subprocess
 import tempfile
 import threading
@@ -85,6 +86,55 @@ class Fixture(http.server.BaseHTTPRequestHandler):
             self.end_headers()
             self.wfile.write(b"\x89PNG\r\n\x1a\n\x00\x01\x02\xff")
             return
+        if path == "/mock.html":
+            self.send_response(200)
+            self.send_header("Content-Type", "text/html; charset=utf-8")
+            self.end_headers()
+            self.wfile.write(
+                b'<!doctype html><meta charset="utf-8"><title>Mock targets</title>'
+                b'<button id="mock-fetch-live">Fetch mock-live</button>'
+                b'<button id="mock-fetch-unmocked">Fetch mock-unmocked</button>'
+                b'<button id="mock-post-submit">Post mock-submit</button>'
+                b'<div id="mock-out">idle</div>'
+                b'<script>'
+                b'const mockOut=document.getElementById("mock-out");'
+                b'document.getElementById("mock-fetch-live").addEventListener("click",async()=>{'
+                b'try{const r=await fetch("/api/mock-live");const t=await r.text();'
+                b'mockOut.textContent=`GET:${r.status}:${r.headers.get("content-type")||""}:${r.headers.get("x-mock")||""}:${t}`;'
+                b'}catch(e){mockOut.textContent="ERR:"+(e&&e.message||String(e));}});'
+                b'document.getElementById("mock-fetch-unmocked").addEventListener("click",async()=>{'
+                b'try{const r=await fetch("/api/mock-unmocked");mockOut.textContent=`UNMOCKED:${r.status}:${await r.text()}`;'
+                b'}catch(e){mockOut.textContent="UNMOCKED-ERR:"+(e&&e.message||String(e));}});'
+                b'document.getElementById("mock-post-submit").addEventListener("click",async()=>{'
+                b'try{const r=await fetch("/api/mock-submit",{method:"POST",body:"ok"});mockOut.textContent=`POST:${r.status}:${await r.text()}`;'
+                b'}catch(e){mockOut.textContent="POST-ERR:"+(e&&e.message||String(e));}});'
+                b'</script>'
+            )
+            return
+        if path == "/api/mock-live":
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.end_headers()
+            self.wfile.write(b'{"source":"server","mode":"live"}')
+            return
+        if path == "/api/mock-unmocked":
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.end_headers()
+            self.wfile.write(b'{"source":"server","mode":"unmocked"}')
+            return
+        if path == "/api/mock/exact":
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.end_headers()
+            self.wfile.write(b'{"source":"server","exact":true}')
+            return
+        if path == "/api/mock/other":
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.end_headers()
+            self.wfile.write(b'{"source":"server","other":true}')
+            return
         if path == "/pre-capture-redirect":
             self.send_response(302)
             self.send_header("Location", "/pre-capture-page?token=redir_secret&ok=1")
@@ -140,6 +190,60 @@ class Fixture(http.server.BaseHTTPRequestHandler):
             self.end_headers()
             self.wfile.write(b'<!doctype html><meta charset="utf-8"><title>Nav 3</title><p id="nav3">Third load</p>')
             return
+        if path == "/native-screenshot":
+            self.send_response(200)
+            self.send_header("Content-Type", "text/html; charset=utf-8")
+            self.end_headers()
+            self.wfile.write(
+                b'<!doctype html><meta charset="utf-8"><title>Native screenshot</title>'
+                b'<style>html,body{margin:0;padding:0;background:#fff}'
+                b'#native-card{position:fixed;left:40px;top:40px;width:200px;height:120px;background:#2563eb}'
+                b'#native-btn{position:fixed;left:420px;top:240px;width:160px;height:80px;background:#00a86b;color:#fff;border:0}</style>'
+                b'<div id="native-card"></div>'
+                b'<button id="native-btn" onclick="window.nativeClicked=(window.nativeClicked||0)+1">Click</button>'
+            )
+            return
+        if path == "/native-clipped":
+            self.send_response(200)
+            self.send_header("Content-Type", "text/html; charset=utf-8")
+            self.end_headers()
+            self.wfile.write(
+                b'<!doctype html><meta charset="utf-8"><title>Native clipped</title>'
+                b'<style>html,body{margin:0;padding:0;background:#fff;width:400px;height:820px;position:relative}'
+                b'#clip-vp-btn{position:absolute;left:200px;top:140px;width:120px;height:60px;background:#00a86b;color:#fff;border:0}'
+                b'#tall-below-fold{position:absolute;left:40px;top:360px;width:180px;height:420px;background:#e11d48;color:#fff;border:0}'
+                b'#tall-below-ref{position:absolute;left:240px;top:380px;width:140px;height:360px;background:#2563eb;color:#fff;border:0}</style>'
+                b'<button id="clip-vp-btn" onclick="window.clipVpClicked=(window.clipVpClicked||0)+1">VP Button</button>'
+                b'<div id="tall-below-fold"></div>'
+                b'<button id="tall-below-ref">Beyond Fold Ref</button>'
+            )
+            return
+        if path == "/native-oversize-pixels":
+            self.send_response(200)
+            self.send_header("Content-Type", "text/html; charset=utf-8")
+            self.end_headers()
+            self.wfile.write(
+                b'<!doctype html><meta charset="utf-8"><title>Oversize pixels</title>'
+                b'<style>html,body{margin:0;padding:0}#giant{width:9000px;height:500px;background:#111}</style>'
+                b'<div id="giant"></div>'
+            )
+            return
+        if path == "/native-oversize-payload":
+            self.send_response(200)
+            self.send_header("Content-Type", "text/html; charset=utf-8")
+            self.end_headers()
+            self.wfile.write(
+                b'<!doctype html><meta charset="utf-8"><title>Oversize payload</title>'
+                b'<style>html,body{margin:0;padding:0}canvas{display:block;width:600px;height:500px}</style>'
+                b'<canvas id="noise" width="1200" height="1000"></canvas>'
+                b'<script>'
+                b'const c=document.getElementById("noise"),x=c.getContext("2d"),img=x.createImageData(1200,1000),d=img.data;'
+                b'let s=0x12345678;'
+                b'for(let i=0;i<d.length;i+=4){s^=s<<13;s^=s>>>17;s^=s<<5;d[i]=s&255;d[i+1]=(s>>>8)&255;d[i+2]=(s>>>16)&255;d[i+3]=255;}'
+                b'x.putImageData(img,0,0);window.noiseReady=true;'
+                b'</script>'
+            )
+            return
         name = path.lstrip("/") or "agent.html"
         page = fixtures / name
         if not page.is_file():
@@ -186,6 +290,12 @@ class Fixture(http.server.BaseHTTPRequestHandler):
                 "ok": True,
                 "token": "resp_large_tok_secret",
             }).encode())
+            return
+        if path == "/api/mock-submit":
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.end_headers()
+            self.wfile.write(json.dumps({"source": "server", "submitted": True, "bytes": len(body)}).encode())
             return
         self.send_response(200)
         self.send_header("Content-Type", "application/json")
@@ -329,12 +439,16 @@ try:
     check("dismissing the re-prompted agent closes its connection", eventually(lambda: auto.proc.poll() is not None))
 
     advertised = client.call("tools/list")["result"]["tools"]
-    check("35 tools advertised (history off)", len(advertised) == 35, [tool["name"] for tool in advertised])
+    check("36 tools advertised (history off)", len(advertised) == 36 and any(t["name"] == "page_mock" for t in advertised), [tool["name"] for tool in advertised])
     command("cra://debug?mcpScripts=off")
     eventually(lambda: len(client.call("tools/list")["result"]["tools"]) == 34)
-    check("page_evaluate is off unless the user turns it on", "page_evaluate is off" in failure(client.tool("page_evaluate", tabId="x", expression="1")))
+    off_names = [t["name"] for t in client.call("tools/list")["result"]["tools"]]
+    check("page_evaluate and page_mock are off unless the user turns scripts on",
+          "page_evaluate" not in off_names and "page_mock" not in off_names
+          and "page_evaluate is off" in failure(client.tool("page_evaluate", tabId="x", expression="1"))
+          and "page_mock is off" in failure(client.tool("page_mock", tabId="x", action="list")))
     command("cra://debug?mcpScripts=on")
-    eventually(lambda: len(client.call("tools/list")["result"]["tools"]) == 35)
+    eventually(lambda: len(client.call("tools/list")["result"]["tools"]) == 36)
     def js(tab, expression):
         return value(client.tool("page_evaluate", tabId=tab, expression=expression))["result"].get("value")
     def events(tab):
@@ -888,6 +1002,179 @@ try:
           {"cleared": cleared_net["count"], "empty": empty_net, "missing": cleared_net_missing})
     value(client.tool("tab_close", tabId=net_tab))
 
+    # page_mock: loopback same-origin request mocking, status/headers/wildcards/errors,
+    # unmocked passthrough, origin rejections, navigation/scripts-off/disconnect/close cleanup.
+    mock_tab = value(client.tool("tab_open", url=url + "/mock.html?mock=1"))["tabId"]
+    value(client.tool("page_wait", tabId=mock_tab, selector="#mock-fetch-live", state="visible"))
+    value(client.tool("page_click", tabId=mock_tab, selector="#mock-fetch-live", changes=False))
+    check("mock_tab baseline fetch reaches live server",
+          eventually(lambda: '"source":"server"' in js(mock_tab, "document.getElementById('mock-out').textContent")))
+
+    mock_set = value(client.tool("page_mock", tabId=mock_tab, action="set", url="/api/mock-live", body='{"source":"mock","items":[]}'))
+    check("page_mock set returns origin and rule summary",
+          mock_set.get("status") == "set" and mock_set.get("origin") == url and mock_set.get("ruleCount") == 1,
+          mock_set)
+    value(client.tool("page_click", tabId=mock_tab, selector="#mock-fetch-live", changes=False))
+    check("page_mock fulfills JSON 200 with default content-type",
+          eventually(lambda: 'GET:200:application/json; charset=utf-8::{"source":"mock","items":[]}' == js(mock_tab, "document.getElementById('mock-out').textContent")))
+    value(client.tool("page_click", tabId=mock_tab, selector="#mock-fetch-unmocked", changes=False))
+    check("unmocked same-origin endpoint reaches live server",
+          eventually(lambda: 'UNMOCKED:200:{"source":"server","mode":"unmocked"}' == js(mock_tab, "document.getElementById('mock-out').textContent")))
+
+    value(client.tool("page_mock", tabId=mock_tab, action="set", url="/api/mock-live", status=404,
+                      contentType="text/plain; charset=utf-8", headers={"X-Mock": "hit-404"}, body="missing-mock"))
+    value(client.tool("page_click", tabId=mock_tab, selector="#mock-fetch-live", changes=False))
+    check("page_mock fulfills custom status, contentType and headers",
+          eventually(lambda: "GET:404:text/plain; charset=utf-8:hit-404:missing-mock" == js(mock_tab, "document.getElementById('mock-out').textContent")))
+
+    value(client.tool("page_mock", tabId=mock_tab, action="set", url="/api/mock-submit", method="POST", status=201, body='{"source":"mock","created":true}'))
+    value(client.tool("page_click", tabId=mock_tab, selector="#mock-post-submit", changes=False))
+    check("page_mock matches method-scoped POST rule",
+          eventually(lambda: 'POST:201:{"source":"mock","created":true}' == js(mock_tab, "document.getElementById('mock-out').textContent")))
+
+    value(client.tool("page_mock", tabId=mock_tab, action="set", url="/api/mock/*", body='{"source":"wildcard"}'))
+    value(client.tool("page_mock", tabId=mock_tab, action="set", url="/api/mock/exact", body='{"source":"exact"}'))
+    mock_wild_res = js(mock_tab, "Promise.all([fetch('/api/mock/other').then(r=>r.text()), fetch('/api/mock/exact').then(r=>r.text())])")
+    check("page_mock wildcard and exact precedence work while unmocked stays live",
+          mock_wild_res == ['{"source":"wildcard"}', '{"source":"exact"}'], mock_wild_res)
+
+    value(client.tool("page_mock", tabId=mock_tab, action="set", url="/api/mock-live", error="Failed"))
+    value(client.tool("page_click", tabId=mock_tab, selector="#mock-fetch-live", changes=False))
+    check("page_mock simulates network error via Fetch.failRequest",
+          eventually(lambda: js(mock_tab, "document.getElementById('mock-out').textContent").startswith("ERR:")))
+
+    listed_mocks = value(client.tool("page_mock", tabId=mock_tab, action="list"))
+    check("page_mock list summarizes active rules without inline bodies",
+          listed_mocks.get("count") == 4 and listed_mocks.get("origin") == url
+          and all("body" not in r for r in listed_mocks.get("rules", [])),
+          listed_mocks)
+
+    check("page_mock rejects non-loopback, cross-origin, file, and cross-origin Location rules",
+          "loopback" in failure(client.tool("page_mock", tabId=mock_tab, action="set", url="https://example.com/api", body="{}"))
+          and "origin" in failure(client.tool("page_mock", tabId=mock_tab, action="set", url="http://localhost:" + str(servers[0].server_port) + "/api/mock-live", body="{}"))
+          and "origin" in failure(client.tool("page_mock", tabId=mock_tab, action="set", url="http://127.0.0.1:" + str(other_site) + "/api/mock-live", body="{}"))
+          and "loopback" in failure(client.tool("page_mock", tabId=mock_tab, action="set", url="file:///etc/passwd", body="{}"))
+          and "Location" in failure(client.tool("page_mock", tabId=mock_tab, action="set", url="/api/mock-live", status=302, headers={"Location": "https://example.com/steal"}))
+          and "origin" in failure(client.tool("page_mock", tabId=mock_tab, action="set", url="/api/mock-live", status=302, headers={"Location": "http://localhost:" + str(other_site) + "/steal"})))
+
+    # Clearing exact rule falls back to wildcard; clear all restores real server.
+    value(client.tool("page_mock", tabId=mock_tab, action="clear", url="/api/mock/exact"))
+    after_partial_clear = js(mock_tab, "fetch('/api/mock/exact').then(r=>r.text())")
+    check("page_mock clear(url) removes exact rule and leaves wildcard", after_partial_clear == '{"source":"wildcard"}', after_partial_clear)
+    value(client.tool("page_mock", tabId=mock_tab, action="clear"))
+    check("page_mock clear removes all rules", value(client.tool("page_mock", tabId=mock_tab, action="list")).get("count") == 0)
+
+    # Same-origin reload and navigation keep mocks; cross-origin navigation clears them.
+    value(client.tool("page_mock", tabId=mock_tab, action="set", url="/api/mock-live", body='{"source":"persisted"}'))
+    value(client.tool("page_history", tabId=mock_tab, action="reload"))
+    value(client.tool("page_wait", tabId=mock_tab, selector="#mock-fetch-live", state="visible"))
+    value(client.tool("page_click", tabId=mock_tab, selector="#mock-fetch-live", changes=False))
+    check("page_mock persists across same-origin reload",
+          eventually(lambda: '{"source":"persisted"}' in js(mock_tab, "document.getElementById('mock-out').textContent")))
+    value(client.tool("page_navigate", tabId=mock_tab, url=url + "/mock.html?mock=2"))
+    value(client.tool("page_wait", tabId=mock_tab, url=url + "/mock.html?mock=2", selector="#mock-fetch-live", state="visible"))
+    value(client.tool("page_click", tabId=mock_tab, selector="#mock-fetch-live", changes=False))
+    check("page_mock persists across same-origin navigation",
+          eventually(lambda: '{"source":"persisted"}' in js(mock_tab, "document.getElementById('mock-out').textContent")))
+    value(client.tool("page_navigate", tabId=mock_tab, url="http://localhost:" + str(other_site) + "/mock.html?mock-cross=1"))
+    value(client.tool("page_wait", tabId=mock_tab, url="http://localhost:" + str(other_site) + "/mock.html?mock-cross=1", selector="#mock-fetch-live", state="visible"))
+    check("page_mock clears automatically on cross-origin navigation",
+          eventually(lambda: value(client.tool("page_mock", tabId=mock_tab, action="list")).get("count") == 0))
+
+    # Turning mcpScripts=off clears active mocks immediately.
+    value(client.tool("page_navigate", tabId=mock_tab, url=url + "/mock.html?mock=3"))
+    value(client.tool("page_wait", tabId=mock_tab, url=url + "/mock.html?mock=3", selector="#mock-fetch-live", state="visible"))
+    value(client.tool("page_mock", tabId=mock_tab, action="set", url="/api/mock-live", body='{"source":"before-off"}'))
+    command("cra://debug?mcpScripts=off")
+    eventually(lambda: "page_mock" not in [t["name"] for t in client.call("tools/list")["result"]["tools"]])
+    check("page_mock is refused while mcpScripts=off", "page_mock is off" in failure(client.tool("page_mock", tabId=mock_tab, action="list")))
+    value(client.tool("page_click", tabId=mock_tab, selector="#mock-fetch-live", changes=False))
+    check("turning mcpScripts=off immediately restores live responses",
+          eventually(lambda: '"source":"server"' in value(client.tool("page_read", tabId=mock_tab))["text"]))
+    command("cra://debug?mcpScripts=on")
+    eventually(lambda: "page_mock" in [t["name"] for t in client.call("tools/list")["result"]["tools"]])
+    check("turning mcpScripts=off cleared active mocks permanently", value(client.tool("page_mock", tabId=mock_tab, action="list")).get("count") == 0)
+
+    # Disconnecting one MCP client clears only its own rules on a shared tab, keeping other clients' mocks active.
+    client_a = Client()
+    client_b = Client()
+    value(client_a.tool("page_mock", tabId=mock_tab, action="set", url="/api/mock-live", body='{"source":"client-a"}'))
+    value(client_b.tool("page_mock", tabId=mock_tab, action="set", url="/api/mock/other", body='{"source":"client-b"}'))
+    both_mocked = js(mock_tab, "Promise.all([fetch('/api/mock-live').then(r=>r.text()), fetch('/api/mock/other').then(r=>r.text())])")
+    check("two clients mock distinct endpoints on the same tab",
+          both_mocked == ['{"source":"client-a"}', '{"source":"client-b"}'],
+          both_mocked)
+    client_a.close()
+    check("disconnecting client A removes only client A's rule",
+          eventually(lambda: (lambda l: l.get("count") == 1 and len(l.get("rules", [])) == 1 and l["rules"][0]["url"].endswith("/api/mock/other"))(
+              value(client.tool("page_mock", tabId=mock_tab, action="list")))))
+    after_a_disconnect = js(mock_tab, "Promise.all([fetch('/api/mock-live').then(r=>r.text()), fetch('/api/mock/other').then(r=>r.text())])")
+    check("after client A disconnects /api/mock-live hits live server while /api/mock/other stays mocked",
+          after_a_disconnect == ['{"source":"server","mode":"live"}', '{"source":"client-b"}'],
+          after_a_disconnect)
+    client_b.close()
+    check("disconnecting client B clears remaining rules",
+          eventually(lambda: value(client.tool("page_mock", tabId=mock_tab, action="list")).get("count") == 0))
+    after_b_disconnect = js(mock_tab, "Promise.all([fetch('/api/mock-live').then(r=>r.text()), fetch('/api/mock/other').then(r=>r.text())])")
+    check("after client B disconnects live server responds on both endpoints",
+          after_b_disconnect == ['{"source":"server","mode":"live"}', '{"source":"server","other":true}'],
+          after_b_disconnect)
+
+    # Interrupted first-enable setup (cancellation or mid-call dialog) must never leave Fetch paused and hanging subsequent requests.
+    interrupt_tab = value(client.tool("tab_open", url=url + "/mock.html?mock-interrupt"))["tabId"]
+    value(client.tool("page_wait", tabId=interrupt_tab, selector="#mock-fetch-live", state="visible"))
+    client.next_id += 1
+    cancel_mock_id = client.next_id
+    client.proc.stdin.write(
+        json.dumps({"jsonrpc": "2.0", "id": cancel_mock_id, "method": "tools/call",
+                    "params": {"name": "page_mock", "arguments": {"tabId": interrupt_tab, "action": "set", "url": "/api/mock-live", "body": '{"source":"cancelled-setup"}'}}}).encode() + b"\n"
+        + json.dumps({"jsonrpc": "2.0", "method": "notifications/cancelled",
+                      "params": {"requestId": cancel_mock_id}}).encode() + b"\n"
+    )
+    client.proc.stdin.flush()
+    cancel_reply = json.loads(client.proc.stdout.readline())
+    assert cancel_reply["id"] == cancel_mock_id, cancel_reply
+    after_cancel_count = value(client.tool("page_mock", tabId=interrupt_tab, action="list")).get("count")
+    assert (cancel_reply["result"]["isError"] and after_cancel_count == 0) or (not cancel_reply["result"]["isError"] and after_cancel_count == 1), (cancel_reply, after_cancel_count)
+    js(interrupt_tab, "document.getElementById('mock-out').textContent = 'pending'")
+    value(client.tool("page_click", tabId=interrupt_tab, selector="#mock-fetch-live", changes=False))
+    cancel_started = time.monotonic()
+    expected_after_cancel = '"source":"server"' if after_cancel_count == 0 else '{"source":"cancelled-setup"}'
+    check("fetch finishes promptly after cancelled first page_mock setup",
+          eventually(lambda: expected_after_cancel in js(interrupt_tab, "document.getElementById('mock-out').textContent"), timeout=2)
+          and (time.monotonic() - cancel_started) < 2)
+    value(client.tool("page_mock", tabId=interrupt_tab, action="clear"))
+    check("cancelled setup tab closes cleanly", value(client.tool("tab_close", tabId=interrupt_tab)).get("status") == "closed")
+
+    dialog_tab = value(client.tool("tab_open", url=url + "/mock.html?mock-dialog-interrupt"))["tabId"]
+    value(client.tool("page_wait", tabId=dialog_tab, selector="#mock-fetch-live", state="visible"))
+    value(client.tool("page_evaluate", tabId=dialog_tab, expression="setTimeout(() => alert('mock-interrupt'), 5)"))
+    dialog_reply = client.tool("page_mock", tabId=dialog_tab, action="set", url="/api/mock-live", body='{"source":"dialog-setup"}')
+    eventually(lambda: not client.tool("page_dialog", tabId=dialog_tab, action="dismiss")["result"]["isError"], timeout=2)
+    after_dialog_count = value(client.tool("page_mock", tabId=dialog_tab, action="list")).get("count")
+    assert (dialog_reply["result"]["isError"] and after_dialog_count == 0) or (not dialog_reply["result"]["isError"] and after_dialog_count == 1), (dialog_reply, after_dialog_count)
+    js(dialog_tab, "document.getElementById('mock-out').textContent = 'pending'")
+    value(client.tool("page_click", tabId=dialog_tab, selector="#mock-fetch-live", changes=False))
+    dialog_started = time.monotonic()
+    expected_after_dialog = '"source":"server"' if after_dialog_count == 0 else '{"source":"dialog-setup"}'
+    check("fetch finishes promptly after dialog-interrupted first page_mock setup",
+          eventually(lambda: expected_after_dialog in js(dialog_tab, "document.getElementById('mock-out').textContent"), timeout=2)
+          and (time.monotonic() - dialog_started) < 2)
+    value(client.tool("page_mock", tabId=dialog_tab, action="clear"))
+    check("dialog-interrupted setup tab closes cleanly", value(client.tool("tab_close", tabId=dialog_tab)).get("status") == "closed")
+
+    # Windowless and sidebar tab close clean up cleanly.
+    wl_mock = value(client.tool("tab_open", url=url + "/mock.html?mock-wl", windowless=True))["tabId"]
+    value(client.tool("page_wait", tabId=wl_mock, selector="#mock-fetch-live", state="visible"))
+    value(client.tool("page_mock", tabId=wl_mock, action="set", url="/api/mock-live", body='{"source":"wl-mock"}'))
+    value(client.tool("page_click", tabId=wl_mock, selector="#mock-fetch-live", changes=False))
+    check("windowless tab mocks requests",
+          eventually(lambda: '{"source":"wl-mock"}' in js(wl_mock, "document.getElementById('mock-out').textContent")))
+    check("windowless tab with active mock closes cleanly", value(client.tool("tab_close", tabId=wl_mock)).get("status") == "closed")
+    value(client.tool("page_mock", tabId=mock_tab, action="set", url="/api/mock-live", body='{"source":"sidebar-close"}'))
+    check("sidebar tab with active mock closes cleanly", value(client.tool("tab_close", tabId=mock_tab)).get("status") == "closed")
+    check("closed mocked tab is no longer reachable", "No tab with that tabId" in failure(client.tool("page_mock", tabId=mock_tab, action="list")))
+
     # Opt-in pre-navigation capture on tab_open (normal, split, and windowless clean+viewport) and page_navigate.
     cap_open = value(client.tool("tab_open", url=url + "/pre-capture-redirect?token=start_secret", captureNetwork=True))
     cap_tab = cap_open["tabId"]
@@ -1006,6 +1293,177 @@ try:
           and "nav3_secret" not in json.dumps(nav3_list),
           {"keep_nav": keep_nav, "list": nav3_list})
     value(client.tool("tab_close", tabId=nav_tab))
+
+    # Opt-in nativeResolution screenshots: default stays <=1280 JPEG, native captures unscaled Retina
+    # backing pixels with accurate x/y mapping, oversized pixels/payloads refuse cleanly, zero disk writes.
+    def png_size(data):
+        assert data[:8] == b"\x89PNG\r\n\x1a\n", "not a PNG"
+        return struct.unpack(">II", data[16:24])
+
+    def jpeg_size(data):
+        assert data[:2] == b"\xff\xd8", "not a JPEG"
+        i = 2
+        while i < len(data):
+            assert data[i] == 0xFF
+            while i < len(data) and data[i] == 0xFF:
+                i += 1
+            marker = data[i]
+            i += 1
+            if marker == 0x01 or 0xD0 <= marker <= 0xD8:
+                continue
+            length = struct.unpack(">H", data[i:i + 2])[0]
+            if marker in (0xC0, 0xC1, 0xC2):
+                h, w = struct.unpack(">HH", data[i + 3:i + 7])
+                return w, h
+            i += length
+        raise AssertionError("no SOF marker in JPEG")
+
+    native_tab = value(client.tool("tab_open", url=url + "/native-screenshot", windowless=True, width=700, height=400, deviceScaleFactor=2))["tabId"]
+    value(client.tool("page_wait", tabId=native_tab, selector="#native-btn", state="visible"))
+    def_shot = client.tool("page_screenshot", tabId=native_tab)["result"]
+    def_bytes = base64.b64decode(def_shot["content"][0]["data"])
+    def_meta = json.loads(def_shot["content"][1]["text"])
+    check("default page_screenshot stays <= 1280px JPEG",
+          not def_shot["isError"] and def_shot["content"][0]["mimeType"] == "image/jpeg"
+          and jpeg_size(def_bytes) == (700, 400) and def_meta["width"] == 700 and def_meta["height"] == 400
+          and max(jpeg_size(def_bytes)) <= 1280,
+          def_meta)
+
+    wide_tab = value(client.tool("tab_open", url=url + "/native-screenshot", windowless=True, width=1600, height=900, deviceScaleFactor=2))["tabId"]
+    value(client.tool("page_wait", tabId=wide_tab, selector="#native-btn", state="visible"))
+    wide_def = client.tool("page_screenshot", tabId=wide_tab)["result"]
+    wide_def_bytes = base64.b64decode(wide_def["content"][0]["data"])
+    wide_def_meta = json.loads(wide_def["content"][1]["text"])
+    check("wide viewport default page_screenshot stays capped at <= 1280px JPEG",
+          not wide_def["isError"] and wide_def["content"][0]["mimeType"] == "image/jpeg"
+          and jpeg_size(wide_def_bytes) == (1280, 720) and wide_def_meta["width"] == 1280 and wide_def_meta["height"] == 720,
+          wide_def_meta)
+    value(client.tool("tab_close", tabId=wide_tab))
+
+    nat_shot = client.tool("page_screenshot", tabId=native_tab, nativeResolution=True)["result"]
+    nat_bytes = base64.b64decode(nat_shot["content"][0]["data"])
+    nat_meta = json.loads(nat_shot["content"][1]["text"])
+    check("nativeResolution=true returns unscaled 1400x800 PNG on 700x400@2x page",
+          not nat_shot["isError"] and nat_shot["content"][0]["mimeType"] == "image/png"
+          and png_size(nat_bytes) == (1400, 800) and nat_meta["width"] == 1400 and nat_meta["height"] == 800
+          and "0.5" in nat_meta["coordinates"],
+          nat_meta)
+
+    nat_jpg = client.tool("page_screenshot", tabId=native_tab, nativeResolution=True, format="jpeg")["result"]
+    nat_jpg_bytes = base64.b64decode(nat_jpg["content"][0]["data"])
+    nat_jpg_meta = json.loads(nat_jpg["content"][1]["text"])
+    check("nativeResolution=true with format=jpeg returns unscaled 1400x800 JPEG",
+          not nat_jpg["isError"] and nat_jpg["content"][0]["mimeType"] == "image/jpeg"
+          and jpeg_size(nat_jpg_bytes) == (1400, 800) and nat_jpg_meta["width"] == 1400 and nat_jpg_meta["height"] == 800,
+          nat_jpg_meta)
+
+    # Center of #native-btn (left:420, top:240, width:160, height:80) is CSS (500, 280) -> native 2x (1000, 560).
+    value(client.tool("page_click", tabId=native_tab, x=1000, y=560))
+    check("page_click x/y on native viewport screenshot maps accurately",
+          js(native_tab, "window.nativeClicked") == 1)
+
+    nat_elem = client.tool("page_screenshot", tabId=native_tab, selector="#native-card", nativeResolution=True)["result"]
+    nat_elem_bytes = base64.b64decode(nat_elem["content"][0]["data"])
+    nat_elem_meta = json.loads(nat_elem["content"][1]["text"])
+    check("nativeResolution=true element crop returns unscaled 400x240 PNG without overwriting viewport scale",
+          not nat_elem["isError"] and nat_elem["content"][0]["mimeType"] == "image/png"
+          and png_size(nat_elem_bytes) == (400, 240) and nat_elem_meta["width"] == 400 and nat_elem_meta["height"] == 240
+          and "Not for x/y input" in nat_elem_meta["coordinates"],
+          nat_elem_meta)
+    value(client.tool("page_click", tabId=native_tab, x=1000, y=560))
+    check("viewport native scale survives element native screenshot",
+          js(native_tab, "window.nativeClicked") == 2)
+    value(client.tool("tab_close", tabId=native_tab))
+
+    # Succeeding fullPage and beyond-viewport selector/ref native captures via CDP clip (cdpScale=1.0),
+    # confirming viewport screenshotScale / x,y click mapping stays intact after both clipped captures.
+    clip_tab = value(client.tool("tab_open", url=url + "/native-clipped", windowless=True, width=400, height=300, deviceScaleFactor=2))["tabId"]
+    value(client.tool("page_wait", tabId=clip_tab, selector="#clip-vp-btn", state="visible"))
+    clip_vp = client.tool("page_screenshot", tabId=clip_tab, nativeResolution=True)["result"]
+    clip_vp_bytes = base64.b64decode(clip_vp["content"][0]["data"])
+    check("nativeResolution viewport establishes 2x coordinate scale on 400x300@2x clipped fixture",
+          not clip_vp["isError"] and png_size(clip_vp_bytes) == (800, 600))
+
+    full_nat = client.tool("page_screenshot", tabId=clip_tab, fullPage=True, nativeResolution=True)["result"]
+    full_nat_bytes = base64.b64decode(full_nat["content"][0]["data"])
+    full_nat_meta = json.loads(full_nat["content"][1]["text"])
+    check("nativeResolution fullPage succeeds at 800x1640 PNG via CDP clip",
+          not full_nat["isError"] and full_nat["content"][0]["mimeType"] == "image/png"
+          and png_size(full_nat_bytes) == (800, 1640)
+          and full_nat_meta["width"] == 800 and full_nat_meta["height"] == 1640
+          and "Not for x/y input" in full_nat_meta["coordinates"],
+          full_nat_meta)
+
+    sel_beyond = client.tool("page_screenshot", tabId=clip_tab, selector="#tall-below-fold", nativeResolution=True)["result"]
+    sel_beyond_bytes = base64.b64decode(sel_beyond["content"][0]["data"])
+    sel_beyond_meta = json.loads(sel_beyond["content"][1]["text"])
+    check("nativeResolution beyond-viewport selector succeeds at 360x840 PNG via CDP clip",
+          not sel_beyond["isError"] and sel_beyond["content"][0]["mimeType"] == "image/png"
+          and png_size(sel_beyond_bytes) == (360, 840)
+          and sel_beyond_meta["width"] == 360 and sel_beyond_meta["height"] == 840
+          and "Not for x/y input" in sel_beyond_meta["coordinates"],
+          sel_beyond_meta)
+
+    clip_snap = value(client.tool("page_snapshot", tabId=clip_tab))["elements"]
+    beyond_ref = next(e["ref"] for e in clip_snap if e.get("name") == "Beyond Fold Ref" and e.get("ref"))
+    ref_beyond = client.tool("page_screenshot", tabId=clip_tab, ref=beyond_ref, nativeResolution=True)["result"]
+    ref_beyond_bytes = base64.b64decode(ref_beyond["content"][0]["data"])
+    ref_beyond_meta = json.loads(ref_beyond["content"][1]["text"])
+    check("nativeResolution beyond-viewport ref succeeds at 280x720 PNG via CDP clip",
+          not ref_beyond["isError"] and ref_beyond["content"][0]["mimeType"] == "image/png"
+          and png_size(ref_beyond_bytes) == (280, 720)
+          and ref_beyond_meta["width"] == 280 and ref_beyond_meta["height"] == 720
+          and "Not for x/y input" in ref_beyond_meta["coordinates"],
+          ref_beyond_meta)
+
+    # Scroll back to top and click #clip-vp-btn using native 2x coordinates (520, 340) without taking a new viewport screenshot.
+    js(clip_tab, "scrollTo(0, 0); true")
+    eventually(lambda: js(clip_tab, "window.scrollY") == 0)
+    value(client.tool("page_click", tabId=clip_tab, x=520, y=340))
+    check("viewport native screenshotScale stays unchanged after fullPage and beyond-viewport native captures",
+          js(clip_tab, "window.clipVpClicked") == 1)
+    value(client.tool("tab_close", tabId=clip_tab))
+
+    oversize_px_tab = value(client.tool("tab_open", url=url + "/native-oversize-pixels", windowless=True, width=700, height=400, deviceScaleFactor=2))["tabId"]
+    value(client.tool("page_wait", tabId=oversize_px_tab, selector="#giant", state="visible"))
+    over_px = client.tool("page_screenshot", tabId=oversize_px_tab, fullPage=True, nativeResolution=True)["result"]
+    over_px_text = over_px["content"][0]["text"]
+    check("nativeResolution oversized pixel rejection returns actionable isError without crashing",
+          over_px["isError"] is True and "16384" in over_px_text and "nativeResolution" in over_px_text,
+          over_px)
+    value(client.tool("tab_close", tabId=oversize_px_tab))
+
+    oversize_vp_tab = value(client.tool("tab_open", url=url + "/native-screenshot", windowless=True, width=4096, height=4096, deviceScaleFactor=4))["tabId"]
+    value(client.tool("page_wait", tabId=oversize_vp_tab, selector="#native-btn", state="visible"))
+    over_vp = client.tool("page_screenshot", tabId=oversize_vp_tab, nativeResolution=True)["result"]
+    over_vp_text = over_vp["content"][0]["text"]
+    check("nativeResolution viewport precheck rejects 4096x4096@4x before capture",
+          over_vp["isError"] is True and "16384\u00d716384 px" in over_vp_text and "16 MP" in over_vp_text,
+          over_vp)
+    value(client.tool("tab_close", tabId=oversize_vp_tab))
+
+    oversize_bytes_tab = value(client.tool("tab_open", url=url + "/native-oversize-payload", windowless=True, width=600, height=500, deviceScaleFactor=2))["tabId"]
+    eventually(lambda: js(oversize_bytes_tab, "window.noiseReady === true") is True)
+    over_bytes = client.tool("page_screenshot", tabId=oversize_bytes_tab, nativeResolution=True)["result"]
+    over_bytes_text = over_bytes["content"][0]["text"]
+    check("nativeResolution oversized byte payload returns actionable isError",
+          over_bytes["isError"] is True and "inline response limit" in over_bytes_text and "omit nativeResolution" in over_bytes_text,
+          over_bytes)
+    after_over_tabs = value(client.tool("tabs_list"))
+    after_over_default = client.tool("page_screenshot", tabId=oversize_bytes_tab)["result"]
+    check("connection and default screenshot survive oversized nativeResolution payload rejection",
+          isinstance(after_over_tabs, list) and not after_over_default["isError"]
+          and after_over_default["content"][0]["mimeType"] == "image/jpeg"
+          and max(jpeg_size(base64.b64decode(after_over_default["content"][0]["data"]))) <= 1280,
+          after_over_default)
+    value(client.tool("tab_close", tabId=oversize_bytes_tab))
+
+    exports_dir = profile / "mcp-exports"
+    export_refused = client.tool("page_screenshot", tabId=tab, nativeResolution=True, export=True)
+    check("nativeResolution never writes to disk and export=true still returns -32602",
+          export_refused.get("error", {}).get("code") == -32602
+          and not any(exports_dir.glob("*.png")) and not any(exports_dir.glob("*.jpg")) and not any(exports_dir.glob("*.jpeg")),
+          export_refused)
 
     # Site notes: kept per site, shown at the top of snapshots.
     value(client.tool("site_notes", action="set", tabId=tab, text="The fixture's search form submits on Enter."))

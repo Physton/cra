@@ -93,6 +93,7 @@ if [ "${1:-}" != core ]; then
   suite "Import skipped list" scripts/test-skipped-list.sh
   suite "Import lists" scripts/test-import-list.sh
   suite "Content blocker" scripts/test-content-blocker.sh
+  suite "Safe Browsing launch update (#1444)" scripts/test-safe-browsing-update.sh
   suite "WebKit stores" scripts/test-webkit-stores.sh
   suite "WebKit media presentations" scripts/test-webkit-media.sh
   suite "Update channels" scripts/test-update-channels.sh
@@ -103,6 +104,7 @@ if [ "${1:-}" != core ]; then
   suite "Command bar address selection" scripts/test-field-editor-selection.sh
   suite "Command bar typing undo" scripts/test-field-typing-undo.sh
   suite "Folder glyph" scripts/test-folder-glyph.sh
+  suite "Arc glass" scripts/test-arc-glass.sh
   suite "Tidy title layout" scripts/test-tidy-title-layout.sh
   suite "Tidy title requests" scripts/test-tidy-titles.sh
   suite "Tidy title model" scripts/test-tidy-titles-model.sh
@@ -129,7 +131,9 @@ if [ "${1:-}" != core ]; then
   suite "Harness compile cache" scripts/test-harness-cache.sh
   suite "Harness incremental builds" scripts/test-harness-incremental.sh
   suite "App icon cache" scripts/test-app-icon-cache.sh
-  suite "Original app icon" scripts/test-original-app-icon.sh
+  suite "Composed app icons (#1399)" scripts/test-layered-app-icons.sh
+  suite "Composed app icon cache (#1399)" scripts/test-layered-app-icon-cache.sh
+  suite "Dock tile plug-in (#1399)" scripts/test-dock-tile-plugin.sh
   suite "Slim app module (debug builds)" scripts/test-slim-app-module.sh
   suite "Lint rules" python3 Tests/test_lint.py
   suite "Lint" scripts/lint.py

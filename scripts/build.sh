@@ -127,7 +127,7 @@ echo -n "APPL????" > "$APP/Contents/PkgInfo"
 ICON_OUT="build/app-icon"
 ICON_STAMP="$({ cat "$(xcode-select -p)/../version.plist" 2>/dev/null; sw_vers -productVersion; printf '%s\n' "${CRA_RELEASE:-}"; \
   find resources/AppIcon.icon -type f | sort | while IFS= read -r f; do printf '%s\n' "$f"; cat "$f"; done; \
-  cat scripts/compile-app-icon.sh scripts/render-icon-as-macos.sh; } | shasum | cut -c1-16)"
+  cat scripts/compile-app-icon.sh scripts/render-icon-as-macos.sh scripts/icon-without-macos27-features.py; } | shasum | cut -c1-16)"
 if [ "$(cat "$ICON_OUT/.stamp" 2>/dev/null)" != "$ICON_STAMP" ] || \
    [ ! -s "$ICON_OUT/Assets.car" ] || [ ! -s "$ICON_OUT/AppIcon.icns" ] || [ ! -s "$ICON_OUT/segments-glass.png" ]; then
   rm -rf "$ICON_OUT"
@@ -149,9 +149,11 @@ cp resources/Cra.sdef "$APP/Contents/Resources/Cra.sdef"
 [ -d resources/app-icons ] && cp -R resources/app-icons "$APP/Contents/Resources/app-icons"
 # Settings ▸ Icon's Segments tile on macOS 26 is the icon this build carries (#865), rendered with it above.
 cp "$ICON_OUT/segments-glass.png" "$APP/Contents/Resources/app-icons/segments-glass.png"
-# Original is a layered icon too: a bundle of its own that macOS 26 and later draw in the icon style, glass included
-# (#1399). The cache is kept by the script, which stores it atomically.
-scripts/compile-original-app-icon.sh "$APP/Contents/Resources/app-icons" > /dev/null
+# The icons Settings ▸ Icon composes from a mark and a background, every pair but Segments on sand: a bundle each that
+# macOS 26 draws in the icon style, glass included, as it draws Segments, and for the pairs without a committed
+# picture, the picture macOS 14 and 15 show (GitHub #1399). Compiled when what they are made from changed.
+LAYERED_OUT="$(scripts/layered-app-icons.sh)"
+cp -R "$LAYERED_OUT/"*.prefPane "$LAYERED_OUT/"*.png "$APP/Contents/Resources/app-icons/"
 [ -d resources/licenses ] && cp -R resources/licenses "$APP/Contents/Resources/licenses"
 [ -d resources/fonts ] && cp -R resources/fonts "$APP/Contents/Resources/fonts"
 cp -R resources/live-folder-plugins "$APP/Contents/Resources/live-folder-plugins"

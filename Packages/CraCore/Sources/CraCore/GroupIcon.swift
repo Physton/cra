@@ -3,7 +3,8 @@ import Foundation
 /// The icon a group shows on Open folders on cards (`TabGroupCards`), after Dia 1.58: a site's logo or an icon the person
 /// picked, not Arc's folder glyph, in Today as in Pinned. A live folder keeps its glyph with its service's mark, full or
 /// empty, so its icon still shows where it fills from. A Tidy Tabs header keeps the folder glyph #1093 gives it on
-/// cards, and its menu has no Change Icon…. With cards off every group keeps Arc's look.
+/// cards, and its menu has no Change Icon…. With cards off every group keeps Arc's look. With Site icons on folders off
+/// (`AppSettings.siteIconsOnFolders`) cards keep Arc's folder too, save a group's own icon picked in Change Icon….
 public enum GroupIcon: Equatable, Sendable {
     /// Arc's folder glyph, with the symbol picked for it or a live folder's mark, or no icon where Arc's row has none:
     /// the row draws what it draws without this rule.
@@ -19,21 +20,63 @@ public enum GroupIcon: Equatable, Sendable {
     case empty
 
     /// What `group` shows, first match wins:
+    /// 0. Arc's folder, when it was picked in Change Icon… (`groupShowsFolder`, #1426): the logo below is only the icon a
+    ///    group starts with.
     /// 1. The icon saved on the group, `groupIconKey`. An emoji picked for the group by any means is saved there, so it
     ///    shows by this rule and a later pick replaces it.
     /// 2. For a ⌘-click group, the tab clicked from: the pinned tab or favorite whose links it holds
     ///    (`linkGroupSource`), or else its first tab, which is the tab clicked from when a Today tab started it.
     /// 3. Its first tab, in sidebar order, the first in a split or in a group inside it too.
+    /// With `siteIcons` off (Site icons on folders) rules 2 and 3 give Arc's folder, as an empty group does.
     /// A tab shows as its own row does: an easel with no icon picked shows Easel's glyph. Only a folder or a ⌘-click
     /// group in Today or in Pinned, at any depth, and only on cards; anything else is `.folder`. Change Icon… on a group
     /// that shows one of these opens a tab's Emoji | Icon picker, whose pick is the group's icon.
-    public static func shown(_ group: SidebarItem, item: (UUID) -> SidebarItem?, cards: Bool) -> GroupIcon {
+    public static func shown(_ group: SidebarItem, item: (UUID) -> SidebarItem?, cards: Bool,
+                             siteIcons: Bool = true) -> GroupIcon {
+        group.groupShowsFolder == true ? .folder : logo(group, item: item, cards: cards, siteIcons: siteIcons)
+    }
+
+    /// Whether Change Icon… on `group` opens a tab's Emoji | Icon picker (with its Folder choice), not Arc's folder
+    /// symbols: a group that shows a logo or a picked icon, or would but has Arc's folder picked instead (#1426), so the
+    /// folder picked can be changed back. With `siteIcons` off only a group with an icon picked opens it, so its Remove
+    /// gives Arc's folder back; any other opens Arc's folder symbols, as with cards off.
+    public static func picksLikeATab(_ group: SidebarItem, item: (UUID) -> SidebarItem?, cards: Bool,
+                                     siteIcons: Bool = true) -> Bool {
+        logo(group, item: item, cards: cards, siteIcons: siteIcons) != .folder
+    }
+
+    /// A pick in a group's Change Icon… on cards (#1426).
+    public enum Choice: Equatable, Sendable {
+        /// The picker's Remove: the icon the group starts with again, its first tab's logo (rule 2 or 3 of `shown`).
+        case logo
+        /// Arc's folder glyph, the folder that opens and closes.
+        case folder
+        /// An emoji, a symbol or a picture, saved under this favicon cache key.
+        case picked(String)
+    }
+
+    /// `choice` saved on `group`: at most one of `groupIconKey` and `groupShowsFolder` is set after it. Returns the
+    /// picked icon's key it threw away, for the favicon cache to delete, nil for none.
+    @discardableResult
+    public static func choose(_ choice: Choice, on group: inout SidebarItem) -> String? {
+        let old = group.groupIconKey
+        switch choice {
+        case .logo: group.groupIconKey = nil; group.groupShowsFolder = nil
+        case .folder: group.groupIconKey = nil; group.groupShowsFolder = true
+        case .picked(let key): group.groupIconKey = key; group.groupShowsFolder = nil
+        }
+        return old == group.groupIconKey ? nil : old
+    }
+
+    /// What `group` shows without the folder picked: rules 1 to 3 of `shown`.
+    static func logo(_ group: SidebarItem, item: (UUID) -> SidebarItem?, cards: Bool, siteIcons: Bool) -> GroupIcon {
         guard cards, group.isFolder, !group.isLiveFolder, !group.isTabGroup else { return .folder }
         switch section(of: group, item: item) {
         case .today?, .pinned?: break
         case .favorites?, nil: return .folder
         }
         if let key = group.groupIconKey { return .picked(key) }
+        guard siteIcons else { return .folder }
         if group.isLinkGroup, let source = group.linkGroupSource.flatMap(item), let t = source.tab { return row(source.id, t) }
         guard let first = firstTab(in: group, item: item), let t = first.tab else { return .empty }
         return row(first.id, t)

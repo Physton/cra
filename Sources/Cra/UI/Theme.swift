@@ -51,6 +51,17 @@ struct SpacePalette {
     /// The sidebar's colour at the bottom of the tab list, opaque, as it shows over its material: what a
     /// now-playing card in the theme's colour is laid over (NowPlayingTint.theme, Ideas #366).
     var playerGround: Color = .clear
+    /// Added to every channel of the gradient as drawn: an opaque theme in a window that isn't in front, as Arc's
+    /// (OpaqueThemeInactive, #1401). Set per window by `shown(windowActive:)`; 0 everywhere else.
+    var inactiveShift = 0.0
+
+    /// This palette as a window draws it: an opaque theme shifted while the window is inactive (#1401). A see-through
+    /// theme changes with its material instead (SidebarBackdrop).
+    func shown(windowActive: Bool) -> SpacePalette {
+        var p = self
+        p.inactiveShift = OpaqueThemeInactive.shift(opaque: !vibrant, dark: isDark, windowActive: windowActive)
+        return p
+    }
 
     /// Arc's one-colour opacity (SpaceTheme.solidAlpha, where the measurements are).
     static func solidAlpha(intensity: Double) -> Double { SpaceTheme.solidAlpha(intensity: intensity) }
@@ -87,11 +98,8 @@ extension SpaceTheme {
     /// Arc's light-theme ink: the first theme colour pushed to ~13% brightness
     /// (Victor #F8D558 → ≈#201A0C; Arc's row titles sample 32/26/0).
     static func inkColor(_ hex: String) -> Color {
-        let c = HexColor.components(hex) ?? (0.5, 0.5, 0.5)
-        var (h, s, v) = hsb(c.r, c.g, c.b)
-        s = min(1, s + 0.10); v *= 0.135
-        let o = rgb(h: h, s: s, v: v)
-        return Color(.sRGB, red: o.0, green: o.1, blue: o.2, opacity: 1)
+        let o = ink(hex)
+        return Color(.sRGB, red: o.r, green: o.g, blue: o.b, opacity: 1)
     }
 
     static func toolbarColor(_ hex: String, dark: Bool) -> Color {
@@ -308,8 +316,10 @@ struct SpaceBackground: View {
             let c = s.color.usingColorSpace(.sRGB) ?? .gray
             return SpaceGradient.RGBA(r: c.redComponent, g: c.greenComponent, b: c.blueComponent, a: c.alphaComponent)
         }
+        let shift = palette.inactiveShift
         return SpaceGradient.samples(stops, count: sampleCount).map {
-            NSColor(srgbRed: $0.r, green: $0.g, blue: $0.b, alpha: $0.a)
+            NSColor(srgbRed: OpaqueThemeInactive.apply($0.r, shift: shift), green: OpaqueThemeInactive.apply($0.g, shift: shift),
+                    blue: OpaqueThemeInactive.apply($0.b, shift: shift), alpha: $0.a)
         }
     }
 
@@ -384,6 +394,12 @@ final class SpaceBackgroundView: NSView, FloatingSidebarTint {
     override func hitTest(_ point: NSPoint) -> NSView? { nil }
 
     func finishMaterialHandoff(to spaceID: UUID) { gradient.finishMaterialHandoff(to: spaceID) }
+
+    /// The gradient's first colour on screen, 0–255 "r/g/b" (cra://debug?themeShown, #1401).
+    var topColour: String {
+        guard let first = gradient.layerColorsOnScreen?.first, let c = NSColor(cgColor: first)?.usingColorSpace(.sRGB) else { return "-" }
+        return String(format: "%.0f/%.0f/%.0f", 255 * c.redComponent, 255 * c.greenComponent, 255 * c.blueComponent)
+    }
 
     var tintCoverage: String {
         guard let colours = gradient.layerColorsOnScreen, let first = colours.first else { return "none" }
@@ -502,6 +518,7 @@ final class PagedGradientView: NSView {
             _ = CraTuning.shared.gradientAlphaTopScale
             _ = CraTuning.shared.gradientAlphaBottomScale
             _ = SidebarGlassSetting.shared.isOn
+            _ = ui.windowActive
         } onChange: { [weak self] in
             Task { @MainActor in
                 self?.observe()
@@ -539,7 +556,7 @@ final class PagedGradientView: NSView {
         guard !spaces.isEmpty else { return }
         let ids = spaces.map(\.id)
         let index = ids.firstIndex(of: store.focusedSpaceID(window: ui.windowID)) ?? 0
-        let palettes = spaces.map(\.theme.palette)
+        let palettes = spaces.map { $0.theme.palette.shown(windowActive: ui.windowActive) }
         let swipe = ui.spaceSwipe
         let position = Double(index) + Double(swipe)
         // The pager can rebase to the winning Space before its next write of
@@ -705,13 +722,31 @@ final class PagedGradientView: NSView {
             let target = (amounts[key] ?? 0) * NoiseTexture.strength(key.texture, isDark: key.isDark)
             let from = releasedSwipe ? layer.opacity : layer.presentation()?.opacity ?? layer.opacity
             if view.alphaValue != target { view.alphaValue = target }
+            // A screen or multiply layer too faint to change a pixel still costs a blend pass every frame (#1068):
+            // hidden once its opacity settles there, at the end of any fade down to it.
+            let visible = ThemeOverlay.isVisible(opacity: target)
+            if visible { view.isHidden = false }
             if let spring {
                 layer.removeAnimation(forKey: Self.settleKey)
                 if from != Float(target) {
+                    CATransaction.begin()
+                    if !visible {
+                        // Not when a later fade replaced this one, or the texture came back in sight.
+                        CATransaction.setCompletionBlock { [weak view] in
+                            guard let view, view.layer?.animation(forKey: Self.settleKey) == nil,
+                                  !ThemeOverlay.isVisible(opacity: view.alphaValue) else { return }
+                            view.isHidden = true
+                        }
+                    }
                     addSettle(spring, to: layer, keyPath: "opacity", from: from, toValue: Float(target))
+                    CATransaction.commit()
+                } else if !visible {
+                    view.isHidden = true
                 }
-            } else if dragging {
-                layer.removeAnimation(forKey: Self.settleKey)
+            } else {
+                if dragging { layer.removeAnimation(forKey: Self.settleKey) }
+                // A fade still running (layout's update right after a swipe's release) hides it as it ends.
+                if !visible, layer.animation(forKey: Self.settleKey) == nil { view.isHidden = true }
             }
         }
     }
@@ -732,7 +767,8 @@ final class PagedGradientView: NSView {
     var debugIsSettling: Bool { gradient.animation(forKey: Self.settleKey) != nil }
 
     /// `cra://debug?spaceGradient=<label>`: the layer's axis and colours, which run at Arc's 45° from
-    /// the top left, the last colour 0.76 of the way to the far corner (#669).
+    /// the top left, the last colour 0.76 of the way to the far corner (#669); then each grain layer and whether
+    /// it's hidden, as one too faint to change a pixel is (#1068).
     var debugReadout: String {
         let w = bounds.width, h = bounds.height
         let s = gradient.startPoint, e = gradient.endPoint
@@ -741,8 +777,10 @@ final class PagedGradientView: NSView {
             let ex = e.x - s.x, ey = (1 - e.y) - (1 - s.y), n = ex * ex + ey * ey
             return n > 0 ? max(0, min(1, (x / w * ex + y / h * ey) / n)) : 0
         }
+        let grain = grainViews.map { "\($0.key.texture.rawValue)=\($0.value.isHidden ? "hidden" : "shown")" }.sorted()
         return String(format: "size %dx%d start %.3f,%.3f end %.3f,%.3f topRight %.3f bottomLeft %.3f colours %d",
                       Int(w), Int(h), s.x, s.y, e.x, e.y, at(w, 0), at(0, h), gradient.colors?.count ?? 0)
+            + " grain " + (grain.isEmpty ? "none" : grain.joined(separator: ","))
     }
 
     private func setColors(_ colors: [CGColor]) {
