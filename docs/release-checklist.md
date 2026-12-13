@@ -54,7 +54,7 @@ built release app with a test profile. Note anything that fails in the release's
   below the find and status bars.
 - **#24:** edge to edge, there is no margin and the card is square, with the sidebar shown and
   hidden.
-- **#464:** with Settings ▸ Tabs ▸ Sidebar on the right, the sidebar and its traffic lights sit on the
+- **#464:** with Settings ▸ Design ▸ Sidebar ▸ Sidebar on the right, the sidebar and its traffic lights sit on the
   right, ⌘S slides it out to the right and back, and dragging its left edge resizes it (snap and
   drag-to-hide too). Hidden, the right edge brings it out on Arc's spring with its shadow and the
   window's rounded corners clipping it; folder, pinned-tab and favorite previews open to its left.
@@ -120,7 +120,7 @@ built release app with a test profile. Note anything that fails in the release's
 
 ### Sidebar, tabs and the command bar
 
-- **Discussions #637:** with Settings ▸ Tabs ▸ Tab height at 28 pt and Text size at 11 and at 14, a busy sidebar (favorites,
+- **Discussions #637:** with Settings ▸ Design ▸ Sidebar ▸ Tab size at a height of 28 pt and text sizes of 11 and 14, a busy sidebar (favorites,
   pinned folders, a split, a tab playing sound, developer-mode rows with their host line) looks tidy: titles, favicons, the
   close button and the speaker are centred and not clipped, and dragging either slider changes every open window at once.
 - **#794:** with Japanese (Romaji) input on, the Kana key (or Karabiner's ⌘ tap that sends it) switches to Japanese and Eisu back,
@@ -503,6 +503,9 @@ built release app with a test profile. Note anything that fails in the release's
   `filter-node-text-trusted-types` pin the wiring; only real YouTube shows whether uBlock Origin's current rules still
   win. If next videos stall again, check that uBO's script ran: `ytcfg.data_.INNERTUBE_CONTEXT.client.userAgent` gains
   a "; channel" marker once a stall is detected, and YouTube's `if (window.ytcsi)…js_ld` script starts with uBO's code.
+- **#1595:** signed in to Google, open a site with "Sign in with Google" (FedCM, the box at the page's top right).
+  "Continue as <name>" is blue with white text while Cra is in front, and turns grey only with another app in front.
+  `host-paints-active` pins the hidden window painting as active; only Google's real IdP shows the brand colours.
 - **#111:** reset Cra's camera access (`tccutil reset Camera <bundle id>`), open Meet, click "Use
   microphone and camera" and Allow. One Cra prompt shows, then macOS's own dialog, and nothing
   crashes.
