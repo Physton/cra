@@ -2,7 +2,7 @@
 
 > 本文档描述 Physton fork（origin: `https://github.com/Physton/cra.git`）相对上游（upstream: `https://github.com/VictorKildahl/cra.git`）的**全部本地修改与维护方法**。
 >
-> - 基线：`upstream/main`（`63699ef2`）；本地 `main` 通过 merge 同步上游（最近一次合并提交 `9ed636b3`，2026-12-09）
+> - 基线：`upstream/main`（`c082897b`）；本地 `main` 通过 merge 同步上游（最近一次合并提交 `60275077`，2026-12-13）
 > - 同步方式：`git fetch upstream && git merge upstream/main`（历史含 merge 提交）
 > - 同步后 `git diff upstream/main HEAD --stat` 应只出现 **9 个文件**：8 个代码/测试 + 本文件
 > - 多窗口全屏恢复已由上游实现（`FullScreenEntry`：等待窗口进入活动 Space、入口失败重试一次）；本地不再保留 `FullScreenRestore` 队列与按屏幕保存窗口化 frame 的代码，不要把它们加回来
