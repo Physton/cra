@@ -684,6 +684,12 @@ extension MCPServer {
         disconnect(agent.id)
     }
 
+    /// Forwards a regular-window download update to that tab's active input observation, if any.
+    func noteDownload(id: UInt32, state: MCPDownloadObservation.State, firstReport: Bool, tabID: UUID, browser: CraBrowser) {
+        guard agentTabs[tabID] == nil, let page = pages[tabID] else { return }
+        page.noteDownload(id: id, state: state, firstReport: firstReport, browser: browser)
+    }
+
     private func disconnect(_ id: String) {
         for (fd, identity) in identities where identity == id { shutdown(fd, SHUT_RDWR) }
     }
@@ -695,7 +701,7 @@ extension MCPServer {
         }
         guard let app else { reject(.pageUnavailable, "Browser is unavailable"); return }
         if name == "tabs_list" {
-            completion((try? MCPCDP.content(sidebarTabs(owner: owner, app: app))) ?? MCPProtocol.content("Could not list tabs", failed: true))
+            completion((try? MCPCDP.content(sidebarTabs(owner: owner, app: app, includeOpeners: true))) ?? MCPProtocol.content("Could not list tabs", failed: true))
             return
         }
         if name == "tabs_search" { searchTabs(arguments, owner: owner, app: app, completion: completion); return }
@@ -780,6 +786,7 @@ extension MCPServer {
         Task { @MainActor in
             defer { if busyTabs[id] == lease { busyTabs.removeValue(forKey: id) } }
             await page.attach(cdp)
+            var resolvingRef: String?
             do {
                 var result: [String: Any]
                 if name == "page_download" {
@@ -794,8 +801,17 @@ extension MCPServer {
                     result = try transfers[id]!.run(name, arguments: arguments)
                 } else if MCPProtocol.inputTools.contains(name) {
                     let reference: (node: Int, document: String)?
-                    if let ref = arguments["ref"] as? String { reference = try await page.resolve(ref, cdp: cdp) } else { reference = nil }
-                    let input = MCPInput(browser: browser, position: pointerPositions[id] ?? CGPoint(x: 8, y: 8), reference: reference, screenshotScale: page.screenshotScale, stageUploads: { [weak server = self] paths in
+                    if let ref = arguments["ref"] as? String {
+                        resolvingRef = ref
+                        reference = try await page.resolve(ref, cdp: cdp)
+                    } else { reference = nil }
+                    let targetReference: (node: Int, document: String)?
+                    if name == "page_drag", let targetRef = arguments["targetRef"] as? String {
+                        resolvingRef = targetRef
+                        targetReference = try await page.resolve(targetRef, cdp: cdp)
+                    } else { targetReference = nil }
+                    resolvingRef = nil
+                    let input = MCPInput(browser: browser, position: pointerPositions[id] ?? CGPoint(x: 8, y: 8), reference: reference, targetReference: targetReference, screenshotScale: page.screenshotScale, stageUploads: { [weak server = self] paths in
                         guard let self = server else { throw MCPCDP.Failure(message: "Upload staging is unavailable.") }
                         if self.transfers[id] == nil {
                             guard self.transfers.count < 16 else { throw MCPCDP.Failure(message: "File-transfer tab limit reached.") }
@@ -811,6 +827,11 @@ extension MCPServer {
                     if agentTabs[id] == nil { input.pointer = app.mainWindows.first { !$0.isIncognito && $0.browsers.runtime(for: id) != nil }?.agentPointer(for: id) }
                     let wantsChanges = MCPProtocol.changeTools.contains(name) && arguments["changes"] as? Bool != false
                     let before = wantsChanges ? await page.before(cdp) : nil
+                    // Include currently hidden profiles so a permission change cannot make an old tab appear new.
+                    let beforeTabs = before != nil && agentTabs[id] == nil ? Set(app.store.allTabs().map(\.id)) : nil
+                    let observingDownload = wantsChanges && agentTabs[id] == nil && !browser.isAgent && !browser.isIncognito
+                    if observingDownload { page.beginDownloadObservation() }
+                    defer { if observingDownload { page.endDownloadObservation() } }
                     // Copy/paste or caret movement could turn the original draft into an apparent addition.
                     if ["page_press", "page_drag", "page_fill", "page_select"].contains(name) ||
                         ["page_click", "page_type"].contains(name) &&
@@ -823,13 +844,27 @@ extension MCPServer {
                         page.fields.touch(node: touched.node, document: touched.document, value: touched.value)
                     }
                     pointerPositions[id] = input.position
+                    let addChanges: ([String: Any]) -> Void = { changes in
+                        let observedDownload = observingDownload && cdp.canContinue() && page.observedDownload
+                        result = Self.adding(MCPChanges.addingObservedDownload(observedDownload, to: changes), to: result)
+                    }
                     if let before {
                         if result["isError"] as? Bool == true || Self.text(result).contains("\"dialog_opened\"") { page.stopNetwork("watch") }
-                        else { result = Self.adding(await page.changes(since: before, cdp: cdp), to: result) }
+                        else {
+                            var changes = await page.changes(since: before, cdp: cdp)
+                            if let beforeTabs {
+                                let observed = observedChildTabIds(parent: id, beforeAllTabIDs: beforeTabs, app: app)
+                                if !observed.isEmpty { changes["observedChildTabIds"] = observed }
+                            }
+                            addChanges(changes)
+                        }
                     } else if wantsChanges {
-                        result = Self.adding(MCPChanges.unavailable(.before), to: result)
+                        addChanges(MCPChanges.unavailable(.before))
                     }
-                    if result["isError"] as? Bool == true, let ref = arguments["ref"] as? String, Self.text(result).contains("tale"),
+                    if result["isError"] as? Bool == true,
+                       arguments["targetRef"] == nil,
+                       let ref = arguments["ref"] as? String,
+                       Self.text(result).contains("tale"),
                        let fresh = await page.redrawn(ref, cdp: cdp) {
                         result = MCPProtocol.content(Self.text(result) + " The page redrew it: \(fresh) has the same role and name.", failed: true)
                     }
@@ -845,7 +880,7 @@ extension MCPServer {
                 completion(result)
             } catch {
                 var message = error.localizedDescription
-                if let ref = arguments["ref"] as? String, message.contains("tale"), let fresh = await page.redrawn(ref, cdp: cdp) {
+                if let ref = resolvingRef ?? (arguments["ref"] as? String), message.contains("tale"), let fresh = await page.redrawn(ref, cdp: cdp) {
                     message += " The page redrew it: \(fresh) has the same role and name."
                 }
                 reject(.referenceUnavailable, message)
@@ -1215,13 +1250,14 @@ extension MCPServer {
         completion(try! MCPCDP.content(["status": name == "tab_close" ? "closed" : "shown"]))
     }
 
-    private func sidebarTabs(owner: UUID, app: AppDelegate) -> [[String: Any]] {
+    private func sidebarTabs(owner: UUID, app: AppDelegate, includeOpeners: Bool = false) -> [[String: Any]] {
         // Sidebar order: spaces left to right, then favorites, pinned and today, folders inline.
         // `active` is the tab on screen in the window the user last used.
         let activeWindow = app.store.activeWindowID
         let activeTab = app.store.selectedTabID(window: activeWindow)
         var seen: Set<UUID> = []
         var tabs: [[String: Any]] = []
+        var openers: [(row: Int, child: UUID, source: UUID)] = []
         for sid in app.store.spaceOrder {
             guard let space = app.store.space(sid), profileAccess.allows(app.store.profileID(space: sid)) else { continue }
             let selected = Set(app.mainWindows.filter { !$0.isIncognito }.compactMap { app.store.selectedTabID(in: sid, window: $0.windowID) })
@@ -1245,16 +1281,57 @@ extension MCPServer {
                     if selected.contains(item.id) { row["selected"] = true }
                     if item.id == activeTab { row["active"] = true }
                     if let url = item.tab?.url, !url.isEmpty, !MCPProtocol.navigable(url) { row["webPage"] = false }
-                    if let runtime = app.runtime(for: item.id), let dialog = MCPPage.dialog(of: runtime.browser) { row["dialog"] = dialog }
+                    if let runtime = app.runtime(for: item.id) {
+                        if let dialog = MCPPage.dialog(of: runtime.browser) { row["dialog"] = dialog }
+                        if includeOpeners, let source = runtime.liveOpener(in: app.store, runtime: app.runtime(for:)),
+                           item.tab?.referrerID == source {
+                            openers.append((tabs.count, item.id, source))
+                        }
+                    }
                     tabs.append(row)
                 }
             }
+        }
+        // A background tab may precede its source. Check both against the complete sidebar listing.
+        for (row, child, source) in openers where profileAccess.allowsOpener(
+            source, profile: app.store.profileID(item: source), of: child, profile: app.store.profileID(item: child), listed: seen) {
+            tabs[row]["openerTabId"] = source.uuidString
         }
         tabs += agentTabs.filter { $0.value.owner == owner && allows(path: $0.value.browser.profilePath, store: app.store) }.map { id, tab in
             ["id": id.uuidString, "title": tab.browser.currentTitle, "url": tab.browser.currentURL,
              "owned": true, "loaded": tab.browser.isCreated && !tab.browser.isClosed, "closed": tab.browser.isClosed, "windowless": true]
         }
         return tabs
+    }
+
+    /// New live child tabs of `parent` present in the allowed sidebar at the end of `changes` that
+    /// did not exist before the action. Never adds extra waits or reads child page content.
+    private func observedChildTabIds(parent: UUID, beforeAllTabIDs: Set<UUID>, app: AppDelegate) -> [String] {
+        guard beforeAllTabIDs.contains(parent), agentTabs[parent] == nil else { return [] }
+        var seen: Set<UUID> = []
+        var candidates: [MCPProfileAccess.ObservedTab] = []
+        for sid in app.store.spaceOrder {
+            guard let space = app.store.space(sid), profileAccess.allows(app.store.profileID(space: sid)) else { continue }
+            for container in [space.favoritesContainerID, space.pinnedContainerID, space.todayContainerID] {
+                for item in app.store.tabs(under: container) where item.id == parent || !beforeAllTabIDs.contains(item.id) {
+                    guard seen.insert(item.id).inserted, allows(tab: item.id, store: app.store) else { continue }
+                    let opener: UUID?
+                    if item.tab?.referrerID == parent, let runtime = app.runtime(for: item.id),
+                       runtime.liveOpener(in: app.store, runtime: app.runtime(for:)) == parent {
+                        opener = parent
+                    } else {
+                        opener = nil
+                    }
+                    candidates.append(.init(id: item.id, profile: app.store.profileID(item: item.id), opener: opener))
+                }
+            }
+        }
+        return profileAccess.observedChildTabIds(
+            of: parent,
+            profile: app.store.profileID(item: parent),
+            beforeAllTabIDs: beforeAllTabIDs,
+            after: candidates
+        )
     }
 
     private static func text(_ result: [String: Any]) -> String {

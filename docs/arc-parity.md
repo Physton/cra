@@ -218,6 +218,13 @@ Settings ▸ Max ▸ Watched Pages. A watch that fails six checks in a row (over
 with why: the page asks to sign in, answers with an error, no longer loads; its row says the same. It runs only while Cra does, and never for pages in Incognito or on this Mac or the local
 network (`PageWatch`, `PageWatchPolicy`, `PageWatchJudging`, `PageWatchStructured`, `PageWatchService`, scripts/test-page-watch.sh, scenario page-watch).
 
+Cra's own, beyond Arc's "Clear unselected Today tabs" (PR #1612, Victor 13 Dec 2026): once Clear has taken every other Today
+tab, the next Clear (↓ Clear or ⇧⌘K) takes the selected tab too, after its page's "Leave site?" if it asks; never one playing sound,
+shown in another window or sharing a split or group (`TodayClear.remainingSelected`). Each Clear is one ⌘Z: the background tabs
+come back together in their order without switching away from the page Clear kept, the last tab as a closed tab does
+(`ArchivedItem.clearBatchID`, `IncognitoClosedTabs.remainingClearBatch`, StoreTests, scenarios clear-today-two-passes-undo,
+clear-today-floating-undo and clear-today-undo-with-open-page). ⇧⌘T still brings Clear's tabs back one at a time.
+
 Cra's own, not in Arc (GitHub #1015, Victor 30 Nov 2026): Settings ▸ Tabs ▸ "Switch tabs from behind other apps", off by
 default, lets the click on a sidebar row that brings Cra forward from behind another app open that row too, every time
 (the row takes the first mouse, `PageFirstClick.sidebarRowTakesClick`). Off, Cra does what Arc 1.174.3 does: that click
@@ -414,9 +421,10 @@ the open tab) and, for Dia's cloud chat, Ask on Page, shown only while it is on 
 name the card shows the page's host in the glyphs' grey, as Dia 1.60 does (a 2x capture of 5 Dec 2026:
 "en.wikipedia.org" under "Arc (web browser)"), under a name of two lines too, and a page with no host gets no line.
 The card is 91 pt tall, as in the 30 Nov screenshot, and one line taller where the site sits under a name of two
-lines. It is as wide as the name and the site with 14 pt on each side, 168 pt at least and 198 pt at most, where a
-longer name takes two lines and a longer site is cut, as Dia 1.61 does (measured 11 Dec 2026). Dia 1.61 also puts the
-page's icon left of the name, and Cra's card has none. The card comes 0.25 s after the pointer rests and goes 0.15 s
+lines. As in Dia 1.61 (measured 11 Dec 2026), the page's 16 pt icon sits left of the name, 14 pt in and centred on
+the name and the site, the row's globe for a page with none, and the name is 13 pt medium. The card is as wide as the
+name and the site with 14 pt on each side and 24 pt for the icon, 168 pt at least and 198 pt at most, where a longer
+name takes two lines and a longer site is cut. The card comes 0.25 s after the pointer rests and goes 0.15 s
 after it leaves the row and the card, the timing of Arc's Previews card, since Dia's isn't measured. A pinned tab with
 a Previews card keeps that card, and the row keeps Arc's close button and shows no name tip while the card is up
 (`TabHoverCard`, scenario tab-hover-card).

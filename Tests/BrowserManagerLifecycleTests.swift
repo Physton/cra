@@ -468,6 +468,7 @@ enum BrowserManagerLifecycleTests {
         await protectedVideoCase()
         closedVideoStateCase()
         await widevineFailureCase()
+        liveTabOpenerCase()
         await backgroundTabToastCase()
         backgroundTabsBelowCurrentCase()
         tidyGroupLinkCase()
@@ -501,10 +502,18 @@ enum BrowserManagerLifecycleTests {
         let browser = manager.visibleRuntime!.browser
         manager.find("link", forward: true)
         expect(manager.findState.request != nil, "the bar searches the page")
-        manager.browser(browser, didChangeLoading: true, canGoBack: true, canGoForward: false)
+        // An ad or a widget loading again and again in a frame is the same page: the search and its count stand, and
+        // nothing is searched again as each of those loads ends.
+        browser.setFrameLoading(true)
+        browser.setFrameLoading(false)
+        browser.setFrameLoading(true)
+        browser.setFrameLoading(false)
+        expect(manager.findState.request != nil, "a frame's load leaves the bar's search running")
+        expect(observer.findPagesLoaded.isEmpty, "and asks for no search again")
+        browser.setLoading(true)
         expect(manager.findState.request == nil, "a load in the bar's tab ends its search (#440)")
         expect(observer.findPagesLoaded.isEmpty, "nothing is searched while the new page loads")
-        manager.browser(browser, didChangeLoading: false, canGoBack: true, canGoForward: false)
+        browser.setLoading(false)
         expect(observer.findPagesLoaded == [tab], "once the page has loaded, the window is told to search it again")
         manager.browser(browser, didChangeLoading: false, canGoBack: true, canGoForward: false)
         expect(observer.findPagesLoaded == [tab], "a frame that ends loading again asks for no more searches")
@@ -1116,6 +1125,62 @@ enum BrowserManagerLifecycleTests {
         original.finishClose()
         expect(answer == .closed && manager.runtime(for: copy.id) != nil, "closing the original preserves the split copy")
         manager.closeAll()
+    }
+
+    @MainActor
+    private static func liveTabOpenerCase() {
+        let store = SidebarStore()
+        let manager = BrowserManager(store: store, favicons: FaviconCache(), container: NSView())
+        defer { manager.closeAll() }
+        let url = "https://example.test/same"
+        let source = store.createTab(url: url).id
+        let other = store.createTab(url: url).id
+        manager.show(source, focus: false)
+        let page = manager.runtime(for: source)!.browser
+        manager.show(other, focus: false)
+        let popup = manager.browser(page, popupHostForURL: url, inBackground: false)!
+        let child = manager.tabID(of: popup)!
+        let observer = Observer()
+        manager.delegate = observer
+        manager.browser(page, requestsNewTabWithURL: url, inBackground: true)
+        let link = observer.backgroundTabs.last!
+        func opener(_ id: UUID) -> UUID? {
+            manager.runtime(for: id)?.liveOpener(in: store, runtime: manager.runtime(for:))
+        }
+        expect(opener(child) == source, "the popup keeps its actual source even with identical URLs")
+        expect(opener(link) == source, "the background link keeps its page's source")
+        expect(opener(other) == nil, "an unrelated tab has no opener")
+        store.profilePaths[source] = "/tmp/other-profile"
+        expect(opener(child) == nil, "a profile change hides the relationship before the old page unloads")
+        store.profilePaths[source] = nil
+        let old = manager.runtime(for: source)!
+        old.discarded = true
+        expect(opener(link) == nil, "a discarded page cannot be a live source")
+        old.discarded = false
+        expect(opener(link) == nil, "reloading a discarded source cannot restore the relationship")
+        manager.browser(page, requestsNewTabWithURL: url, inBackground: true)
+        let fresh = observer.backgroundTabs.last!
+        expect(opener(fresh) == source, "a reloaded source can open new links")
+        let newLink = manager.runtime(for: fresh)!
+        newLink.discarded = true
+        newLink.discarded = false
+        expect(opener(fresh) == nil, "reloading a discarded child cannot restore the relationship")
+        manager.browser(page, requestsNewTabWithURL: url, inBackground: true)
+        let surviving = observer.backgroundTabs.last!
+        expect(opener(surviving) == source, "a new link still names its source before unload")
+        manager.unload(child)
+        manager.show(child, focus: false)
+        expect(opener(child) == nil, "restoring a page does not recreate its opener")
+        manager.unload(source)
+        manager.show(source, focus: false)
+        withExtendedLifetime(old) {
+            expect(opener(surviving) == nil, "a restored source is a different page even if the original still exists")
+        }
+        let secret = store.createTab(url: url).id
+        store.incognitoItems.insert(secret)
+        manager.show(secret, focus: false)
+        manager.browser(manager.runtime(for: secret)!.browser, requestsNewTabWithURL: url, inBackground: true)
+        expect(opener(observer.backgroundTabs.last!) == nil, "a private page is never a source")
     }
 
     // promise: #543

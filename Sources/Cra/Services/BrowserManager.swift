@@ -29,6 +29,23 @@ extension CraBrowser {
 final class TabRuntime {
     let tabID: UUID
     let browser: CraBrowser
+    /// The saved referrer ID survives closing and restoring a tab. Only the original pair of pages counts for MCP.
+    fileprivate weak var opener: TabRuntime? {
+        didSet { openerGeneration = opener?.pageGeneration }
+    }
+    private var openerGeneration: Int?
+    private var pageGeneration = 0
+
+    func liveOpener(in store: SidebarStore, runtime: (UUID) -> TabRuntime?) -> UUID? {
+        guard let opener, runtime(opener.tabID) === opener, opener.pageGeneration == openerGeneration,
+              !discarded, !opener.discarded, !browser.isClosed, !opener.browser.isClosed,
+              !browser.isIncognito, !opener.browser.isIncognito,
+              browser.profilePath == opener.browser.profilePath,
+              browser.profilePath == store.profilePath(item: tabID),
+              opener.browser.profilePath == store.profilePath(item: opener.tabID) else { return nil }
+        return opener.tabID
+    }
+
     var closeQuestion: PageCloseAsk?
     var hasElementHidingStyle = false
     var recoveryOptions = 0
@@ -120,7 +137,15 @@ final class TabRuntime {
     var callCard = false
     /// Tab sleeping discarded the page in place (Cra.discard): Chromium keeps its history and
     /// scroll position and loads it again when the tab is shown.
-    var discarded = false
+    var discarded = false {
+        didSet {
+            // Chromium reuses the runtime when a sleeping tab wakes.
+            if discarded {
+                opener = nil
+                pageGeneration += 1
+            }
+        }
+    }
     /// Invalidates a pending sleep probe even when navigation returns to the same URL.
     var navigationRevision: UInt = 0
     /// A page that refused to sleep isn't asked again before this (nil: ask on the next pass).
@@ -288,6 +313,8 @@ final class BrowserManager: NSObject, @preconcurrency CraBrowserDelegate, WebKit
     private var findOwner: AskOnPageContext?
     /// The tab whose page load ended the find bar's search, until that load ends.
     private var findAfterLoad = FindAfterLoad()
+    /// The main-frame navigation of the tab the bar searched, when it searched: a later one is another page (FindAfterLoad).
+    private var findNavigation: Int?
     /// One current document's type probe, never page text or a URL-wide cache.
     var askOnPageDocument: AskOnPageDocumentSnapshot?
     var askOnPageQuoteOperation: AskOnPageQuoteOperation?
@@ -510,7 +537,8 @@ final class BrowserManager: NSObject, @preconcurrency CraBrowserDelegate, WebKit
     func makePopupHost(for tabID: UUID, opener: CraBrowser?) -> CraBrowser {
         let browser = PageEngines.makeBrowser(frame: container.bounds, url: nil, delegate: self, incognito: store.isIncognito(item: tabID),
                                               profilePath: store.profilePath(item: tabID), opener: opener)
-        register(browser: browser, tabID: tabID)
+        let page = register(browser: browser, tabID: tabID)
+        if let opener, let source = self.tabID(of: opener) { page.opener = runtimes[source] }
         return browser
     }
 
@@ -967,7 +995,7 @@ final class BrowserManager: NSObject, @preconcurrency CraBrowserDelegate, WebKit
     private var memoryReclaimWork: ScheduledWork?
     /// Chromium's browser process returns what closed pages freed, once closing has settled and
     /// nobody is typing (MemoryReclaim). Any page can carry the call: it acts on the whole process.
-    private func scheduleMemoryReclaim(after delay: TimeInterval = MemoryReclaim.settle) {
+    func scheduleMemoryReclaim(after delay: TimeInterval = MemoryReclaim.settle) {
         memoryReclaimWork?.cancel()
         memoryReclaimWork = clock.after(delay) { [weak self] in
             guard let self else { return }
@@ -2217,7 +2245,11 @@ final class BrowserManager: NSObject, @preconcurrency CraBrowserDelegate, WebKit
 
     func browser(_ browser: CraBrowser, didChangeLoading loading: Bool, canGoBack: Bool, canGoForward: Bool) {
         guard let id = tabID(of: browser) else { return }
-        if loading, findOwner?.tabID == id { stopFinding(false); findAfterLoad.loadStopped(id) }
+        // Another page in the bar's tab ends its search; a frame's load, which turns loading too, doesn't (FindAfterLoad).
+        if findOwner?.tabID == id, FindAfterLoad.loadEndsSearch(navigationNow: browser.navigationStarts, searchedOn: findNavigation) {
+            stopFinding(false)
+            findAfterLoad.loadStopped(id)
+        }
         // Any frame's load, as WebContents::IsLoading() reads it; the history title's window ends with it too.
         if loading { runtimes[id]?.historyTitle.started() } else { runtimes[id]?.historyTitle.stopped() }
         if loading {
@@ -2701,6 +2733,7 @@ final class BrowserManager: NSObject, @preconcurrency CraBrowserDelegate, WebKit
         guard let owner = findPageContext() else { stopFinding(false); return nil }
         if findOwner != owner { stopFinding(false); findOwner = owner }
         findAfterLoad.searched()
+        findNavigation = runtimes[owner.tabID]?.browser.navigationStarts
         let previous = findState
         let request = findState.begin(query, matchCase: matchCase, purpose: purpose)
         if previous.request != request { retireAskOnPageQuote() }
@@ -2827,7 +2860,8 @@ final class BrowserManager: NSObject, @preconcurrency CraBrowserDelegate, WebKit
 
     func browser(_ browser: CraBrowser, requestsNewTabWithURL url: String, inBackground background: Bool) {
         if background, middleClickAddsPane(url, in: browser) { return }
-        openLinkTab(url, from: tabID(of: browser), inBackground: background)
+        let source = tabID(of: browser).flatMap { runtimes[$0] }
+        openLinkTab(url, from: source?.tabID, inBackground: background)?.opener = source
     }
 
     /// A link a page on Safari's engine opens in a new tab (a ⌘-click, a middle click, a ⇧⌘- or ⇧-click, a target=_blank
@@ -2835,7 +2869,8 @@ final class BrowserManager: NSObject, @preconcurrency CraBrowserDelegate, WebKit
     /// tab in a group goes where new tabs go in that group. It went right below its source, as from the page menu.
     func webKitPage(_ browser: CraBrowser, opensLinkTabWithURL url: String, inBackground background: Bool) {
         if background, middleClickAddsPane(url, in: browser) { return }
-        openLinkTab(url, from: tabID(of: browser), inBackground: background, pagesNewTab: true)
+        let source = tabID(of: browser).flatMap { runtimes[$0] }
+        openLinkTab(url, from: source?.tabID, inBackground: background, pagesNewTab: true)?.opener = source
     }
 
     /// A link middle-clicked in a split's pane opens as a pane beside it, with Settings ▸ Links ▸
@@ -2965,10 +3000,11 @@ final class BrowserManager: NSObject, @preconcurrency CraBrowserDelegate, WebKit
     /// by every space (#154) is in the window's space. Nil reads it now. `inGroup`: where new tabs go in `source`'s group, for a link
     /// ⌥⇧-clicked there (GroupLinkClick); it takes the place of the ⌘-click group and the slot below `source`. `pagesNewTab`: a
     /// link a page on Safari's engine opens in a new tab, placed as a Chromium page's new tab (LinkTabPlacement.linkTabSlots).
+    @discardableResult
     func openLinkTab(_ url: String, from source: UUID?, inBackground background: Bool, afterEarlierLinks: Bool? = nil,
-                     sourceSpace: UUID? = nil, inGroup: LinkTabPlacement.Slot? = nil, pagesNewTab: Bool = false) {
+                     sourceSpace: UUID? = nil, inGroup: LinkTabPlacement.Slot? = nil, pagesNewTab: Bool = false) -> TabRuntime? {
         // cra:// is Cra's scripting scheme (DevTools Protocol, key presses); a page must not drive it.
-        if url.lowercased().hasPrefix("cra:") { return }
+        if url.lowercased().hasPrefix("cra:") { return nil }
         let sourceSpace = sourceSpace ?? source.flatMap { store.spaceID(ofItem: $0) }
         let effectiveSourceSpace = sourceSpace ?? store.focusedSpaceID(window: windowID)
         let sourceIncognito = source.flatMap { runtimes[$0]?.browser.isIncognito ?? store.isIncognito(item: $0) } ?? false
@@ -2981,7 +3017,7 @@ final class BrowserManager: NSObject, @preconcurrency CraBrowserDelegate, WebKit
                 loadBehind(tab.id)  // load it so the title and favicon fill in
                 delegate?.browserManagerOpenedInBackground(tab.id)
             }
-            return
+            return runtimes[tab.id]
         }
         // Links from a today tab open right below it (Arc), a split's below the split; otherwise at
         // the top. With "Open background tabs below the current tab" on, one behind the page goes
@@ -3007,6 +3043,7 @@ final class BrowserManager: NSObject, @preconcurrency CraBrowserDelegate, WebKit
             loadBehind(tab.id)  // load it so the title and favicon fill in
             delegate?.browserManagerOpenedInBackground(tab.id)
         }
+        return runtimes[tab.id]
     }
 
     func browser(_ browser: CraBrowser, popupHostForURL url: String, inBackground background: Bool) -> CraBrowser? {

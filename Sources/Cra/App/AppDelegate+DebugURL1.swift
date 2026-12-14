@@ -176,6 +176,21 @@ extension AppDelegate {
             CraLog.note("new tab opens: \(v.rawValue)")
             return true
         }
+        // clearTodayIn=<space title>: that space's Clear on its Spaces card, as the card's button runs it (#1612).
+        if let title = dict["clearTodayIn"] {
+            guard let sid = store.spaceOrder.first(where: { store.spaces[$0]?.title == title }) else {
+                CraLog.note("clear today in \(title): no such space"); return true
+            }
+            main.clearToday(sid, fromSidebar: true)
+            CraLog.note("clear today in \(title): pressed")
+            return true
+        }
+        // renameSelectedTab=<title>: the selected tab named, as Rename Tab's field leaves it.
+        if let title = dict["renameSelectedTab"], let id = main.selectedTabID {
+            store.rename(id, to: title)
+            CraLog.note("renamed selected tab: \(store.item(id)?.displayTitle ?? "?")")
+            return true
+        }
         // homePageLightSlow=<factor>: the page's light plays that many times slower (1 for its own speed).
         if let v = dict["homePageLightSlow"].flatMap(Double.init), v > 0 { HomePowerUp.debugSlowdown = v; return true }
         // homePageGround=<label>: the home card's dark veil with New Tab ▸ Home Page, the page's light, the card's fill.
@@ -488,6 +503,8 @@ extension AppDelegate {
                     : dict["target"] == "iconPicker" ? IconPickerEscapeView.shownWindow
                     : dict["target"] == "find" ? main.debugFindPanel
                     : dict["target"] == "sheet" ? w.attachedSheet
+                    : dict["target"] == "floating" ? main.floatingSidebar?.panelWindow
+                    : dict["target"] == "key" ? NSApp.keyWindow
                     : dict["target"] == "littleFind" ? littleWindows.last?.finder.debugPanel : main.openCommandPanel
                 // source=keyboard: typed on the keyboard (source process 0), not posted by an app as a mouse driver does (#714).
                 TestGesture.key(String(k[0]), keyCode: code, modifiers: flags, in: target ?? w, fromKeyboard: dict["source"] == "keyboard")
@@ -522,6 +539,9 @@ extension AppDelegate {
             other.activate(from: .current, options: [])
             return true
         }
+        // reopen=1: the reopen event a Dock click or a launcher (Raycast, `open -a`) sends Cra while it runs, once it has
+        // brought Cra forward (a scenario's `cover link`). Windows on screen stay as macOS put them.
+        if dict["reopen"] == "1" { _ = applicationShouldHandleReopen(NSApp, hasVisibleWindows: true); return true }
         // secureInput=<label>: whether macOS Secure Input is on (it is for one app at a time, and it stops
         // every other app's global shortcuts), whether Chromium holds it for a page's password field, and
         // whether Cra is the app in front (#511).
@@ -574,6 +594,10 @@ extension AppDelegate {
         if let v = dict["autoArchiveToast"] { store.settings.autoArchiveToast = v == "on"; return true }
         // revealToolbarAtOnce=on|off: Settings ▸ Design ▸ Pages ▸ "Show the toolbar without waiting" switched.
         if let v = dict["revealToolbarAtOnce"] { store.settings.revealToolbarAtOnce = v == "on"; return true }
+        // memberName=<name>: the name chosen for the member card, empty for macOS's (Discussion #1585).
+        if let v = dict["memberName"] { store.settings.memberName = v.isEmpty ? nil : v; return true }
+        // memberNameReadout=<label>: the name the card uses now, chosen or macOS's.
+        if let label = dict["memberNameReadout"] { CraLog.note("member name \(label): \(store.settings.memberName ?? NSFullUserName())"); return true }
         // recentTabsInCurrentSpace=on|off: Settings ▸ Tabs & Links ▸ Behavior ▸ "⌃Tab stays in the current Space" switched (#1526).
         if let v = dict["recentTabsInCurrentSpace"] { store.settings.recentTabsInCurrentSpace = v == "on"; return true }
         // tabSwitcherRingsAcrossSpaces=on|off: Settings ▸ Tabs & Links ▸ Behavior ▸ "Ring tabs the tab switcher brings from another Space" switched (#1526).
@@ -768,6 +792,11 @@ extension AppDelegate {
         // above Today shows ↓ Clear in the shown space and on the Library ▸ Spaces cards.
         if let label = dict["todayClear"] {
             CraLog.note("today clear \(label): " + SpaceListView.debugTodayClear(ui: main.sidebarUI))
+            return true
+        }
+        if let label = dict["clickTodayClear"] {
+            let clicked = SpaceListView.debugClickTodayClear(ui: main.sidebarUI)
+            CraLog.note("today clear click \(label): \(clicked ? "posted" : "missing")")
             return true
         }
         // todayClearLook=<label>[&hover=1|0]: "today clear look <label>: arrow=0|1 ink=rest|primary tip=<text> keys=<keys>

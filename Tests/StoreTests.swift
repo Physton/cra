@@ -215,6 +215,7 @@ enum StoreTests {
             { numberedSidebarItems() },
             { collapsedShortcutTabs() },
             { clearTodayKeepsSelectedAndPlaying() },
+            { clearTodayCanClearLastTabAndUndoEachPass() },
             { tabsMenuCountsStopEarly() },
             { allFoldersExpanded() },
             { dropIntoFolderGoesOnTop() },
@@ -227,6 +228,7 @@ enum StoreTests {
             { backToReferrer() },
             { recentTabsTakeBackgroundTabs() },
             { recentTabsOnlyThisSession() },
+            { recentTabsKeepTheLaunchTabLeftBySpace() },
             { recentTabsInAllSpacesGoBack() },
             { recentCardsKeepSplitsWhole() },
             { incognitoSpaceKeepsItsContext() },
@@ -9863,6 +9865,36 @@ enum StoreTests {
         expect(store.integrityProblems().isEmpty, "the sidebar stays sound")
     }
 
+    @MainActor
+    private static func clearTodayCanClearLastTabAndUndoEachPass() {
+        let store = AppComposition(clock: ManualScheduler()).store
+        let sid = store.createSpace(title: "Clear in two passes", emoji: "🧹").id
+        let today = store.space(sid)!.todayContainerID
+        let a = store.createTab(url: "https://a.example/", in: sid, select: false, parent: today, index: 0)
+        let b = store.createTab(url: "https://b.example/", in: sid, parent: today, index: 1)
+        let c = store.createTab(url: "https://c.example/", in: sid, select: false, parent: today, index: 2)
+        func rows() -> [UUID] { store.children(of: today).map(\.id) }
+        store.clearToday(sid, playing: [])
+        expect(rows() == [b.id] && store.selectedTabID == b.id, "first Clear keeps the selected tab")
+        expect(!store.todayHasClearable(sid, playing: [b.id]), "a playing last tab is still protected")
+        let first = store.window().id
+        let other = store.addWindow(spaceID: sid, frame: nil).id
+        store.selectTab(b.id, window: other)
+        expect(!store.todayHasClearable(sid, playing: [], windowID: first), "protect a selected tab shown in another window")
+        store.selectTab(nil, window: other)
+        expect(store.todayHasClearable(sid, playing: [], windowID: first), "second Clear is offered for the last selected tab")
+        store.clearToday(sid, playing: [], windowID: first)
+        expect(rows().isEmpty, "second Clear takes the last tab")
+        store.reopenLastClosed(in: first, undo: true)
+        expect(rows() == [b.id] && store.selectedTabID(window: first) == b.id, "first undo restores just the last tab")
+        store.reopenLastClosed(in: first, undo: true)
+        expect(rows() == [a.id, b.id, c.id] && store.selectedTabID(window: first) == b.id, "next undo restores the prior batch and order")
+        store.clearToday(sid, playing: [], windowID: first)
+        store.reopenLastClosed(in: first)
+        expect(rows().count == 2, "Reopen Closed Tab still restores one tab")
+        expect(store.integrityProblems().isEmpty, "the sidebar stays sound")
+    }
+
     /// The Tabs menu's facts (#622) count tabs only up to what its rules need and stop at the first
     /// clearable Today row; each answer has to agree with the full lists they stand in for.
     // promise: #622
@@ -10054,6 +10086,36 @@ enum StoreTests {
         store.selectTab(b.id)
         expect(store.recentTabs(in: sid, limit: .max) == [b.id, a.id], "a tab picked now joins, and the one on screen before it stays")
         expect(!store.recentTabs(in: sid, limit: .max).contains(c.id), "the one not shown since stays out")
+    }
+
+    // promise: #1576
+    /// The tab on screen since launch, left by switching space (⌘2, a swipe, the space dots) rather than by picking
+    /// another tab, was shown this session too: ⌃Tab, which lists every space's tabs, keeps it.
+    @MainActor
+    private static func recentTabsKeepTheLaunchTabLeftBySpace() {
+        let earlierClock = ManualScheduler()
+        let earlier = AppComposition(clock: earlierClock).store
+        let first = earlier.createSpace(title: "First", emoji: "1️⃣").id
+        let x = earlier.createTab(url: "https://example.com/x", in: first)
+        earlierClock.advance(by: 1)
+        let second = earlier.createSpace(title: "Second", emoji: "2️⃣").id
+        let y = earlier.createTab(url: "https://example.com/y", in: second)
+        earlierClock.advance(by: 1)
+        earlier.focusSpace(first)
+        earlier.selectTab(x.id)
+        earlier.saveAll()
+
+        let clock = ManualScheduler()
+        clock.advance(by: 30 * 86_400)
+        let store = AppComposition(clock: clock).store
+        expect(store.focusedSpaceID == first && store.selectedTabID(in: first) == x.id, "the relaunch shows the tab left on screen")
+        clock.advance(by: 1)
+        store.focusSpace(second)
+        expect(store.recentTabsInAllSpaces(limit: .max).contains(x.id),
+               "after ⌘2 ⌃Tab still lists the tab that was on screen since launch")
+        clock.advance(by: 1)
+        store.focusSpace(first)
+        expect(store.recentTabsInAllSpaces(limit: .max).contains(y.id), "and the other space's tab shown since, once left the same way")
     }
 
     /// Arc's ⌃Tab after a ⌘-click: the tab the link opened in the background is next after the

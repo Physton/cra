@@ -530,9 +530,12 @@ public struct ArchivedItem: Codable, Identifiable, Equatable {
     /// the command bar suggests it on that profile only. nil for a tab closed in a space, and for a Little Window's
     /// page archived before Cra kept it, which is suggested everywhere as before.
     public var sourceProfile: String? = nil
+    /// A single Clear invocation. Undo restores its surviving entries together.
+    public var clearBatchID: UUID? = nil
 
     public init(archivedAt: Date, reason: ArchiveReason, sourceSpaceID: UUID?, wasPinned: Bool, item: SidebarItem,
-                fromLittleWindow: Bool? = nil, sourceFolderID: UUID? = nil, sourceIndex: Int? = nil, sourceProfile: String? = nil) {
+                fromLittleWindow: Bool? = nil, sourceFolderID: UUID? = nil, sourceIndex: Int? = nil, sourceProfile: String? = nil,
+                clearBatchID: UUID? = nil) {
         self.archivedAt = archivedAt
         self.reason = reason
         self.sourceSpaceID = sourceSpaceID
@@ -542,6 +545,7 @@ public struct ArchivedItem: Codable, Identifiable, Equatable {
         self.sourceFolderID = sourceFolderID
         self.sourceIndex = sourceIndex
         self.sourceProfile = sourceProfile
+        self.clearBatchID = clearBatchID
     }
 }
 
@@ -656,6 +660,10 @@ public struct AppSettings: Codable, Equatable {
     /// Arc's "Show Full URL" on the toolbar address's menu (toolbarShowFullURLsEnabledPreference):
     /// the normal bar shows the host and the dimmer path. Off like Arc, which shows the host only.
     public var toolbarShowsFullURL: Bool = false
+    /// Settings ▸ Account ▸ the pencil under the member card (GitHub Discussion #1585): a name chosen for
+    /// that card only. nil or empty keeps macOS's full name, so nothing changes for anyone who does not set it.
+    /// Personal and local: never sent in anonymous stats.
+    public var memberName: String? = nil
     /// Settings ▸ Tabs ▸ "Hide the toolbar until the pointer reaches the top of the page" (not in
     /// Arc; Zen's compact toolbar): the toolbar floats over the page and comes out when the pointer
     /// is at the card's top edge (ToolbarAutoHide). Only means something while `showToolbar` is on.
@@ -1391,6 +1399,7 @@ extension AppSettings {
             showToolbar = try c.decodeIfPresent(Bool.self, forKey: .showToolbar) ?? false
         }
         toolbarShowsFullURL = try c.decodeIfPresent(Bool.self, forKey: .toolbarShowsFullURL) ?? false
+        memberName = try? c.decode(String.self, forKey: .memberName)
         autoHideToolbar = try c.decodeIfPresent(Bool.self, forKey: .autoHideToolbar) ?? false
         revealToolbarAtOnce = try c.decodeIfPresent(Bool.self, forKey: .revealToolbarAtOnce) ?? false
         autoHideLittleWindowToolbar = try c.decodeIfPresent(Bool.self, forKey: .autoHideLittleWindowToolbar) ?? false
