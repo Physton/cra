@@ -81,8 +81,8 @@ enum LinkTabPlacement { typealias Slot = SidebarStore.LinkSlot }
         var littleWindowOnOptionCommandClick = false
         /// Settings ▸ Links ▸ a middle click in a split adds a pane (#498), off by default.
         var splitMiddleClickAddsPane = false
-        /// Settings ▸ Links ▸ "Open background tabs below the current tab" (#532), off by default.
-        var backgroundTabsBelowCurrent = false
+        /// Settings ▸ Links ▸ "Open background tabs below the current tab" (#532), on by default.
+        var backgroundTabsBelowCurrent = true
         /// Settings ▸ Tabs ▸ "New tabs at the top", on by default.
         var newTabsAtTop = true
         /// Settings ▸ Tabs ▸ "Always keep these sites active" (#458), by host; AppSettings matches subdomains.
@@ -133,6 +133,8 @@ enum LinkTabPlacement { typealias Slot = SidebarStore.LinkSlot }
     }
     func profileDirectoryName(item: UUID) -> String { "Default" }
     func profileID(item: UUID) -> UUID? { nil }
+    /// A tab's container (#1535): the harness's tabs are in none, so Delete browsing data clears Cra's history as before.
+    func container(ofItem id: UUID) -> TabContainer? { nil }
     var itemSpaces: [UUID: UUID] = [:]
     /// Favorites every space shares (#154): as SidebarStore's, one is in the window's space.
     var sharedFavoriteItems: Set<UUID> = []
@@ -282,6 +284,26 @@ enum TabSwitcherMetrics { static let thumbnail = NSSize(width: 320, height: 200)
 enum HitchMonitor { static func mark(_ event: String) {} }
 /// A committed page lets its own redirect to another app ask once again (#560); no sheets here.
 @MainActor enum AppLinkPrompt { static func pageLoaded(_ browser: CraBrowser) {} }
+@MainActor
+enum MCPPage {
+    private static var blockerStore = MCPBlockerStore<ObjectIdentifier>()
+    static func blocker(of browser: CraBrowser) -> MCPBlocker? { blockerStore.current(for: ObjectIdentifier(browser)) }
+    @discardableResult static func noteBlocker(_ blocker: MCPBlocker, for browser: CraBrowser) -> UUID {
+        blockerStore.set(blocker, for: ObjectIdentifier(browser))
+    }
+    static func finishBlocker(for browser: CraBrowser, token: UUID, state: MCPBlocker.State) {
+        blockerStore.finish(for: ObjectIdentifier(browser), token: token, state: state)
+    }
+    static func clearBlocker(for browser: CraBrowser, token: UUID? = nil) {
+        blockerStore.clear(for: ObjectIdentifier(browser), token: token)
+    }
+    static func didNavigateMainFrame(for browser: CraBrowser) {
+        blockerStore.didNavigate(for: ObjectIdentifier(browser), isMainFrame: true)
+    }
+    static func removeBlocker(for browser: CraBrowser) {
+        blockerStore.remove(for: ObjectIdentifier(browser))
+    }
+}
 enum EmbeddedPages {
     static var viewsByHost: [ObjectIdentifier: [NSView]] = [:]
     static func isHost(_ window: NSWindow) -> Bool { viewsByHost[ObjectIdentifier(window)] != nil }

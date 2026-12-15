@@ -611,6 +611,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
         audioServiceBeforeSleep = nil
         for w in mainWindows { w.browsers.systemDidWake() }
         sleepIdleTabs()
+        MCPServer.shared.expireDueSessions()
     }
 
     /// Settings ▸ Tabs ▸ Tab Cleanup, read every minute so a change counts from the next pass.
@@ -665,8 +666,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
         store.onProfileNamesChanged = { [store] in ChromiumProfileNames.apply(store: store) }
         ChromiumProfileNames.apply(store: store)
         // Shared extensions belong in every profile, one made later too (discussion #595).
-        ExtensionStore.profileFoldersSource = { [weak self] in ["Default"] + (self?.store.profiles.map(\.directoryName) ?? []) }
-        observeChanges(of: { [store] in store.profiles.map(\.directoryName) }) { _ in ExtensionStore.shared.pushManagedExtensions() }
+        // A tab container's folder (#1535) is a profile of its own, so it gets them as well.
+        ExtensionStore.profileFoldersSource = { [weak self] in ["Default"] + (self?.store.chromiumFolders ?? []) }
+        observeChanges(of: { [store] in store.chromiumFolders }) { _ in ExtensionStore.shared.pushManagedExtensions() }
     }
 
     /// Chromium's secure DNS setting (Settings > Privacy, chrome://settings/security), left on
@@ -1373,6 +1375,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
             store.activeWindowID = normal.windowID
         }
         return main
+    }
+
+    /// Settings ▸ Containers ▸ Clear Data… (#1535): Chrome's Delete browsing data in a new tab in that container, in a
+    /// normal window, as Clear Browsing Data opens it for the space's profile. The tab's row shows the container's colour.
+    func openContainerClearData(_ id: UUID) {
+        let normal = useNormalWindow()
+        _ = store.createTab(url: TabContainerRule.clearDataPage, select: true, container: id)
+        normal.showWindow(nil)
     }
 
     /// The normal window a page sent to `spaceID` opens in (SpaceWindow): one already showing
@@ -2161,7 +2171,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
 
     private func runExtensionCommand(_ event: NSEvent) -> Bool {
         let held = event.modifierFlags.intersection([.command, .option, .control])
-        guard !held.isEmpty, !event.isARepeat, let main, event.window === main.window || event.window?.parent === main.window else { return false }
+        // In the browser window, or in an extension's popup over it: its shortcut there closes it (#1654).
+        guard !held.isEmpty, !event.isARepeat, let main,
+              event.window === main.window || event.window?.parent === main.window || ExtensionPopupWindow.isPopup(event.window) else { return false }
         if extensionCommandPress == event.timestamp { return true }
         // chrome://extensions/shortcuts records a key by its press: Chrome holds its shortcuts back there.
         if main.selectedTab?.tab?.url.hasPrefix("chrome://extensions") == true { return false }
@@ -2472,8 +2484,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
                 if let group = store.newGroup(inSpace: store.focusedSpace.id) { main.sidebarUI.renamingID = group } else { NSSound.beep() }
                 break
             }
-            let f = store.createFolder(named: "New Folder", in: store.focusedSpace.pinnedContainerID, index: 0)
-            main.sidebarUI.renamingID = f.id
+            // Arc's New Folder: an empty folder at the end of Pinned, its name ready to type (#1649).
+            if let f = store.newFolder(inSpace: store.focusedSpace.id) { main.sidebarUI.renamingID = f.id }
         case "newSpace": main.beginSpaceCreation()
         case "newProfile": if !main.isIncognito, let w = main.window { main.showNewProfileDialog(over: w) }
         case "share": main.shareSelectedPage()
@@ -2515,7 +2527,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
             // Arc: "Copy the current tab's URL without trackers"; with tabs picked in the sidebar,
             // every picked tab's, one per line ("Copied item links", #322).
             let ids = CleanURL.tabsToCopy(picked: main.sidebarUI.multiSelection,
-                                          listed: store.listedTabIDs(in: main.focusedSpaceID), open: current)
+                                          listed: store.listedTabIDs(in: main.focusedSpaceID, window: main.windowID), open: current)
             let urls = ids.compactMap { store.item($0)?.tab?.url }
             if urls.count > 1 {
                 copy(CleanURL.links(urls))
@@ -2541,8 +2553,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
         case "collapsePinned": if !main.isStandalone { store.togglePinnedCollapsed(main.focusedSpaceID) }
         case "revealTab": main.revealCurrentTab()
         case "resetSpaceTabs": main.resetAllPinnedTabs()
-        case "collapseAllFolders": store.setAllFoldersExpanded(false, inSpace: main.focusedSpaceID)
-        case "expandAllFolders": store.setAllFoldersExpanded(true, inSpace: main.focusedSpaceID)
+        case "collapseAllFolders": store.setAllFoldersExpanded(false, inSpace: main.focusedSpaceID, window: main.windowID)
+        case "expandAllFolders": store.setAllFoldersExpanded(true, inSpace: main.focusedSpaceID, window: main.windowID)
         case "openExtensions":
             // From the keyboard with ⌘ held: Arc's picker (#709). The command bar's Return and a click carry no ⌘.
             let held = NSApp.currentEvent.map { $0.type == .keyDown && $0.modifierFlags.contains(.command) } ?? false
@@ -2830,6 +2842,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
                     window.showWindow(nil)
                 },
                 installCrx: { [weak self] url in self?.installCrx(url) },
+                clearContainerData: { [weak self] id in
+                    guard let self else { return }
+                    self.openContainerClearData(id)
+                    self.settingsWindow?.close()
+                },
                 exportDiagnostics: { [weak self] in self?.exportDiagnostics() },
                 newProfile: { [weak self] in
                     guard let self, let w = self.settingsWindow else { return }

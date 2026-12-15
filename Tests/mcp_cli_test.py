@@ -27,6 +27,12 @@ with tempfile.TemporaryDirectory(prefix="cra-mcp-cli-", dir="/tmp") as folder:
             return {"protocolVersion": request["params"]["protocolVersion"], "capabilities": {"tools": {}}, "serverInfo": {"name": "cra", "version": "1"}}
         if method == "tools/list":
             return {"tools": [{"name": "tabs_list", "description": "List the user's tabs. More."}]}
+        if method == "_cra/sessions":
+            return {"content": [{"type": "text", "text": json.dumps({"sessions": [{"session": "research", "state": "kept", "connections": 0}]})}], "isError": False}
+        if method == "_cra/close":
+            return {"content": [{"type": "text", "text": json.dumps({"closed": request["params"]["session"]})}], "isError": False}
+        if method == "_cra/keepalive":
+            return {"content": [{"type": "text", "text": json.dumps({"session": request["params"]["session"], "state": "kept", "graceSeconds": int(request["params"]["seconds"])})}], "isError": False}
         name, arguments = request["params"]["name"], request["params"]["arguments"]
         if name == "page_screenshot":
             return {"content": [{"type": "image", "mimeType": "image/png", "data": base64.b64encode(PNG).decode()},
@@ -153,6 +159,22 @@ with tempfile.TemporaryDirectory(prefix="cra-mcp-cli-", dir="/tmp") as folder:
     tools_json = cli("--json", "tools")
     assert json.loads(tools_json.stdout)["result"] == [{"name": "tabs_list", "description": "List the user's tabs. More."}], tools_json.stdout
 
+    kept = cli("--keep", "120", "tools")
+    assert kept.returncode == 0 and seen[-1][0]["params"]["_meta"].get("craSessionKeep") == 120, seen[-1]
+    env_kept = subprocess.run([binary, "--cli-at", path, "tools"], capture_output=True, timeout=15, text=True,
+                              env=dict(os.environ, CRA_SESSION_KEEP="300"))
+    assert env_kept.returncode == 0 and seen[-1][0]["params"]["_meta"].get("craSessionKeep") == 300, seen[-1]
+
+    listed = cli("--json", "sessions")
+    assert listed.returncode == 0 and json.loads(listed.stdout)["result"]["sessions"][0]["session"] == "research", listed.stdout
+    assert seen[-1][-1]["method"] == "_cra/sessions", seen[-1]
+    kept_ctrl = cli("--json", "keepalive", "research", "120")
+    assert kept_ctrl.returncode == 0 and json.loads(kept_ctrl.stdout)["result"]["graceSeconds"] == 120, kept_ctrl.stdout
+    assert seen[-1][-1]["method"] == "_cra/keepalive", seen[-1]
+    closed = cli("--json", "close", "research")
+    assert closed.returncode == 0 and json.loads(closed.stdout)["result"]["closed"] == "research", closed.stdout
+    assert seen[-1][-1]["method"] == "_cra/close", seen[-1]
+
     # Mistakes, help, the skill and install never connect.
     sessions = len(seen)
     wrong = cli("page_read")
@@ -164,12 +186,18 @@ with tempfile.TemporaryDirectory(prefix="cra-mcp-cli-", dir="/tmp") as folder:
     assert cli("--session", "../x", "tools").returncode == 2
     assert cli("page_read", "tabId=A", "tabId=B").stderr == "tabId is given twice.\n"
     assert cli("--timeout", "0", "tools").returncode == 2
+    assert cli("--keep", "-1", "tools").returncode == 2
     version = cli("--version")
     assert version.returncode == 0 and version.stdout.startswith("cra "), version
     assert cli("help", "page_read").stdout.startswith("cra page_read")
     assert "Usage: cra" in cli().stdout
     skill = cli("skill")
     assert skill.returncode == 0 and skill.stdout.startswith("---\nname: cra\n") and "cra tab_open url=" in skill.stdout, skill.stdout[:200]
+    schema_out = cli("schema", "page_click")
+    assert schema_out.returncode == 0 and json.loads(schema_out.stdout)["name"] == "page_click", schema_out
+    schema_json = cli("--json", "schema", "page_click")
+    assert schema_json.returncode == 0 and json.loads(schema_json.stdout)["result"]["inputSchema"]["type"] == "object", schema_json
+    assert cli("schema", "no_such_tool").returncode == 2
     home = pathlib.Path(folder) / "home"
     (home / ".claude").mkdir(parents=True)
     env = dict(os.environ, CRA_AGENT_CONFIG_HOME=str(home), PATH="/usr/bin:/bin")

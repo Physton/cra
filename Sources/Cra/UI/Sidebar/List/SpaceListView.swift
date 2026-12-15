@@ -38,7 +38,7 @@ final class SpaceListView: NSView, NSDraggingSource {
         case placeholder(active: Bool)
         case divider(hasToday: Bool, tidy: DividerTidy)
         case groupHeader(GroupHeaderRowModel)
-        case newTab(active: Bool)
+        case newTab(active: Bool, glassOpacity: CGFloat?)
     }
 
     /// What view a row gets, known without its model (#618).
@@ -112,6 +112,28 @@ final class SpaceListView: NSView, NSDraggingSource {
     /// Rows before the divider (pinned and its placeholder).
     private var pinnedCount = 0
     private var views: [RowKey: SidebarRowView] = [:]
+    // Selection changes can update either row first. Keep one detached material for the next row.
+    private var spareSelectionGlass: SidebarControlGlass?
+
+    func takeSelectionGlass() -> SidebarControlGlass {
+        defer { spareSelectionGlass = nil }
+        return spareSelectionGlass ?? SidebarControlGlass()
+    }
+
+    func returnSelectionGlass(_ glass: SidebarControlGlass) {
+        glass.background?.removeFromSuperview()
+        if preparesControlGlass, SidebarControlGlass.opacity(in: store.settings) != nil {
+            spareSelectionGlass = glass
+        }
+    }
+
+    var preparesControlGlass = false {
+        didSet {
+            guard preparesControlGlass != oldValue else { return }
+            if !preparesControlGlass { spareSelectionGlass = nil }
+            if let lastActive { views[lastActive]?.refreshBackground() }
+        }
+    }
     private var colors = SidebarColors()
     private var pinnedFrame = CGRect.zero
     private var todayFrame = CGRect.zero
@@ -533,13 +555,14 @@ final class SpaceListView: NSView, NSDraggingSource {
     private var model: @MainActor (Row) -> Content? = { _ in nil }
 
     /// A row's model: its own, or built now from the store (#618).
-    private func content(of row: Row) -> Content { row.eager ?? model(row) ?? .newTab(active: false) }
+    private func content(of row: Row) -> Content { row.eager ?? model(row) ?? .newTab(active: false, glassOpacity: nil) }
 
     /// A tab's title as its row shows it. Arc's tidy titles: a known site's page shows a shorter title unless the tab
     /// has a name.
-    private static func shownTitle(_ item: SidebarItem) -> String {
-        guard item.title == nil, let tab = item.tab else { return item.displayTitle }
-        return TidyTitleRules.arc.tidy(item.displayTitle, url: tab.url)
+    /// `showsPage`: a renamed pinned tab away from its pinned page shows the page's title (RenamedTabTitle, #1560).
+    private static func shownTitle(_ item: SidebarItem, showsPage: Bool = false) -> String {
+        guard let tab = item.tab, item.title == nil || showsPage else { return item.displayTitle }
+        return TidyTitleRules.arc.tidy(item.pageTitle, url: tab.url)
     }
 
     private func build() -> Built? {
@@ -606,7 +629,7 @@ final class SpaceListView: NSView, NSDraggingSource {
         // What a closed folder or group lists under itself: its peeked tabs, and with Settings ▸ General ▸ "Show loaded tabs
         // in closed folders" every tab inside it whose page is loaded as well, in sidebar order (FolderPeek.shown, #1031).
         func peekedOrLoaded(in folder: UUID) -> [SidebarItem] {
-            let peeked = store.peekedTabs(in: folder)
+            let peeked = store.peekedTabs(in: folder, window: ui.windowID)
             let shown = FolderPeek.shown(peeked: peeked.map(\.id), showsLoaded: showLoaded, isLoaded: awake.contains) {
                 store.tabs(under: folder).map(\.id)
             }
@@ -633,7 +656,7 @@ final class SpaceListView: NSView, NSDraggingSource {
             if item.isTabGroup {
                 // Arc lists a group's tabs under its header without an indent and always open. On Open folders on cards
                 // they sit one level in, on the group's card, and the group opens and closes as a folder does (#1093).
-                let expanded = store.isExpanded(item.id)
+                let expanded = store.isExpanded(item.id, window: ui.windowID)
                 let peeked = expanded ? [] : peekedOrLoaded(in: item.id)
                 let tones = palette.folderColors(nil)
                 row.color = GroupColor.drawn(item.id, cards: cards, item: store.item)
@@ -650,7 +673,7 @@ final class SpaceListView: NSView, NSDraggingSource {
                     add(c, depth: inner, pinned: pinned, parent: item.id, index: index)
                 }
             } else if item.isFolder {
-                let expanded = store.isExpanded(item.id)
+                let expanded = store.isExpanded(item.id, window: ui.windowID)
                 let peeked = expanded ? [] : peekedOrLoaded(in: item.id)
                 row.kind = .folder
                 row.pinned = pinned
@@ -681,6 +704,9 @@ final class SpaceListView: NSView, NSDraggingSource {
                 out.append(row)
             }
         }
+
+        let glassOpacity = SidebarControlGlass.opacity(in: store.settings)
+        if glassOpacity == nil { spareSelectionGlass = nil }
 
         // The models, built only for the rows that get a view (#618): the same models the build made for every row.
         let model: @MainActor (Row) -> Content? = { [weak self] row in
@@ -729,7 +755,8 @@ final class SpaceListView: NSView, NSDraggingSource {
                 // Tidy Tab Titles' rename: "Double-click to rename" under the new name for a few seconds.
                 let tidyRename = tidyEffects[item.id]
                 let subtitle = tidyRename != nil ? TidyTitlesService.subtitle : tab.sidebarSubtitle(developerMode: developerMode)
-                let title = Self.shownTitle(item)
+                let title = Self.shownTitle(item, showsPage: RenamedTabTitle.showsPage(
+                    enabled: store.settings.renamedPinnedTabsShowPage, renamed: item.title != nil, pinned: pinned, navigatedAway: navigatedAway))
                 let liveIcon = tab.liveItemURL != nil && tab.customIconKey == nil
                     ? row.parent.flatMap { store.liveFolder(containing: $0) }?.liveFolder.flatMap { LiveFolderPluginStore.shared.entry(for: $0)?.icon }
                     : HomePage.rowShowsMark(opens: store.settings.newTabOpens, emptyTab: item.isEmptyTab, customIcon: tab.customIconKey != nil) ? HomeRowMark.image : nil
@@ -739,6 +766,7 @@ final class SpaceListView: NSView, NSDraggingSource {
                     icon: img, flipIcon: flip, liveIcon: liveIcon,
                     editing: renaming == item.id, selected: selected,
                     highlighted: picks.isEmpty ? selected && !placeholder : picks.contains(item.id),
+                    glassOpacity: selected ? glassOpacity : nil,
                     capturing: capturing.contains(item.id), shared: shared.contains(item.id),
                     canShareInstead: shareInstead.contains(item.id), agent: agents.contains(item.id),
                     agentMark: agents.contains(item.id) ? agentMark : .none, audible: audible.contains(item.id), muted: tab.muted, unread: item.isUnread,
@@ -748,7 +776,8 @@ final class SpaceListView: NSView, NSDraggingSource {
                     peekIcon: peekBadges[item.id].flatMap { icon($0.iconKey).0 },
                     tidyRename: tidyRename,
                     fade: UnloadedTabFade.opacity(fadePinned: fadeUnloaded, fadeToday: fadeUnloadedToday, pinned: pinned,
-                                                  awake: awake.contains(item.id), selected: selected)))
+                                                  awake: awake.contains(item.id), selected: selected),
+                    containerColor: store.container(ofItem: item.id)?.color.hex))
             case .split:
                 let children = store.children(of: item.id).filter(\.isTab)
                 let cells = children.map { c -> SplitRowModel.Cell in
@@ -761,7 +790,7 @@ final class SpaceListView: NSView, NSDraggingSource {
                     id: item.id, depth: row.depth, today: !row.pinned,
                     // Arc offers "2 Tabs" to a split with no name yet.
                     title: item.title, renameText: item.title ?? "\(cells.count) Tabs", editing: renaming == item.id,
-                    selected: selected, highlighted: selected && !placeholder,
+                    selected: selected, highlighted: selected && !placeholder, glassOpacity: selected ? glassOpacity : nil,
                     focusRing: focusID.map { f in children.contains { $0.id == f } } ?? false,
                     cells: cells,
                     icon: item.split.flatMap { SpaceMenuIcon.image(emoji: $0.emoji ?? "", symbol: $0.symbol) }))
@@ -800,11 +829,12 @@ final class SpaceListView: NSView, NSDraggingSource {
         if scope == .all {
             out.append(Row(key: .divider, content: .divider(hasToday: !todayKids.isEmpty && !blank, tidy: tidy)))
         }
+        let newTab = Content.newTab(active: placeholder, glassOpacity: placeholder ? glassOpacity : nil)
         // Where Today's first tab goes, and Pinned's at the top: an empty section opens Dia's gap there.
         var starts = [space.pinnedContainerID: 0]
         if scope != .pinned {
             let atTop = store.settings.newTabButtonAtTop
-            if atTop && showsNewTab { out.append(Row(key: .newTab, content: .newTab(active: placeholder))) }
+            if atTop && showsNewTab { out.append(Row(key: .newTab, content: newTab)) }
             // Instant Links' "Searching the web for you…" (#407): transient, at the top of Today.
             for r in InstantLinksService.shared.pending(in: spaceID) {
                 out.append(Row(key: .instantLinks(r.id), content: .instantLinks(InstantLinksRowModel(id: r.id, failed: r.failed, current: r.current))))
@@ -813,7 +843,7 @@ final class SpaceListView: NSView, NSDraggingSource {
             for (index, item) in SidebarChildOrder.listed(todayKids, lookup: store.item) {
                 add(item, depth: 0, pinned: false, parent: space.todayContainerID, index: index)
             }
-            if !atTop && showsNewTab { out.append(Row(key: .newTab, content: .newTab(active: placeholder))) }
+            if !atTop && showsNewTab { out.append(Row(key: .newTab, content: newTab)) }
         }
         return Built(rows: out, pinnedCount: pinnedCount, palette: palette,
                      highlightPinned: section == .pinned && !pinnedItems.isEmpty, highlightToday: section == .today,
@@ -834,7 +864,7 @@ final class SpaceListView: NSView, NSDraggingSource {
             place = SidebarDragGap.place(insertAt: index, children: store.item(parent)?.children ?? [], parent: parent, rows: list,
                                          start: starts[parent])
         case .into(let id)? where store.item(id)?.isFolder == true:
-            place = SidebarDragGap.place(into: id, open: store.isExpanded(id), rows: list)
+            place = SidebarDragGap.place(into: id, open: store.isExpanded(id, window: ui.windowID), rows: list)
         default:
             break
         }
@@ -1027,7 +1057,7 @@ final class SpaceListView: NSView, NSDraggingSource {
         case .placeholder(let active): (v as? PinPlaceholderRowView)?.apply(active: active)
         case .divider(let hasToday, let tidy): (v as? DividerRowView)?.apply(hasToday: hasToday, tidy: tidy)
         case .groupHeader(let m): (v as? GroupHeaderRowView)?.apply(m)
-        case .newTab(let active): (v as? NewTabRowView)?.apply(active: active)
+        case .newTab(let active, let opacity): (v as? NewTabRowView)?.apply(active: active, glassOpacity: opacity)
         }
     }
 
@@ -2299,11 +2329,11 @@ final class SpaceListView: NSView, NSDraggingSource {
     /// The row standing for what is open: the ⌘T bar's New Tab row, else the selected tab's
     /// row or its split's. A tab in a closed folder has none (Arc leaves the list alone then).
     private func activeRowKey() -> RowKey? {
-        for row in rows {
-            if case .newTab(active: true)? = row.eager { return row.key }
-            if row.selected, row.kind == .tab || row.kind == .split { return row.key }
-        }
-        return nil
+        if ui.newTabPlaceholderActive, rows.contains(where: { row in
+            if case .newTab(true, _)? = row.eager { return true }
+            return false
+        }) { return .newTab }
+        return rows.first { $0.selected && ($0.kind == .tab || $0.kind == .split) }?.key
     }
 
     /// A tab made behind the page (a ⌘-click, a middle click, ⌘Return in the command bar): the shown list brings its row,
@@ -2405,12 +2435,19 @@ final class SpaceListView: NSView, NSDraggingSource {
     /// waits for the pointer to rest. A background copy never shows that tip: the controller checks the real pointer.
     func debugAsksTip(for row: SidebarRowView) -> Bool { tipTarget === row }
 
+    /// Recrossing the same row after a cancelled swipe must begin a fresh preview hover.
+    func clearFolderPreviewHover() {
+        guard hovered?.previewFolderID != nil else { return }
+        hovered?.isHovered = false
+        hovered = nil
+    }
+
     private func hoverAt(_ windowPoint: NSPoint?) {
         var target: SidebarRowView?
         var local = NSPoint.zero
         // A swipe slides the strip under the pointer: no hover until it settles. Nor under a list hung over the
         // tabs (Library's downloads): its rows, not the tabs under them, are what the pointer is on (#770).
-        if let wp = windowPoint, ui.spaceSwipe == 0, ui.libraryPage == nil,
+        if let wp = windowPoint, ui.spaceSwipe == 0, !ui.spaceSwipeTracking, ui.libraryReveal == nil, ui.libraryPage == nil,
            let window, isUncovered(atScreenPoint: window.convertPoint(toScreen: wp)) {
             let p = document.convert(wp, from: nil)
             if document.shownRect.contains(p), let row = rows.first(where: { placed($0).contains(p) }), let v = views[row.key] {
@@ -2574,12 +2611,15 @@ final class SpaceListView: NSView, NSDraggingSource {
 
     /// Arc's − on a closed folder, "Close This Folder" (#1493): the tabs it keeps in sight under it, the rows the list
     /// draws there (FolderPeek.shown: its peeked tabs, and its loaded ones with "Show loaded tabs in closed folders" on),
-    /// close as closeTabs closes them, so a pinned one goes back inside, still pinned, and the folder stays closed.
+    /// and every other loaded tab inside it (FolderPeek.closedByMinus, as Arc's) close as closeTabs closes them, so a
+    /// pinned one goes back inside, still pinned, the folder stays closed, and one press leaves none of its tabs in sight.
     func closeTabsInSight(of folder: UUID) {
-        let shown = FolderPeek.shown(peeked: store.peekedTabs(in: folder).map(\.id), showsLoaded: store.settings.showLoadedTabsInClosedFolders,
-                                     isLoaded: ui.awakeTabIDs.contains) { store.tabs(under: folder).map(\.id) }
-        CraLog.note("close this folder: \(shown.count) tab\(shown.count == 1 ? "" : "s")")
-        closeTabs(shown)
+        let inside = store.tabs(under: folder).map(\.id)
+        let shown = FolderPeek.shown(peeked: store.peekedTabs(in: folder, window: ui.windowID).map(\.id), showsLoaded: store.settings.showLoadedTabsInClosedFolders,
+                                     isLoaded: ui.awakeTabIDs.contains) { inside }
+        let closing = FolderPeek.closedByMinus(inSight: shown, isLoaded: ui.awakeTabIDs.contains, tabsInside: inside)
+        CraLog.note("close this folder: \(closing.count) tab\(closing.count == 1 ? "" : "s")")
+        closeTabs(closing)
     }
 
     func listMenu() -> NSMenu? { SidebarMenus.spaceList(self) }
@@ -2670,7 +2710,7 @@ final class SpaceListView: NSView, NSDraggingSource {
         let size = row.bounds.size
         let label = Self.countLabel(picks.count)
         guard let stack = SidebarDragGap.stack(row: size, count: picks.count, label: label.size().width) else { return nil }
-        let words = SidebarDragGap.stackTitle(picks.compactMap { store.item($0) }.map(Self.shownTitle))
+        let words = SidebarDragGap.stackTitle(picks.compactMap { store.item($0) }.map { Self.shownTitle($0) })
         CATransaction.begin()
         CATransaction.setDisableActions(true)
         let own = words.flatMap(row.swapTitle)
@@ -2731,7 +2771,7 @@ final class SpaceListView: NSView, NSDraggingSource {
             // From the row's key: a scenario's second kept drag finds the row lifted out of `rows`.
             let picks: [UUID] = if case .item(let id) = row.key { ui.group(for: id, in: store) } else { [] }
             // A stack's row names the picked tabs in its title's place while it is shot, then shows its own again.
-            let words = SidebarDragGap.stackTitle(picks.compactMap { store.item($0) }.map(Self.shownTitle))
+            let words = SidebarDragGap.stackTitle(picks.compactMap { store.item($0) }.map { Self.shownTitle($0) })
             let own = words.flatMap(row.swapTitle)
             let shots = widths.compactMap { w in row.floatingShot(fillWidth: w).map { (w, $0) } }
             if let own { _ = row.swapTitle(own) }
@@ -3153,7 +3193,7 @@ final class SpaceListView: NSView, NSDraggingSource {
                 overOwn = true
             } else if item.isFolder {
                 if f < 0.25 { target = before }
-                else if f >= 0.75 { target = store.isExpanded(rid) ? .insert(parent: rid, index: 0) : after }
+                else if f >= 0.75 { target = store.isExpanded(rid, window: ui.windowID) ? .insert(parent: rid, index: 0) : after }
                 else { target = .into(rid) }
             } else if middle && isTab && item.isTab && SplitDropPicks.fit(group.count, into: 1, limit: store.splitPaneLimit) {
                 // Arc combines two tabs into a split wherever the target sits (#191), in the

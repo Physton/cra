@@ -27,6 +27,8 @@ extension MainWindowController {
     /// `group`: the group whose + row opened the bar (Open folders on cards); its new tab goes at the group's end.
     func openCommandBar(_ mode: CommandBarMode, fromSidebarAddress: Bool = false, group: UUID? = nil) {
         guard let window else { return }
+        // The bar takes the popup's focus, which closes it: its row then closes it rather than opening it again (#1654).
+        if !commandBar.isOpen { popupUnderCommandBar = ExtensionPopupWindow.shownExtensionID }
         // The bar takes over from the sidebar's address field edited in place (#344).
         (shell.sidebarHost as? SidebarView)?.endAddressEditing()
         // A click on the address that closed the bar leaves it closed (Arc, GitHub #88).
@@ -200,7 +202,16 @@ extension MainWindowController {
     /// below the other app's windows rather than floating over them.
     private func commandBarWaitsForCra() {
         if NSApp.isActive { commandPanel.makeKeyAndOrderFront(nil); return }
-        commandPanel.level = .normal
+        commandPanel.waitsBehindOtherApps(over: window)
+    }
+
+    /// Cra stopped being the active app with the bar open: it waits under the app now in front (#551), whatever became
+    /// of its keys. Waiting hung on the panel losing them, and at times it didn't, or took them back as Cra left (the
+    /// 0.6 s grace after ⌘T): the bar stayed floating over the other app (Discord, nyx).
+    func commandBarCraLeft() {
+        guard commandBar.isOpen, let panel = commandPanel, panel.isVisible, panel.level != .normal else { return }
+        CraLog.note("command bar: Cra left with the bar open; it waits for Cra")
+        panel.waitsBehindOtherApps(over: window)
     }
 
     /// Cra is in front again: the bar that waited takes the keys back. A click that brought Cra back
@@ -322,7 +333,7 @@ extension MainWindowController {
             if let ext = ExtensionCommand.extensionID(commandID: id) {
                 store.recordCommandUse(id)
                 CraLog.note("command bar: extension \(ext) runs its action")
-                runExtensionAction(ext)
+                runExtensionAction(ext, shownBefore: popupUnderCommandBar)
             } else {
                 app.perform(id)
             }
@@ -332,8 +343,8 @@ extension MainWindowController {
             if let t = selectedTabID { store.moveTabAndFollow(t, toSpace: id, window: windowID) }
         case .revealFolder(let id):
             guard store.spaceID(ofItem: id) == focusedSpaceID else { return }
-            store.revealInSidebar(id)
-            store.setExpanded(id, true)
+            store.revealInSidebar(id, window: windowID)
+            store.setExpanded(id, true, window: windowID)
             if sidebarUI.libraryPage != nil { closeLibrary() }
             if !sidebarVisible { toggleSidebar() }
             sidebarUI.keyboardFocusID = id

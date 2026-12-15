@@ -328,6 +328,25 @@ extension AppDelegate {
         if let label = dict["rowCloses"] { CraLog.note(main.rowClosesReadout(label)); return true }
         // rowAgentMark=<label>&row=<text in its address>: the ring or tint on an agent tab's row (Mark in the sidebar).
         if let label = dict["rowAgentMark"], let part = dict["row"] { CraLog.note(main.rowAgentMarkReadout(label, row: part)); return true }
+        // containers=<label>: the tab containers there are, whether the list is the person's own (saved in sidebar.json)
+        // and how many have a Chromium folder Cra keeps settings in (#1535; on from the start, Victor 14 Dec 2026).
+        if let label = dict["containers"] {
+            let folders = store.chromiumFolders.filter { $0.hasPrefix("Container ") }.count
+            CraLog.note("containers \(label): \(store.tabContainers.map(\.name).joined(separator: ",")) saved=\(store.document.tabContainers == nil ? 0 : 1) folders=\(folders)")
+            return true
+        }
+        // clearContainerData=<container name>: Settings ▸ Containers ▸ Clear Data… for it (#1535).
+        if let name = dict["clearContainerData"] {
+            guard let c = store.tabContainers.first(where: { $0.name == name }) else { CraLog.note("clear container data: no \(name)"); return true }
+            openContainerClearData(c.id)
+            CraLog.note("clear container data: \(name)")
+            return true
+        }
+        // rowContainer=<label>&row=<text in its address>[&move=<container name>|none]: its tab container (#1535).
+        if let label = dict["rowContainer"], let part = dict["row"] {
+            CraLog.note(main.rowContainerReadout(label, row: part, move: dict["move"]))
+            return true
+        }
         if let label = dict["rowControls"], let part = dict["row"] {
             main.rowControlsReadout(label, row: part, hover: dict["hover"] == "1") { CraLog.note($0) }
             return true
@@ -618,6 +637,16 @@ extension AppDelegate {
         if let v = dict["editAddressInPlace"] { store.settings.editAddressInPlace = v == "on"; return true }
         // pageMarginSetting=<points>: Settings ▸ Pages ▸ Margin moved to that value, as the slider does (Ideas #366).
         if let v = dict["pageMarginSetting"].flatMap(Double.init) { store.settings.pageMargin = v; return true }
+        if let v = dict["liquidGlassSidebarControls"] { store.settings.liquidGlassSidebarControls = v == "on"; return true }
+        if let v = dict["sidebarGlassActiveOnly"] { store.settings.sidebarGlassActiveOnly = v == "on"; return true }
+        if let value = dict["sidebarGlassOpacity"].flatMap(Double.init) {
+            store.settings.sidebarGlassOpacity = AppSettings.clampedSidebarGlassOpacity(value)
+            return true
+        }
+        if let label = dict["sidebarControlMaterials"] {
+            main.readSidebarControlMaterials(label, row: dict["row"], countTiles: dict["tiles"] != nil, onscreen: dict["onscreen"] != nil)
+            return true
+        }
         // edgeToEdgeSetting=on|off: Settings ▸ General ▸ Pages ▸ Edge to edge (#1521's slimmest split gap).
         if let v = dict["edgeToEdgeSetting"] { store.settings.edgeToEdgeContent = v == "on"; return true }
         // translucentSidebar=on|off: Settings ▸ Tabs ▸ "Translucent sidebar" switched (Ideas #366).

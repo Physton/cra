@@ -97,7 +97,7 @@ enum MCPConnection {
         var index = 0
         while index < words.count, words[index].hasPrefix("--") {
             if words[index] == "--json" { json = true }
-            index += ["--session", "--timeout"].contains(words[index]) ? 2 : 1
+            index += ["--session", "--timeout", "--keep"].contains(words[index]) ? 2 : 1
         }
         func finish(_ printed: [MCPCommandLine.Printed], _ status: MCPCommandLine.Exit) -> Never {
             let text: String
@@ -128,6 +128,8 @@ enum MCPConnection {
         case .help: finish([.text(MCPCommandLine.help)], .ok)
         case .usage(let name): finish([.text(MCPCommandLine.usage(name))], .ok)
         case .skill: finish([.text(MCPCommandLineSetup.skill)], .ok)
+        case .schema(let name):
+            finish([.text(MCPCommandLine.schemaText(for: name, pretty: !json))], .ok)
         case .version:
             let version = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "unknown"
             finish([.text("\(MCPCommandLineSetup.command) \(version)")], .ok)
@@ -138,7 +140,7 @@ enum MCPConnection {
             let report = doctor(path: readOnlyPath?() ?? path(), environment: environment)
             let output = json ? (report.exit == .ok ? report.json() : report.errorMessage()) : report.text()
             finish([.text(output)], report.exit)
-        case .tools, .call: break
+        case .tools, .call, .sessions, .close, .keepalive: break
         }
         let socketPath = path()
         // While Cra asks the user to allow this agent, nothing ran: ask again until they answer (or the wait ends).
@@ -170,7 +172,7 @@ enum MCPConnection {
             // A Cra that stops answering (hung, or a call longer than --timeout) doesn't hold the command forever.
             var wait = timeval(tv_sec: Int(invocation.timeout), tv_usec: Int32((invocation.timeout.truncatingRemainder(dividingBy: 1)) * 1_000_000))
             setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &wait, socklen_t(MemoryLayout<timeval>.size))
-            for line in MCPCommandLine.requests(for: command, session: invocation.session) {
+            for line in MCPCommandLine.requests(for: command, session: invocation.session, keep: invocation.keep) {
                 guard write(line + Data([10]), to: fd) else { throw POSIXError(.EPIPE) }
             }
             sent = true
@@ -536,7 +538,7 @@ enum MCPConnection {
             exit(1)
         } catch {
             // Not FileHandle: its write raises when the agent gave the bridge no stderr, and that aborted the bridge.
-            _ = write(Data("Cra MCP is unavailable. Enable it in the running browser's Advanced settings. \(error)\n".utf8),
+            _ = write(Data((MCPAgentLaunch.unavailableMessage("\(error)") + "\n").utf8),
                       to: STDERR_FILENO)
             exit(1)
         }

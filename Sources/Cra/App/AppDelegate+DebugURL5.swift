@@ -19,6 +19,22 @@ extension AppDelegate {
         // pagesElsewhere=<label> (#1499): each browser window (oldest first), the pages it shows live and those it shows
         // as a blurred snapshot because another window has them: "pages elsewhere <label>: w0 live=n=one blurred=- | w1 …",
         // each page by its address's query.
+        // activeWindow=<label> (#1499): the browser window in use, the one ⌘T and menu commands go to: "active window <label>: w<n>".
+        if let label = dict["activeWindow"] {
+            CraLog.note("active window \(label): w\(mainWindows.firstIndex { $0.windowID == store.activeWindowID }.map(String.init) ?? "-")")
+            return true
+        }
+        // elsewhereCard=<label> (Discord, Abid): each browser window's "Open in another window" cards, "elsewhere card <label>:
+        // w0 cards=n=one | w1 cards=-". `&here=<n>` first presses Show Here in window n, as a click on the button does.
+        if let label = dict["elsewhereCard"] {
+            if let n = dict["here"].flatMap(Int.init), mainWindows.indices.contains(n) { mainWindows[n].showPageHere() }
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { [weak self] in
+                guard let self else { return }
+                let line = self.mainWindows.enumerated().map { i, w in "w\(i) \(w.debugElsewhereCards)" }.joined(separator: " | ")
+                CraLog.note("elsewhere card \(label): \(line)")
+            }
+            return true
+        }
         if let label = dict["pagesElsewhere"] {
             let line = mainWindows.enumerated().map { i, w in "w\(i) \(w.debugPagesElsewhere)" }.joined(separator: " | ")
             CraLog.note("pages elsewhere \(label): \(line)")
@@ -374,6 +390,23 @@ extension AppDelegate {
         // WebKit reports it for the WebKit page whose video is out (#585).
         if dict["pipBackToTab"] != nil {
             for rt in main.browsers.runtimes.values { (rt.browser as? WebKitBrowser)?.debugPressPictureInPictureBackToTab() }
+            return true
+        }
+        // nowPlayingHits=<label>: what a click on the front island's artwork, title, artist, times and bottom edge lands on,
+        // "island hits <label>: cover=NowPlayingCoverView title=card artist=card times=card edge=card moves=0" when the card
+        // takes every click its controls don't (#1657). nowPlayingClick=<spot>: a click on one of those spots through the
+        // event queue, as clickAt's.
+        if let label = dict["nowPlayingHits"] {
+            CraLog.note("island hits \(label): \((main.shell.sidebarHost as? SidebarView)?.debugIslandHits ?? "none")")
+            return true
+        }
+        if let spot = dict["nowPlayingClick"] {
+            guard let sidebar = main.shell.sidebarHost as? SidebarView, let w = sidebar.window, let p = sidebar.debugIslandSpot(spot) else {
+                CraLog.note("island click \(spot): no island")
+                return true
+            }
+            CraLog.note("island click \(spot) at \(Int(p.x)),\(Int(p.y))")
+            TestGesture.click(at: p, in: w)
             return true
         }
         // The sidebar player without the pointer: play/pause/next/previous/pip on the newest

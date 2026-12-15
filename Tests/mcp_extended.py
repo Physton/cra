@@ -783,6 +783,24 @@ try:
         check('permission navigation '+str(attempt+1)+' leaves the normal profile unblocked',js(client,normal,'Notification.permission')=='default')
     staged=[p for p in agent_staged if p.is_file()]
     check('upload copies have private permissions',bool(staged) and all(p.stat().st_mode&0o777==0o600 for p in staged))
+    snap_scoped=value(client.tool('page_snapshot',{'tabId':agent,'selector':'.drag-row'}))
+    snap_text=json.dumps(snap_scoped)
+    check('page_snapshot selector scopes to generic container',
+          'A little green card' in snap_text and 'Drop it here' in snap_text and 'Slide from left to right' not in snap_text)
+    fail('page_snapshot selector rejects invalid syntax',client.tool('page_snapshot',{'tabId':agent,'selector':'[invalid'}))
+    multi=client.tool('page_snapshot',{'tabId':agent,'selector':'.card'})
+    fail('page_snapshot selector rejects multiple matches',multi)
+    multi_text=json.dumps(multi)
+    check('page_snapshot selector error is the message, not a page stack',
+          'Selector must match exactly one element; found' in multi_text and 'at <anonymous>' not in multi_text and 'Error: ' not in multi_text, multi_text)
+    fail('page_snapshot selector rejects missing match',client.tool('page_snapshot',{'tabId':agent,'selector':'.nonexistent'}))
+    check('page_snapshot still works after selector errors',
+          'Slide from left to right' in json.dumps(value(client.tool('page_snapshot',{'tabId':agent}))))
+    js(client,agent,"setTimeout(() => { document.title = 'Workshop Done'; document.querySelector('#session').textContent = 'Finished'; }, 150)")
+    wait_done=value(client.tool('page_wait',{'tabId':agent,'title':'Workshop Done','notText':'Session checked by the test server','timeoutMs':4000}))
+    check('page_wait supports title and notText',wait_done.get('status')=='matched')
+    fail('page_wait notText times out when text remains',client.tool('page_wait',{'tabId':agent,'notText':'Finished','timeoutMs':300}))
+    fail('page_wait title times out when title mismatches',client.tool('page_wait',{'tabId':agent,'title':'Never Matches','timeoutMs':300}))
     baseline=live_count()-1
     value(client.tool('tab_close',{'tabId':agent}))
     eventually(lambda:live_count()==baseline)
@@ -820,6 +838,24 @@ try:
         eventually(lambda: doc_pip_count() == 0)
         eventually(lambda:live_count()==browser_count)
         check('navigating the opener closes Document PiP',js(client,normal,'!window.testPiP'))
+    blocker_client = Client()
+    local_url = url.replace('127.0.0.1', 'localhost')
+    value(blocker_client.tool('page_navigate', {'tabId': normal, 'url': f'{local_url}/agent'}))
+    ready(blocker_client, normal)
+    blocker_client.tool('page_click', {'tabId': normal, 'selector': '#permission'})
+    origin_label = local_url.removeprefix('http://')
+    eventually(lambda: next((t.get('blocker') for t in tabs(blocker_client) if t['id'] == normal), None)
+               == {'kind': 'permission', 'state': 'waiting', 'origin': origin_label, 'detail': 'notifications'})
+    check('normal tab permission prompt surfaces waiting blocker', True)
+    check('normal tab permission prompt stays pending while waiting',
+          js(blocker_client, normal, 'document.querySelector("#permission-result").textContent') == 'Not requested'
+          and js(blocker_client, normal, 'window.permissionRequests') is None)
+    value(blocker_client.tool('page_navigate', {'tabId': normal, 'url': f'{url}/agent'}))
+    ready(blocker_client, normal)
+    eventually(lambda: 'blocker' not in next(t for t in tabs(blocker_client) if t['id'] == normal))
+    check('main-frame navigation withdraws permission blocker without replay',
+          js(blocker_client, normal, 'window.permissionRequests') is None)
+    blocker_client.close()
     if options.with_pip: pip_checks(baseline)
     # Immediate close races asynchronous CEF creation; no orphan agent pages may remain.
     for _ in range(8):
@@ -860,6 +896,24 @@ try:
     client.close()
     eventually(lambda:live_count()==baseline)
     check('disconnect cleans up connection-owned agents',True)
+    reconnect_a = Client()
+    value(reconnect_a.tool('page_navigate', {'tabId': normal, 'url': f'{local_url}/agent?reconnect'}))
+    ready(reconnect_a, normal)
+    reconnect_a.tool('page_click', {'tabId': normal, 'selector': '#permission'})
+    eventually(lambda: next((t.get('blocker') for t in tabs(reconnect_a) if t['id'] == normal), None)
+               == {'kind': 'permission', 'state': 'waiting', 'origin': origin_label, 'detail': 'notifications'})
+    reconnect_a.close()
+    time.sleep(0.5)
+    reconnect_b = Client()
+    check('normal tab permission blocker survives last MCP client disconnect',
+          next((t.get('blocker') for t in tabs(reconnect_b) if t['id'] == normal), None)
+          == {'kind': 'permission', 'state': 'waiting', 'origin': origin_label, 'detail': 'notifications'})
+    value(reconnect_b.tool('page_navigate', {'tabId': normal, 'url': f'{url}/agent'}))
+    ready(reconnect_b, normal)
+    eventually(lambda: 'blocker' not in next(t for t in tabs(reconnect_b) if t['id'] == normal))
+    check('reconnected client sees main-frame navigation withdraw permission blocker without replay',
+          js(reconnect_b, normal, 'window.permissionRequests') is None)
+    reconnect_b.close()
     timeout_client=Client()
     waiting=value(timeout_client.tool('tab_open',{'url':f'{url}/agent','windowless':True}))['tabId'];ready(timeout_client,waiting)
     stalled=value(timeout_client.tool('page_download',{'tabId':waiting,'url':f'{url}/download/no-headers'}))

@@ -41,7 +41,8 @@ extension MainWindowController {
         let saving = store.settings.powerSaving.isActive(onBattery: PowerSource.shared.onBattery,
                                                          batteryLevel: PowerSource.shared.batteryLevel)
         let kind = WindowShadow.kind(seeThrough: !w.isOpaque, powerSaving: saving,
-                                     fullScreen: w.styleMask.contains(.fullScreen) || fullScreenTransitioning, liveResize: w.inLiveResize)
+                                     fullScreen: w.styleMask.contains(.fullScreen) || fullScreenTransitioning, liveResize: w.inLiveResize,
+                                     macOSMajor: DrawnWindowShadow.macOSMajor)
         // A closed window's children are gone (teardown); a late call doesn't hang a shadow on it again.
         if isTornDown { drawnShadow?.hide(); return }
         // The new shadow goes on before the old one comes off, so no frame shows the window without one.
@@ -147,6 +148,7 @@ extension MainWindowController {
             c.elsewhereSnapshot = c.showsElsewhere || c.videoAway != nil ? app.runtime(for: c.tabID)?.snapshot : nil
         }
         syncVideoSpaceStandIns()
+        syncElsewhereStandIns()
         sidebarUI.splitPaneIDs = panes.count > 1 ? panes : []
         // Arc keeps the find bar with the tab it was opened on: it goes when you switch away (before
         // browsers.show, so the old page stops finding) and comes back when you return.
@@ -158,7 +160,9 @@ extension MainWindowController {
             // Arc: a tab switch puts a playing video in Picture in Picture, a space switch doesn't (#703).
             let autoPiP = AutoPictureInPictureMoment.opensOnLeaving(from: pagesShownForSpace, to: focusedSpaceID,
                                                                     alsoOnSpaceSwitch: store.settings.autoPictureInPictureOnSpaceSwitch)
-            browsers.show(live, focused: liveFocus, focus: focusPageOnSelectionChange && !commandBar.isOpen,
+            // A window not in use that gets its page back leaves the keys where they are (#1499).
+            browsers.show(live, focused: liveFocus,
+                          focus: PageElsewhere.focusesPage(requested: focusPageOnSelectionChange && !commandBar.isOpen, windowInUse: isActiveWindow),
                           autoPictureInPicture: autoPiP)
         } else if pagesShownForSpace != focusedSpaceID {
             browsers.spaceChanged(to: focusedSpaceID)
@@ -427,7 +431,7 @@ extension MainWindowController {
         func rows(in v: NSView) -> [TabRowView] {
             (v as? TabRowView).map { [$0] } ?? v.subviews.flatMap { rows(in: $0) }
         }
-        let listed = store.listedTabIDs(in: focusedSpaceID)
+        let listed = store.listedTabIDs(in: focusedSpaceID, window: windowID)
         guard listed.count >= count, let first = listed.first,
               let row = window?.contentView.flatMap(rows(in:))?.first(where: { $0.model?.id == first })
         else { CraLog.note("picked menu \(label): no row"); return }
@@ -482,7 +486,7 @@ extension MainWindowController {
             let splits = found.compactMap { $0 as? SplitRowView }.sorted { $0.convert($0.bounds, to: nil).maxY > $1.convert($1.bounds, to: nil).maxY }
             row = splits.indices.contains(n - 1) ? splits[n - 1] : nil
         } else {
-            let listed = store.listedTabIDs(in: focusedSpaceID)
+            let listed = store.listedTabIDs(in: focusedSpaceID, window: windowID)
             row = listed.indices.contains(n - 1) ? found.first { ($0 as? TabRowView)?.model?.id == listed[n - 1] } : nil
         }
         guard let row else { CraLog.note("\(kind) \(label): no row \(n)"); return }
@@ -668,7 +672,7 @@ extension MainWindowController {
     /// picks nothing), then presses ⇧⌘C as a key event, so the menu's key equivalent runs as
     /// typed, and logs what reached the clipboard (#322). The clipboard gets its old contents back.
     func testPickedCopy(clicks: String, label: String) {
-        let listed = store.listedTabIDs(in: focusedSpaceID)
+        let listed = store.listedTabIDs(in: focusedSpaceID, window: windowID)
         sidebarUI.clearPicks()
         for click in clicks.split(separator: ",") {
             guard let n = Int(click.dropFirst()), listed.indices.contains(n - 1) else { CraLog.note("picked copy \(label): no row \(click)"); return }
@@ -703,6 +707,33 @@ extension MainWindowController {
         let live = browsers.visibleTabIDs.map(name).joined(separator: ",")
         let blurred = shell.paneCards.filter(\.showsElsewhere).map { name($0.tabID) }.joined(separator: ",")
         return "live=\(live.isEmpty ? "-" : live) blurred=\(blurred.isEmpty ? "-" : blurred)"
+    }
+
+    /// Each card blurred because another window has its page says so, with Show Here; a full-screen video's card wins.
+    private func syncElsewhereStandIns() {
+        for c in shell.paneCards {
+            let wants = c.showsElsewhere && c.videoAway == nil
+            if wants, c.elsewhereCard == nil {
+                c.elsewhereCard = NSHostingView(rootView: ElsewhereStandIn(showHere: { [weak self] in self?.showPageHere() }))
+            } else if !wants, c.elsewhereCard != nil {
+                c.elsewhereCard = nil
+            }
+        }
+    }
+
+    /// Show Here: this becomes the window in use, as a click on it does, so its blurred pages come back to it.
+    func showPageHere() {
+        store.activeWindowID = windowID
+        showWindow(nil)
+        NSApp.activate()
+        refresh()
+    }
+
+    /// `cra://debug?elsewhereCard=` (Discord, Abid): the pages whose card says another window has them, "-" for none.
+    var debugElsewhereCards: String {
+        let name = { (id: UUID) in URL(string: self.store.item(id)?.tab?.url ?? "")?.query ?? id.uuidString.prefix(8).description }
+        let cards = shell.paneCards.filter { $0.elsewhereCard != nil }.map { name($0.tabID) }.joined(separator: ",")
+        return "cards=\(cards.isEmpty ? "-" : cards)"
     }
 
     /// PageElsewhere (#1499): a window that holds the page but has switched away gives it back, so the blur goes.

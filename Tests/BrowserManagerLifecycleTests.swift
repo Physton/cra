@@ -478,6 +478,7 @@ enum BrowserManagerLifecycleTests {
         pageHistoryCase()
         await permissionWaitsForItsTabCase()
         permissionPopoverStepsAsideCase()
+        await permissionBlockerQueueAndWithdrawalCase()
         await askOnPageQuoteCase()
         await askOnPageSnapshotCase()
         findCorrelationCase()
@@ -521,6 +522,23 @@ enum BrowserManagerLifecycleTests {
         manager.find("link", forward: true)
         manager.browser(browser, didChangeLoading: false, canGoBack: true, canGoForward: false)
         expect(observer.findPagesLoaded == [tab], "a search started after the load stopped one stands: the load's end searches nothing")
+        // A link's load starts before its navigation counts (Chromium turns loading as the request goes out and counts the
+        // navigation with the new address), and the page answers the search in between. The search stands until the
+        // address changes, and the new page is searched once it has loaded. The load's start alone made that answer end
+        // the search unmarked, so the bar never searched the new page (find-bar-new-page).
+        let request = manager.findState.request!
+        browser.setFrameLoading(true)
+        manager.browser(browser, didFindMatches: 3, activeMatch: 1, generation: request.id, quote: false, identifier: 9, finalUpdate: true)
+        expect(manager.findState.request == request && manager.findState.count == 3,
+               "the page's answer as a link's load starts still counts: the search is the bar's until the address changes")
+        manager.find("link", forward: true)
+        expect(manager.findState.request == request, "and the bar's next ⌘G goes on with the same search")
+        browser.navigationStarts += 1
+        browser.navigate(to: "https://example.test/linked")
+        expect(manager.findState.request == nil, "the new address ends the search")
+        browser.setFrameLoading(true)
+        browser.setFrameLoading(false)
+        expect(observer.findPagesLoaded == [tab, tab], "once the linked page has loaded, the window is told to search it again")
     }
 
     @MainActor
@@ -1215,7 +1233,8 @@ enum BrowserManagerLifecycleTests {
 
     // promise: #532
     /// Settings ▸ Links ▸ "Open background tabs below the current tab" decides where a link's background tab goes,
-    /// read at each click, and off by default (Victor, 18 and 30 Nov 2026; PR #953 asked for Arc's on). Off, a
+    /// read at each click, and on by default, as Arc places every link's tab (PR #953 asked for it; Victor kept it off on
+    /// 18 and 30 Nov 2026). Off, a
     /// ⌘-click or middle click (Chromium's new page) goes where new tabs go, and Open Link in New Tab straight
     /// under its page. On, both go below the page after the tabs it opened before. A tab opened in front (a
     /// target=_blank click, window.open, ⇧⌘-click) goes below its page after the tabs it opened before either way, as
@@ -1232,7 +1251,8 @@ enum BrowserManagerLifecycleTests {
         func opened(_ url: String) -> (parent: UUID?, index: Int?)? {
             store.items.values.first { $0.tab?.url == url }.flatMap { store.createdAt[$0.id] }
         }
-        expect(!store.settings.backgroundTabsBelowCurrent, "off by default, as Victor asked")
+        expect(store.settings.backgroundTabsBelowCurrent, "on by default, as Arc places every link's tab")
+        store.settings.backgroundTabsBelowCurrent = false
 
         _ = manager.browser(page, popupHostForURL: "https://example.test/off-click", inBackground: true)
         expect(store.linkSlotRequests.isEmpty && opened("https://example.test/off-click").map { $0.parent == nil && $0.index == nil } == true,
@@ -1273,8 +1293,8 @@ enum BrowserManagerLifecycleTests {
 
     /// A link from a tab in a Tidy Tabs group stays in the group (Discord, EPIC Cy, 1 Dec 2026): with "Open background
     /// tabs below the current tab" off, a ⌘-click went to the top of Today, out of the group. A link opened in front
-    /// (a target=_blank click, ⇧⌘-click) joins it too. With the setting on, the slot below the source wins, and that
-    /// is in the group already (LinkTabPlacementTests).
+    /// (a target=_blank click, ⇧⌘-click) joins it too. With the setting on, the default, the slot below the source wins,
+    /// and that is in the group already (LinkTabPlacementTests).
     @MainActor
     private static func tidyGroupLinkCase() {
         let store = SidebarStore()
@@ -1288,6 +1308,7 @@ enum BrowserManagerLifecycleTests {
             store.items.values.first { $0.tab?.url == url }.flatMap { store.createdAt[$0.id] }
         }
         func inGroup(_ url: String) -> Bool { opened(url).map { $0.parent == group.parent && $0.index == group.index } == true }
+        store.settings.backgroundTabsBelowCurrent = false
 
         _ = manager.browser(page, popupHostForURL: "https://example.test/cmd-click", inBackground: true)
         expect(store.tabGroupSlotRequests == [source] && inGroup("https://example.test/cmd-click"),
@@ -4774,6 +4795,119 @@ enum BrowserManagerLifecycleTests {
         again?.answer(.alertFirstButtonReturn)
         expect(answers == [true], "Allow answers it once")
         manager.closeAll()
+    }
+
+    @MainActor
+    private static func permissionBlockerQueueAndWithdrawalCase() async {
+        AppDialog.presented = []
+        let store = SidebarStore()
+        let container = NSView()
+        let window = NSWindow(contentRect: NSRect(x: -10000, y: -10000, width: 20, height: 20),
+                              styleMask: .borderless, backing: .buffered, defer: true)
+        window.isReleasedWhenClosed = false
+        defer { window.close() }
+        window.contentView!.addSubview(container)
+        let manager = BrowserManager(store: store, favicons: FaviconCache(), container: container)
+
+        let tabA = store.createTab(url: "https://meet.example/call").id
+        let tabB = store.createTab(url: "https://example.test/front").id
+        manager.show(tabA, focus: false)
+        let browserA = page(manager, tabA)
+
+        // Same-tab FIFO queuing without overwriting head + promotion + terminal denied state.
+        var answers: [String] = []
+        manager.browser(browserA, requestsPermissionForOrigin: "https://meet.example", kinds: 2) { answers.append("mic \($0)") }
+        expect(MCPPage.blocker(of: browserA)?.kind == .permission
+               && MCPPage.blocker(of: browserA)?.state == .waiting
+               && MCPPage.blocker(of: browserA)?.origin == "meet.example"
+               && MCPPage.blocker(of: browserA)?.detail == "microphone",
+               "first permission request sets waiting blocker with origin and detail")
+        manager.browser(browserA, requestsPermissionForOrigin: "https://meet.example", kinds: 8) { answers.append("notifications \($0)") }
+        expect(MCPPage.blocker(of: browserA)?.state == .waiting
+               && MCPPage.blocker(of: browserA)?.detail == "microphone",
+               "second concurrent request stays queued behind active head blocker")
+        AppDialog.presented[0].answer(.alertFirstButtonReturn)
+        expect(answers == ["mic true"]
+               && MCPPage.blocker(of: browserA)?.state == .waiting
+               && MCPPage.blocker(of: browserA)?.detail == "notifications",
+               "allowing head promotes queued blocker in BrowserManager")
+        AppDialog.presented[1].answer(.alertSecondButtonReturn)
+        expect(answers == ["mic true", "notifications false"]
+               && MCPPage.blocker(of: browserA)?.state == .denied
+               && MCPPage.blocker(of: browserA)?.detail == "notifications",
+               "denying second permission sets terminal denied blocker")
+
+        // Subframe/non-committed load preserves blocker; main-frame committed load clears it.
+        manager.browser(browserA, didChangeCommittedLoad: false)
+        expect(MCPPage.blocker(of: browserA)?.state == .denied, "non-committed load keeps blocker")
+        manager.browser(browserA, didChangeCommittedLoad: true)
+        expect(MCPPage.blocker(of: browserA) == nil, "main-frame committed load clears blocker")
+
+        // Tab unload drops queued permission blocker cleanly.
+        manager.show(tabB, focus: false)
+        let browserB = page(manager, tabB)
+        manager.browser(browserB, requestsPermissionForOrigin: "https://example.test", kinds: 1) { answers.append("unload \($0)") }
+        expect(MCPPage.blocker(of: browserB)?.detail == "camera", "front tab permission sets camera blocker")
+        manager.unload(tabB)
+        await drainMainQueue()
+        expect(MCPPage.blocker(of: browserB) == nil, "unloading tab removes its blocker")
+
+        // Window handoff preserves blocker semantics and clears on answer.
+        let mover = store.createTab(url: "https://call.example/room").id
+        manager.show(mover, focus: false)
+        let moving = page(manager, mover)
+        manager.show(tabA, focus: false)
+        manager.browser(moving, requestsPermissionForOrigin: "https://call.example", kinds: 1 | 2) { answers.append("handoff \($0)") }
+        expect(MCPPage.blocker(of: moving)?.state == .waiting && MCPPage.blocker(of: moving)?.detail == "camera,microphone",
+               "behind-tab request surfaces waiting blocker before window move")
+        let otherContainer = NSView()
+        let otherWindow = NSWindow(contentRect: NSRect(x: -10000, y: -10000, width: 20, height: 20),
+                                   styleMask: .borderless, backing: .buffered, defer: true)
+        otherWindow.isReleasedWhenClosed = false
+        defer { otherWindow.close() }
+        otherWindow.contentView!.addSubview(otherContainer)
+        let otherManager = BrowserManager(store: store, favicons: FaviconCache(), container: otherContainer)
+        otherManager.takeRuntimeFromOtherWindow = { manager.release($0) }
+        otherManager.show(mover, focus: false)
+        await drainMainQueue()
+        expect(MCPPage.blocker(of: moving)?.state == .waiting
+               && MCPPage.blocker(of: moving)?.origin == "call.example"
+               && MCPPage.blocker(of: moving)?.detail == "camera,microphone",
+               "moving page to another window retains its waiting permission blocker")
+        AppDialog.presented.last!.answer(.alertFirstButtonReturn)
+        expect(answers.last == "handoff true" && MCPPage.blocker(of: moving) == nil,
+               "answering blocker after handoff clears it")
+
+        // Chromium withdrawal clears both active front and queued behind blockers.
+        manager.browser(browserA, requestsPermissionForOrigin: "https://meet.example", kinds: 4) { answers.append("withdrawn \($0)") }
+        expect(MCPPage.blocker(of: browserA)?.detail == "location", "location blocker active before withdrawal")
+        manager.browserWithdrewPermissionRequest(browserA)
+        expect(MCPPage.blocker(of: browserA) == nil, "withdrawing active request clears blocker")
+
+        // Queued behind-tab withdrawal also clears blocker without surfacing when switched back.
+        let tabC = store.createTab(url: "https://example.org/c").id
+        manager.show(tabC, focus: false)
+        manager.browser(browserA, requestsPermissionForOrigin: "https://meet.example", kinds: 2) { answers.append("behind \($0)") }
+        expect(MCPPage.blocker(of: browserA)?.state == .waiting && MCPPage.blocker(of: browserA)?.detail == "microphone",
+               "behind-tab queued request sets waiting blocker")
+        manager.browserWithdrewPermissionRequest(browserA)
+        expect(MCPPage.blocker(of: browserA) == nil, "withdrawing behind-tab queued request clears blocker")
+
+        // Incognito tab omits origin from permission blocker.
+        let privateTab = store.createTab(url: "https://private.example/").id
+        store.incognitoItems.insert(privateTab)
+        manager.show(privateTab, focus: false)
+        let privateBrowser = page(manager, privateTab)
+        manager.browser(privateBrowser, requestsPermissionForOrigin: "https://private.example", kinds: 8) { _ in }
+        expect(MCPPage.blocker(of: privateBrowser)?.state == .waiting
+               && MCPPage.blocker(of: privateBrowser)?.origin == nil
+               && MCPPage.blocker(of: privateBrowser)?.detail == "notifications",
+               "incognito permission blocker omits origin")
+        manager.browserWithdrewPermissionRequest(privateBrowser)
+        expect(MCPPage.blocker(of: privateBrowser) == nil, "withdrawing incognito blocker clears it")
+
+        manager.closeAll()
+        otherManager.closeAll()
     }
 
     @MainActor

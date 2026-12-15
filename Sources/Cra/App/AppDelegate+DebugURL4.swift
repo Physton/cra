@@ -8,6 +8,14 @@ import SwiftUI
 extension AppDelegate {
     /// True when one of its commands took the URL, false to go on to the next part.
     func debugURL4(_ u: URL, _ dict: [String: String]) -> Bool {
+        // commandBarRow=<text>: where the open bar lists the first row whose address or title holds <text>,
+        // "command bar row <text>: <n> of <rows>" (0 is the top; the bar shows five before a scroll), or "none" (#1580).
+        if let text = dict["commandBarRow"] {
+            let items = main.commandBar.result.items
+            let at = items.firstIndex { ($0.url ?? $0.title).contains(text) }
+            CraLog.note("command bar row \(text): \(at.map { "\($0) of \(items.count)" } ?? "none of \(items.count)")")
+            return true
+        }
         if let text = dict["commandBarPick"] {
             guard let row = main.commandBar.result.items.first(where: { ($0.url ?? $0.title).contains(text) }) else {
                 CraLog.note("command bar pick \(text): none in \(main.commandBar.result.items.count) rows"); return true
@@ -238,7 +246,8 @@ extension AppDelegate {
             return true
         }
         if let label = dict["commandBarKeys"] {
-            CraLog.note("command bar keys \(label): open=\(main.commandBar.isOpen ? 1 : 0) panelKey=\(main.commandPanel.isKeyWindow ? 1 : 0) craActive=\(NSApp.isActive ? 1 : 0)")
+            // level=<n>: the panel's window level, floating (3) while Cra is in front, normal (0) while it waits for Cra.
+            CraLog.note("command bar keys \(label): open=\(main.commandBar.isOpen ? 1 : 0) panelKey=\(main.commandPanel.isKeyWindow ? 1 : 0) craActive=\(NSApp.isActive ? 1 : 0) level=\(main.commandPanel.level.rawValue)")
             return true
         }
         // Insert through the live AppKit editor and read it before a queued view update can hide a gap.
@@ -387,6 +396,13 @@ extension AppDelegate {
             CraLog.note("system looks \(label): browser=\(looks.browser) dock=\(looks.dock) loginItem=\(looks.loginItem)")
             return true
         }
+        // systemLooksOnMain=<label>: how many of the Dock's and the login item's looks ran on the main thread; Cra coming
+        // forward makes them off it (Discord, nyx: ⌘Tab back to Cra took about a second).
+        if let label = dict["systemLooksOnMain"] {
+            let looks = SystemIntegration.shared.looksOnMain
+            CraLog.note("system looks on main \(label): dock=\(looks.dock) loginItem=\(looks.loginItem)")
+            return true
+        }
         if let title = dict["menuRows"] {
             let menu = NSApp.mainMenu?.items.first { $0.title == title }?.submenu
             if let menu { menu.delegate?.menuNeedsUpdate?(menu) }
@@ -517,6 +533,27 @@ extension AppDelegate {
         if let label = dict["drawnShadow"], let w = main.window {
             CraLog.note("drawn shadow \(label): system=\(w.hasShadow) " + (main.drawnShadow?.readout ?? "drawn=none")
                         + " window=\(w.windowNumber) shadowWindow=\(main.drawnShadow?.windowNumber ?? 0)")
+            return true
+        }
+        // shadowMacOS=<n>: the window's shadow as Cra picks it on macOS <n> (WindowShadow.drawsShadow, #1672); 0 goes back
+        // to the macOS it runs on.
+        if let v = dict["shadowMacOS"].flatMap(Int.init) {
+            DrawnWindowShadow.macOSMajorOverride = v > 0 ? v : nil
+            main.refreshShadow()
+            return true
+        }
+        // drawnShadowFits=<label>: "drawn shadow fits <label>: true|false shadow=… window=…", whether the drawn shadow's
+        // window sits round the window as its look says, not pushed down under the menu bar.
+        if let label = dict["drawnShadowFits"], let w = main.window {
+            let f = w.frame
+            CraLog.note("drawn shadow fits \(label): \(main.drawnShadow?.fits == true) " + (main.drawnShadow?.readout ?? "drawn=none")
+                        + String(format: " window=%.0f,%.0f,%.0fx%.0f", f.minX, f.minY, f.width, f.height))
+            return true
+        }
+        // drawnShadowMenuBar=<label>: "drawn shadow menu bar <label>: clear=true|false top=… menuBar=…", whether the drawn
+        // shadow's window stays out of the menu bar, which turns solid when any window reaches into it.
+        if let label = dict["drawnShadowMenuBar"] {
+            CraLog.note("drawn shadow menu bar \(label): " + (main.drawnShadow?.menuBarReadout ?? "clear=false drawn=none"))
             return true
         }
         // backdropCutout=<label>: "backdrop cutout <label>: …" with the holes left out of the window's blur under the page

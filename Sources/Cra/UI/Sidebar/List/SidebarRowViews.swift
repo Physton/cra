@@ -464,6 +464,11 @@ final class SidebarGlyphButton: NSView {
     }
 
     override var mouseDownCanMoveWindow: Bool { false }
+    /// The sidebar header's ← → ↻ lie in the hidden title bar's band beside the traffic lights, where AppKit (macOS 27)
+    /// zooms the window for a double click on a plain view. As the toolbar's buttons (#1078), the button keeps its presses
+    /// by answering this as NSControl does: two quick clicks on Back go back twice and the window stays as it is (#1671).
+    @objc(_opaqueRectForWindowMoveWhenInTitlebar)
+    func titlebarDragExclusion() -> NSRect { hitArea }
     override func acceptsFirstMouse(for event: NSEvent?) -> Bool { takesFirstClick || takesClickFromChildWindow }
     // Rows hide their buttons rather than remove them: a hidden one must not take the row's
     // clicks or run the action it had when it last showed (AppKit's hitTest skips hidden views).
@@ -796,6 +801,7 @@ class SidebarRowView: NSView {
     /// The hover/selection fill. Arc 1.170 draws it 36 pt tall on the 41 pt row pitch, so two
     /// filled rows keep a 5 pt gap (GitHub #10: Cra filled all 40 pt and rows touched).
     private let fillLayer = CALayer()
+    private var selectionGlass: SidebarControlGlass?
     /// Casts the open row's shadow, inside the fill so it goes where the fill goes, masked to what lies outside the
     /// fill: the fill is translucent white, and a shadow under it showed through as grey (#831).
     private let shadowLayer = CALayer()
@@ -993,6 +999,23 @@ class SidebarRowView: NSView {
         return "inside=\(yes(falls(CGPoint(x: b.midX, y: b.midY)))) below=\(yes(falls(CGPoint(x: b.midX, y: below))))"
     }
 
+    func setSelectionGlass(_ opacity: CGFloat?) {
+        guard let opacity, let list, list.preparesControlGlass, decor.combine == nil else {
+            if let selectionGlass {
+                if let list { list.returnSelectionGlass(selectionGlass) } else { selectionGlass.remove() }
+                self.selectionGlass = nil
+                fillLayer.zPosition = 0
+            }
+            return
+        }
+        let glass = selectionGlass ?? list.takeSelectionGlass()
+        selectionGlass = glass
+        // The ordinary selection fill sits underneath the glass, with regional hover and text above it.
+        fillLayer.zPosition = -1
+        glass.show(in: self, opacity: opacity, dark: colors.isDark)
+        glass.fit(to: fillRect)
+    }
+
     /// The open row's shadow around its fill, on light themes only: Arc's, tight and below the row, so the row reads
     /// as lifted (CraCore SidebarRowShadow, #831). A layer of the fill's casts it, not the view's own layer: AppKit owns
     /// that layer's shadow and cleared it when the sidebar moved into the floating panel, so the open row there lay flat
@@ -1032,6 +1055,7 @@ class SidebarRowView: NSView {
     override func layout() {
         super.layout()
         fillLayer.frame = fillFrame
+        selectionGlass?.fit(to: fillRect)
         if shadowLayer.shadowOpacity > 0 { placeShadow() }
         if let keyRingLayer {
             CATransaction.begin()
@@ -1069,6 +1093,7 @@ class SidebarRowView: NSView {
         CATransaction.begin()
         CATransaction.setDisableActions(true)
         fillLayer.isHidden = true
+        selectionGlass?.background?.isHidden = true
         if wide != size {
             setFrameSize(wide)
             needsLayout = true
@@ -1081,6 +1106,7 @@ class SidebarRowView: NSView {
             needsLayout = true
             layoutSubtreeIfNeeded()
         }
+        selectionGlass?.background?.isHidden = false
         fillLayer.isHidden = false
         CATransaction.commit()
         return rep
@@ -1096,7 +1122,9 @@ class SidebarRowView: NSView {
         decor = d
         if d.growBox != old.growBox { growBox(sliding: animated) }
         let alpha: CGFloat = d.combine != nil ? 0 : (d.dimmed ? 0.4 : 1)
-        for v in subviews where v !== combineView { animated ? (v.animator().alphaValue = alpha) : (v.alphaValue = alpha) }
+        for v in subviews where v !== combineView && v !== selectionGlass?.background {
+            animated ? (v.animator().alphaValue = alpha) : (v.alphaValue = alpha)
+        }
         if let badge = d.badge {
             let v = badgeView ?? DropBadgeView()
             if badgeView == nil {
@@ -1272,6 +1300,7 @@ struct TabRowModel: Equatable {
     var editing: Bool
     var selected: Bool
     var highlighted: Bool
+    var glassOpacity: CGFloat?
     var capturing: Bool
     /// A call shares the tab (TabSharing): Arc's yellow ring on the row.
     var shared: Bool = false
@@ -1301,6 +1330,8 @@ struct TabRowModel: Equatable {
     /// The icon's and title's opacity: below 1 for a pinned tab with no live page while "Fade pinned tabs that aren’t
     /// loaded" is on (UnloadedTabFade).
     var fade: Double = 1
+    /// The tab's container colour ("#RRGGBB", TabContainer, #1535): a bar at the row's leading edge. nil for none.
+    var containerColor: String? = nil
 }
 
 final class TabRowView: SidebarRowView, ArcTooltipTarget, NSTextFieldDelegate {
@@ -1313,6 +1344,8 @@ final class TabRowView: SidebarRowView, ArcTooltipTarget, NSTextFieldDelegate {
     private var focusRing: FocusRingLayer?
     /// Arc's ring round a tab a call shares (TabSharing): 2 pt systemYellow along the fill's edge.
     private var sharedRing: CALayer?
+    /// A tab container's colour bar (#1535) at the fill's leading edge.
+    private var containerBar: CALayer?
     /// `cra://debug?tabSharing`: the row shows the yellow ring.
     var showsSharedRing: Bool { sharedRing != nil && sharedRing?.isHidden == false }
     /// `cra://debug?tabSharing`: the row shows "Share this tab instead".
@@ -1417,6 +1450,22 @@ final class TabRowView: SidebarRowView, ArcTooltipTarget, NSTextFieldDelegate {
                 layer?.addSublayer(r)
                 sharedRing = r
             }
+        }
+        if let hex = m.containerColor {
+            let bar = containerBar ?? {
+                let b = CALayer()
+                b.cornerRadius = 1.5
+                b.actions = ["bounds": NSNull(), "position": NSNull(), "backgroundColor": NSNull()]
+                b.zPosition = 8
+                layer?.addSublayer(b)
+                containerBar = b
+                return b
+            }()
+            bar.backgroundColor = NSColor(hex: hex).cgColor
+            bar.frame = containerBarRect
+        } else if containerBar != nil {
+            containerBar?.removeFromSuperlayer()
+            containerBar = nil
         }
         rebuildAccessories()
         refreshBackground()
@@ -1539,6 +1588,7 @@ final class TabRowView: SidebarRowView, ArcTooltipTarget, NSTextFieldDelegate {
     override func refreshBackground() {
         super.refreshBackground()
         setLifted(model?.highlighted == true)
+        setSelectionGlass(model?.highlighted == true ? model?.glassOpacity : nil)
         refreshRegion()
     }
 
@@ -1697,6 +1747,15 @@ final class TabRowView: SidebarRowView, ArcTooltipTarget, NSTextFieldDelegate {
 
     var isDeveloperRow: Bool { model?.developerMode == true }
 
+    /// The container's bar: 3 pt wide at the fill's leading edge, half its height (#1535).
+    private var containerBarRect: CGRect {
+        let f = fillRect
+        return CGRect(x: f.minX + 3, y: f.midY - f.height / 4, width: 3, height: f.height / 2)
+    }
+
+    /// `cra://debug?rowContainer`: the container colour the row shows, nil for none.
+    var shownContainerColor: String? { containerBar == nil ? nil : model?.containerColor }
+
     /// Scenarios (cra://debug?developerRow, #1174): whether the line under the title shows, and whether every
     /// shown line sits inside the row's fill, where developer mode's ring runs.
     var debugTextReadout: String {
@@ -1790,6 +1849,7 @@ final class TabRowView: SidebarRowView, ArcTooltipTarget, NSTextFieldDelegate {
         if mark == .glow, agentGlow == nil {
             // Under the row's fill: the open row's white covers its middle, as in Toni's mockup.
             let glow = AgentRowGlowLayer()
+            glow.zPosition = -2  // Below the ordinary selection fill and its optional glass.
             layer?.insertSublayer(glow, at: 0)
             agentGlow = glow
         }
@@ -1975,6 +2035,7 @@ final class TabRowView: SidebarRowView, ArcTooltipTarget, NSTextFieldDelegate {
         }
         focusRing?.frame = fillRect
         sharedRing?.frame = fillRect
+        containerBar?.frame = containerBarRect
         refreshRegion()
     }
 
@@ -2183,7 +2244,7 @@ final class FolderRowView: SidebarRowView, NSTextFieldDelegate {
         let action = SidebarRowAccessibility.folderAction(expanded: m.expanded)
         setAccessibilityCustomActions([NSAccessibilityCustomAction(name: action.rawValue) { [weak self] in
             guard let self, let id = self.model?.id, let list = self.list else { return false }
-            list.store.setExpanded(id, action.opens)
+            list.store.setExpanded(id, action.opens, window: list.ui.windowID)
             return true
         }])
     }
@@ -2445,7 +2506,7 @@ final class FolderRowView: SidebarRowView, NSTextFieldDelegate {
         guard let m = model, let list else { return }
         if m.editing {
             commitRename()
-            list.store.setExpanded(m.id, FolderPeek.clickOpens(expanded: m.expanded))
+            list.store.setExpanded(m.id, FolderPeek.clickOpens(expanded: m.expanded), window: list.ui.windowID)
             return
         }
         // The pair's first click toggled this folder only if it came within the double-click interval.
@@ -2459,12 +2520,12 @@ final class FolderRowView: SidebarRowView, NSTextFieldDelegate {
                                      renameWindow: ToggleRowClick.renameWindow(system: NSEvent.doubleClickInterval)) {
         case .toggle:
             // The store's state, not the row's: two quick clicks can both come before the row redraws.
-            list.store.setExpanded(m.id, FolderPeek.clickOpens(expanded: list.store.isExpanded(m.id)))
+            list.store.setExpanded(m.id, FolderPeek.clickOpens(expanded: list.store.isExpanded(m.id, window: list.ui.windowID)), window: list.ui.windowID)
             toggledAt = event.timestamp
         case .rename(let undoToggle):
             toggledAt = nil
-            let open = list.store.isExpanded(m.id)
-            if undoToggle { list.store.setExpanded(m.id, !open) }
+            let open = list.store.isExpanded(m.id, window: list.ui.windowID)
+            if undoToggle { list.store.setExpanded(m.id, !open, window: list.ui.windowID) }
             CraLog.note("folder double-click: rename\(undoToggle ? ", put back \(open ? "closed" : "open")" : "")")
             list.ui.renamingID = m.id
         }
@@ -2546,6 +2607,7 @@ struct SplitRowModel: Equatable {
     var selected: Bool
     /// Filled as the open row; not while the ⌘T bar's New Tab row stands in for it.
     var highlighted: Bool
+    var glassOpacity: CGFloat?
     var focusRing: Bool
     var cells: [Cell]
     /// Arc's Change Icon… on a split (#600): its emoji or glyph, shown where the pane count goes.
@@ -2659,6 +2721,7 @@ final class SplitRowView: SidebarRowView, NSTextFieldDelegate, ArcTooltipTarget 
     override func refreshBackground() {
         super.refreshBackground()
         setLifted(model?.highlighted == true)
+        setSelectionGlass(model?.highlighted == true ? model?.glassOpacity : nil)
     }
 
     override func hoverChanged() {
@@ -3289,10 +3352,12 @@ final class NewTabRowView: SidebarRowView {
     /// While the ⌘T bar is open Arc draws this row as the open one: the selected tab's fill,
     /// shadow and text.
     private var active = false
+    private var glassOpacity: CGFloat?
 
-    func apply(active: Bool) {
-        guard active != self.active else { return }
+    func apply(active: Bool, glassOpacity: CGFloat?) {
+        guard active != self.active || glassOpacity != self.glassOpacity else { return }
         self.active = active
+        self.glassOpacity = glassOpacity
         refreshColors()
         refreshBackground()
     }
@@ -3334,6 +3399,7 @@ final class NewTabRowView: SidebarRowView {
     override func refreshBackground() {
         super.refreshBackground()
         setLifted(look.lifted)
+        setSelectionGlass(glassOpacity)
     }
 
     override func hoverChanged() {
@@ -4122,7 +4188,7 @@ final class GroupHeaderRowView: SidebarRowView {
         let action = SidebarRowAccessibility.folderAction(expanded: m.expanded)
         setAccessibilityCustomActions([NSAccessibilityCustomAction(name: action.rawValue) { [weak self] in
             guard let self, let id = self.model?.id, let list = self.list else { return false }
-            list.store.setExpanded(id, action.opens)
+            list.store.setExpanded(id, action.opens, window: list.ui.windowID)
             return true
         }])
     }
@@ -4148,7 +4214,7 @@ final class GroupHeaderRowView: SidebarRowView {
             let folder = SidebarGlyphButton(symbol: "folder.badge.plus", size: 26, iconSize: 13, weight: .regular,
                                             help: TabGroupEdits.createFolderHelp(cards: m.cards), colors: colors) { [weak list] in
                 guard let list, let f = list.store.folderFromGroup(id) else { return }
-                list.store.setExpanded(f.id, true)
+                list.store.setExpanded(f.id, true, window: list.ui.windowID)
             }
             let close = SidebarGlyphButton(symbol: "xmark", size: 26, iconSize: 13, help: "", colors: colors) { [weak list] in
                 list?.closeTabGroup(id)
@@ -4195,7 +4261,7 @@ final class GroupHeaderRowView: SidebarRowView {
     private func toggle() -> Bool {
         guard let m = model, m.cards, let list else { return false }
         // The store's state, not the row's: two quick clicks can both come before the row redraws.
-        list.store.setExpanded(m.id, FolderPeek.clickOpens(expanded: list.store.isExpanded(m.id)))
+        list.store.setExpanded(m.id, FolderPeek.clickOpens(expanded: list.store.isExpanded(m.id, window: list.ui.windowID)), window: list.ui.windowID)
         return true
     }
 

@@ -63,6 +63,13 @@ enum FloatingSidebarTests {
         let edge = shell.sidebarHost.superview?.subviews.compactMap { $0 as? ResizeHandleView }.first
         expect(edge.map { !$0.isHidden && abs($0.frame.maxX - shell.sidebarHost.frame.maxX) < 0.5 } == true,
                "the floating sidebar has a resize strip on its right edge")
+        // The strip's top reaches the hidden title bar's band, where AppKit (macOS 27) zooms the window for a double click
+        // on a view that doesn't mark itself out by this name, as NSControl does: the double click is the strip's (#1671).
+        let opaque = NSSelectorFromString("_opaqueRectForWindowMoveWhenInTitlebar")
+        expect(edge.map { e in
+            typealias Rect = @convention(c) (AnyObject, Selector) -> NSRect
+            return e.responds(to: opaque) && unsafeBitCast(e.method(for: opaque), to: Rect.self)(e, opaque) == e.bounds
+        } == true, "the resize strip keeps a double click from the title bar's zoom (#1671)")
         let panelWidth = panel.frame.width
         edge?.onDrag?(40)
         edge?.onEnd?()
@@ -353,6 +360,7 @@ enum FloatingSidebarTests {
     }
 
     // promise: #464
+    // promise: #1631
     @MainActor
     private static func comesOutOnTheRight(window: NSWindow, sidebar: FloatingSidebarController, shell: ShellView) {
         shell.sidebarSide = .right
@@ -367,6 +375,27 @@ enum FloatingSidebarTests {
         let edge = shell.sidebarHost.superview?.subviews.compactMap { $0 as? ResizeHandleView }.first
         expect(edge.map { abs($0.frame.minX - shell.sidebarHost.frame.minX) < 0.5 && $0.side == .right } == true,
                "its resize strip is its left edge, and a drag leftward widens it")
+        // #1631 (nematatu): the panel's left edge moves with every step of a right-hand drag, so the pointer's x in the
+        // panel shifted under it, and the edge followed at about half the pointer's pace and jittered.
+        if let strip = edge {
+            let start = shell.sidebarWidth
+            shell.resizeHandle.onResize = { t, _ in shell.sidebarWidth = start + t }
+            var time: TimeInterval = 10
+            func press(_ type: NSEvent.EventType, atScreenX x: CGFloat) -> NSEvent {
+                time += 0.016
+                return NSEvent.mouseEvent(with: type, location: NSPoint(x: x - panel.frame.minX, y: panel.frame.height / 2),
+                                          modifierFlags: [], timestamp: time, windowNumber: panel.windowNumber, context: nil,
+                                          eventNumber: 0, clickCount: 1, pressure: 1)!
+            }
+            let x0 = panel.convertToScreen(strip.convert(strip.bounds, to: nil)).midX
+            strip.mouseDown(with: press(.leftMouseDown, atScreenX: x0))
+            for step in 1...4 { strip.mouseDragged(with: press(.leftMouseDragged, atScreenX: x0 - 10 * CGFloat(step))) }
+            strip.mouseUp(with: press(.leftMouseUp, atScreenX: x0 - 40))
+            expect(abs(shell.sidebarWidth - (start + 40)) < 0.5,
+                   "a 40 pt drag leftward on the right-hand edge widens it 40 pt, the panel moving under the pointer (#1631, got \(shell.sidebarWidth - start))")
+            shell.resizeHandle.onResize = nil
+            shell.sidebarWidth = start
+        }
         sidebar.hide(animated: true)
         drainAnimations()
         expect(!sidebar.isShown && !shell.sidebarDetached, "it goes home from the right as from the left")
@@ -1657,6 +1686,22 @@ extension FloatingSidebarTests {
         }
         expect(CraLog.notes.contains(where: { $0.hasPrefix(line + "fail") }),
                "a stationary or unavailable window sample must never pass as a crossfade")
+
+        // #1651's bar readout: a window's own middle pixel with its alpha, and what the screen shows there. Off every
+        // display, so nothing appears while the harness runs.
+        let probe = NSWindow(contentRect: NSRect(x: -6000, y: -6000, width: 40, height: 40), styleMask: .borderless,
+                             backing: .buffered, defer: false)
+        probe.isReleasedWhenClosed = false
+        probe.backgroundColor = NSColor(srgbRed: 1, green: 0, blue: 0, alpha: 1)
+        probe.orderFrontRegardless()
+        RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.2))
+        let own = WindowColourProbe.ownPixel(probe)
+        // Red through the display's profile (F14B2D here, as the scenario's red page reads), opaque.
+        expect(own == nil || own!.range(of: "^(F[0-9A-F]|E[0-9A-F])[0-4][0-9A-F][0-4][0-9A-F]FF$", options: .regularExpression) != nil,
+               "a window's own pixel is its opaque red fill, alpha included (got \(own ?? "nil"))")
+        let shown = WindowColourProbe.shownPixel(middleOf: probe)
+        expect(shown == nil || shown?.count == 6, "the screen's pixel there is RRGGBB (got \(shown ?? "nil"))")
+        probe.orderOut(nil)
     }
 }
 
@@ -1693,15 +1738,6 @@ final class CraTuning {
     let material: NSVisualEffectView.Material = .sidebar
     let darkBlur = false
     let liftActive: CGFloat = 0.1
-}
-
-final class ResizeHandleView: NSView {
-    var onDrag: ((CGFloat) -> Void)?
-    var onBegin: (() -> Void)?
-    var onResize: ((_ translation: CGFloat, _ speed: CGFloat) -> Void)?
-    var onEnd: (() -> Void)?
-    var onDoubleClick: (() -> Void)?
-    var side: SidebarSide = .left
 }
 
 final class ShellView: NSView {

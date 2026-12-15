@@ -58,6 +58,7 @@ final class MCPServer {
 
     /// Sessions `cra` commands name, kept between their connections (MCPSessionKeeper).
     @ObservationIgnored private var keeper = MCPSessionKeeper()
+    @ObservationIgnored private var sessionGraces: [UUID: TimeInterval] = [:]
 
     /// How long a session outlives its last connection; a test copy shortens it with -mcpSessionGrace <seconds>.
     @ObservationIgnored private let sessionGrace: TimeInterval =
@@ -227,7 +228,7 @@ extension MCPServer {
         if let app {
             for (id, tab) in agentTabs where !allows(path: tab.browser.profilePath, store: app.store) {
                 transfers.removeValue(forKey: id)?.close()
-                tab.browser.close(); agentTabs.removeValue(forKey: id)
+                MCPPage.removeBlocker(for: tab.browser); tab.browser.close(); agentTabs.removeValue(forKey: id)
                 pages.removeValue(forKey: id)?.detach(); pointerPositions.removeValue(forKey: id)
             }
             for (id, page) in pages where agentTabs[id] == nil && !allows(tab: id, store: app.store) {
@@ -414,10 +415,10 @@ extension MCPServer {
         for fd in clients { shutdown(fd, SHUT_RDWR) }
         clients.removeAll(); connections.removeAll(); stoppedSessions.removeAll(); lastPillSession = nil
         for transfer in transfers.values { transfer.close() }; transfers.removeAll()
-        for tab in agentTabs.values { tab.browser.close() }
+        for tab in agentTabs.values { MCPPage.removeBlocker(for: tab.browser); tab.browser.close() }
         agentTabs.removeAll()
         for page in pages.values { page.detach() }
-        pages.removeAll(); pointerPositions.removeAll(); ownedTabs.removeAll(); keeper.removeAll()
+        pages.removeAll(); pointerPositions.removeAll(); ownedTabs.removeAll(); sessionGraces.removeAll(); keeper.removeAll()
         working.removeAll(); showWorking()
     }
 
@@ -451,6 +452,17 @@ extension MCPServer {
             default:
                 return "page_evaluate is off. The user can turn on Settings ▸ AI ▸ Agents ▸ Let agents run JavaScript in pages; until then use page_read, page_snapshot and page_screenshot."
             }
+        }
+        protocolSession.privateControl = { [weak self, weak protocolSession] method, params, completion in
+            guard let self else {
+                completion(MCPProtocol.content("Cra MCP server is unavailable.", failed: true))
+                return
+            }
+            let clientName = protocolSession?.clientName ?? ""
+            guard self.authorize(client: client, name: clientName, peer: peer, completion: {
+                completion(MCPInputOutcome.rejected($0, for: method, code: .authorization))
+            }) else { return }
+            self.handleSessionControl(method: method, params: params, clientName: clientName, peer: peer, completion: completion)
         }
         // The connection's session; a `cra` command's initialize may swap it for the one it names (adopt below).
         let owner = Owner(keeper.open())
@@ -500,6 +512,9 @@ extension MCPServer {
                         if !owner.adopted, let clientName = protocolSession.clientName, let named = protocolSession.sessionName {
                             owner.adopted = true
                             self.adopt(owner, client: client, clientName: clientName, session: named, peer: peer)
+                            if let requestedKeep = protocolSession.sessionKeep {
+                                self.sessionGraces[owner.id] = MCPSessionKeeper.clampedGrace(requestedKeep, defaultGrace: self.sessionGrace)
+                            }
                         }
                         self.lastTool = name
                         let clientName = protocolSession.clientName ?? ""
@@ -550,8 +565,11 @@ extension MCPServer {
     /// A `cra` command named `session`: from now on it uses that session of its agent's, kept from the agent's earlier
     /// commands if one is (MCPSessionKeeper). Who the agent is comes from the socket, not from what the client says.
     private func adopt(_ owner: Owner, client: Int32, clientName: String, session: String, peer: MCPPeer) {
+        expireDueSessions()
         guard let key = MCPSessionKeeper.key(clientName: clientName, signer: peer.signer, launcher: peer.launcher, session: session) else { return }
-        let joined = keeper.join(owner.id, key: key)
+        let outcome = keeper.join(owner.id, key: key, now: Date())
+        if let expired = outcome.expired { endSession(expired) }
+        let joined = outcome.owner
         guard joined != owner.id else { return }
         remove(client, from: owner.id)
         owner.id = joined
@@ -566,28 +584,129 @@ extension MCPServer {
         remove(client, from: owner)
         // Stopped stays set until the session's last connection ends: the others' calls keep refusing (canContinue).
         let stopped = stoppedSessions.contains(owner)
-        let closing = keeper.close(owner, stopped: stopped, now: Date(), grace: sessionGrace)
-        if closing != .stillOpen { stoppedSessions.remove(owner) }
-        switch closing {
+        let grace = sessionGraces[owner] ?? sessionGrace
+        let outcome = keeper.closeSession(owner, stopped: stopped, now: Date(), grace: grace, canEvict: { [self] id in !self.sessionHasRunningDownloads(id) })
+        for evicted in outcome.evicted { endSession(evicted) }
+        if outcome.closing != .stillOpen { stoppedSessions.remove(owner) }
+        switch outcome.closing {
         case .stillOpen:
             break
         case .end:
             endSession(owner)
         case .keep(let until):
-            let generation = generation
-            DispatchQueue.main.asyncAfter(deadline: .now() + max(0, until.timeIntervalSinceNow) + 0.05) { [weak self] in
-                guard let self, self.generation == generation, self.keeper.expire(owner, now: Date()) else { return }
-                self.endSession(owner)
-                self.considerQuitting()
-            }
+            scheduleKeepaliveTimer(owner: owner, leaseID: outcome.leaseID, until: until)
         }
         detachPagesIfIdle()
         considerQuitting()
         close(client)
     }
 
+    private func scheduleKeepaliveTimer(owner: UUID, leaseID: UUID?, until: Date) {
+        let generation = generation
+        DispatchQueue.main.asyncAfter(deadline: .now() + max(0, until.timeIntervalSinceNow) + 0.05) { [weak self] in
+            guard let self, self.generation == generation, self.keeper.expire(owner, leaseID: leaseID, now: Date()) else { return }
+            self.endSession(owner)
+            self.considerQuitting()
+        }
+    }
+
+    private func sessionHasRunningDownloads(_ owner: UUID) -> Bool {
+        if agentTabs.contains(where: { $0.value.owner == owner && transfers[$0.key]?.hasRunningDownloads == true }) { return true }
+        return (ownedTabs[owner] ?? []).contains { transfers[$0]?.hasRunningDownloads == true }
+    }
+
+    private func handleSessionControl(method: String, params: [String: Any], clientName: String, peer: MCPPeer, completion: ([String: Any]) -> Void) {
+        expireDueSessions()
+        func jsonContent(_ object: [String: Any]) -> [String: Any] {
+            let data = (try? JSONSerialization.data(withJSONObject: object, options: [.sortedKeys, .withoutEscapingSlashes])) ?? Data("{}".utf8)
+            return MCPProtocol.content(String(decoding: data, as: UTF8.self), failed: false)
+        }
+        let now = Date()
+        switch method {
+        case "_cra/sessions":
+            let rows = keeper.listSessions(clientName: clientName, signer: peer.signer, launcher: peer.launcher, now: now).map { info -> [String: Any] in
+                var item: [String: Any] = [
+                    "session": info.session,
+                    "state": info.state,
+                    "connections": info.connections,
+                    "windowlessTabs": agentTabs.values.filter { $0.owner == info.owner }.count,
+                    "ownedTabs": ownedTabs[info.owner]?.count ?? 0,
+                    "runningDownloads": sessionHasRunningDownloads(info.owner)
+                ]
+                if let until = info.until { item["expiresInSeconds"] = max(0, Int(until.timeIntervalSince(now).rounded())) }
+                return item
+            }
+            completion(jsonContent(["sessions": rows]))
+        case "_cra/close":
+            guard let session = params["session"] as? String else {
+                completion(MCPProtocol.content("session must be a string (use \"\" for the default session).", failed: true))
+                return
+            }
+            let label = session.isEmpty ? "default" : session
+            guard let target = keeper.resolveOwned(clientName: clientName, signer: peer.signer, launcher: peer.launcher, session: session, now: now) else {
+                completion(MCPProtocol.content("No session '\(label)' found for this caller.", failed: true))
+                return
+            }
+            guard !sessionHasRunningDownloads(target) else {
+                completion(MCPProtocol.content("Session '\(label)' has a running download and cannot be closed.", failed: true))
+                return
+            }
+            switch keeper.closeOwned(target, now: now) {
+            case .notFound:
+                completion(MCPProtocol.content("No session '\(label)' found for this caller.", failed: true))
+            case .activeConnection:
+                completion(MCPProtocol.content("Session '\(label)' has an active connection and cannot be closed.", failed: true))
+            case .closed:
+                stoppedSessions.remove(target)
+                endSession(target)
+                considerQuitting()
+                completion(jsonContent(["closed": session]))
+            }
+        case "_cra/keepalive":
+            guard let session = params["session"] as? String else {
+                completion(MCPProtocol.content("session must be a string (use \"\" for the default session).", failed: true))
+                return
+            }
+            let label = session.isEmpty ? "default" : session
+            guard let seconds = (params["seconds"] as? NSNumber)?.doubleValue,
+                  CFGetTypeID(params["seconds"] as CFTypeRef) != CFBooleanGetTypeID(),
+                  seconds.isFinite, seconds > 0 else {
+                completion(MCPProtocol.content("keepalive requires seconds > 0.", failed: true))
+                return
+            }
+            guard let target = keeper.resolveOwned(clientName: clientName, signer: peer.signer, launcher: peer.launcher, session: session, now: now) else {
+                completion(MCPProtocol.content("No session '\(label)' found for this caller.", failed: true))
+                return
+            }
+            switch keeper.keepalive(target, now: now, grace: seconds) {
+            case .notFound:
+                completion(MCPProtocol.content("No session '\(label)' found for this caller.", failed: true))
+            case .open(let grace):
+                let effective = max(sessionGraces[target] ?? sessionGrace, grace)
+                sessionGraces[target] = effective
+                completion(jsonContent(["session": session, "state": "open", "graceSeconds": Int(effective.rounded())]))
+            case .kept(let until, let leaseID):
+                let actual = max(0, until.timeIntervalSince(now))
+                sessionGraces[target] = max(sessionGraces[target] ?? sessionGrace, actual)
+                scheduleKeepaliveTimer(owner: target, leaseID: leaseID, until: until)
+                completion(jsonContent(["session": session, "state": "kept", "graceSeconds": Int(actual.rounded())]))
+            }
+        default:
+            completion(MCPProtocol.content("Unsupported control method \(method).", failed: true))
+        }
+    }
+
+    func expireDueSessions() {
+        let expired = keeper.expireDue(now: Date())
+        guard !expired.isEmpty else { return }
+        for owner in expired { endSession(owner) }
+        detachPagesIfIdle()
+        considerQuitting()
+    }
+
     /// A session is over: its pill and face go, its windowless pages close and its panes are no longer its own.
     private func endSession(_ owner: UUID) {
+        sessionGraces.removeValue(forKey: owner)
         stopWorking(session: owner)
         closedPills.remove(owner)
         closedPillTabs = closedPillTabs.filter { $0.value.session != owner }
@@ -598,7 +717,7 @@ extension MCPServer {
         for page in pages.values { page.clearMocks(for: owner) }
         for (id, tab) in agentTabs where tab.owner == owner {
             transfers.removeValue(forKey: id)?.close()
-            tab.browser.close(); agentTabs.removeValue(forKey: id)
+            MCPPage.removeBlocker(for: tab.browser); tab.browser.close(); agentTabs.removeValue(forKey: id)
             pages.removeValue(forKey: id)?.detach(); pointerPositions.removeValue(forKey: id)
         }
         detachPagesIfIdle()
@@ -725,7 +844,7 @@ extension MCPServer {
         if let agent = agentTabs[id], agent.owner == owner, name == "tab_show" || name == "tab_close" {
             if name == "tab_show" { completion(MCPProtocol.content("This is a windowless agent tab. Use page_screenshot to inspect it or open its URL in a normal tab.", failed: true)); return }
             transfers.removeValue(forKey: id)?.close()
-            agent.browser.close(); agentTabs.removeValue(forKey: id); pages.removeValue(forKey: id)?.detach(); pointerPositions.removeValue(forKey: id)
+            MCPPage.removeBlocker(for: agent.browser); agent.browser.close(); agentTabs.removeValue(forKey: id); pages.removeValue(forKey: id)?.detach(); pointerPositions.removeValue(forKey: id)
             working.removeValue(forKey: id); cards.removeValue(forKey: id); showWorking()
             completion(try! MCPCDP.content(["status": "closed"])); return
         }
@@ -838,6 +957,7 @@ extension MCPServer {
                         (arguments["x"] != nil || arguments["ref"] == nil && arguments["selector"] == nil) {
                         page.fields = MCPFieldReadback()
                     }
+                    let beforeBlockerID = MCPPage.blocker(of: browser)?.id
                     result = await input.run(name: name, arguments: arguments)
                     if let touched = input.touched {
                         // MCPFieldReadback is tab-scoped, including failed input attempts.
@@ -869,6 +989,9 @@ extension MCPServer {
                         result = MCPProtocol.content(Self.text(result) + " The page redrew it: \(fresh) has the same role and name.", failed: true)
                     }
                     result = input.reportingOutcome(in: result)
+                    if let afterBlocker = MCPPage.blocker(of: browser), afterBlocker.id != beforeBlockerID {
+                        result = Self.addingBlocker(afterBlocker, to: result)
+                    }
                 } else if name == "page_evaluate" {
                     let expression = arguments["expression"] as! String
                     // Non-input stdio EOF still drains the response, as the bridge contract promises.
@@ -1073,6 +1196,7 @@ extension MCPServer {
 
     private func rollbackWindowlessTab(_ id: UUID, browser: CraBrowser, page: MCPPage) {
         page.detach()
+        MCPPage.removeBlocker(for: browser)
         browser.close()
         if agentTabs[id]?.browser === browser { agentTabs.removeValue(forKey: id) }
         if pages[id] === page { pages.removeValue(forKey: id) }
@@ -1283,6 +1407,7 @@ extension MCPServer {
                     if let url = item.tab?.url, !url.isEmpty, !MCPProtocol.navigable(url) { row["webPage"] = false }
                     if let runtime = app.runtime(for: item.id) {
                         if let dialog = MCPPage.dialog(of: runtime.browser) { row["dialog"] = dialog }
+                        if let blocker = MCPPage.blocker(of: runtime.browser) { row["blocker"] = blocker.dictionary }
                         if includeOpeners, let source = runtime.liveOpener(in: app.store, runtime: app.runtime(for:)),
                            item.tab?.referrerID == source {
                             openers.append((tabs.count, item.id, source))
@@ -1298,8 +1423,10 @@ extension MCPServer {
             tabs[row]["openerTabId"] = source.uuidString
         }
         tabs += agentTabs.filter { $0.value.owner == owner && allows(path: $0.value.browser.profilePath, store: app.store) }.map { id, tab in
-            ["id": id.uuidString, "title": tab.browser.currentTitle, "url": tab.browser.currentURL,
-             "owned": true, "loaded": tab.browser.isCreated && !tab.browser.isClosed, "closed": tab.browser.isClosed, "windowless": true]
+            var row: [String: Any] = ["id": id.uuidString, "title": tab.browser.currentTitle, "url": tab.browser.currentURL,
+                                      "owned": true, "loaded": tab.browser.isCreated && !tab.browser.isClosed, "closed": tab.browser.isClosed, "windowless": true]
+            if let blocker = MCPPage.blocker(of: tab.browser) { row["blocker"] = blocker.dictionary }
+            return row
         }
         return tabs
     }
@@ -1339,6 +1466,19 @@ extension MCPServer {
     }
 
     /// A successful action's JSON result with `changes` added (an error or a dialog stays as it was).
+    private static func addingBlocker(_ blocker: MCPBlocker, to result: [String: Any]) -> [String: Any] {
+        let dict = blocker.dictionary
+        var updated = result
+        if let object = (try? JSONSerialization.jsonObject(with: Data(text(result).utf8))) as? [String: Any],
+           let withText = try? MCPCDP.content(object.merging(["blocker": dict]) { _, new in new }) {
+            updated["content"] = withText["content"]
+        }
+        var structured = updated["structuredContent"] as? [String: Any] ?? [:]
+        structured["blocker"] = dict
+        updated["structuredContent"] = structured
+        return updated
+    }
+
     private static func adding(_ changes: [String: Any], to result: [String: Any]) -> [String: Any] {
         guard result["isError"] as? Bool != true,
               var object = (try? JSONSerialization.jsonObject(with: Data(text(result).utf8))) as? [String: Any],

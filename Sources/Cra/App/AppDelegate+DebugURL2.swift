@@ -92,6 +92,20 @@ extension AppDelegate {
         if let wait = dict["easelLive"].flatMap(Double.init), let canvas = (main.currentBrowser as? EaselBrowser)?.canvasView {
             canvas.debugLive(after: wait); return true
         }
+        // easelLiveEval=<label>&js=<expression>: the expression's value in an open easel's live page, run as from a click on
+        // its card (the user's own click reaches that page): "easel live eval <label>: <value>" (#1659).
+        if let label = dict["easelLiveEval"], let js = dict["js"] {
+            guard let page = EaselLivePage.anyLive else { CraLog.note("easel live eval \(label): no page"); return true }
+            let params = (try? JSONSerialization.data(withJSONObject: ["expression": js, "returnByValue": true, "userGesture": true]))
+                .flatMap { String(data: $0, encoding: .utf8) } ?? "{}"
+            page.sendDevToolsMethod("Runtime.evaluate", params: params) { result, error in
+                let value = result.flatMap { $0.data(using: .utf8) }
+                    .flatMap { try? JSONSerialization.jsonObject(with: $0) as? [String: Any] }
+                    .flatMap { ($0["result"] as? [String: Any])?["value"] }
+                CraLog.note("easel live eval \(label): \(value.map { "\($0)" } ?? error ?? "none")")
+            }
+            return true
+        }
         // easelCaptureButton=<showLive|showScreenshot|->: a click on that button of the open easel's first capture's hover
         // bar, through the canvas's mouse handling; cra.log says the bar's buttons and whether the card is live (#1168).
         if let name = dict["easelCaptureButton"], let canvas = (main.currentBrowser as? EaselBrowser)?.canvasView {
@@ -389,6 +403,9 @@ extension AppDelegate {
         if let label = dict["memberCard"] { CraLog.note(MemberCardHover.readout(label)); return true }
         // memberCardName=<label>: the name on the card last drawn, for the custom-name scenario.
         if let label = dict["memberCardName"] { CraLog.note("member card name \(label): \(MemberCardHover.shared.name)"); return true }
+        // settingsTitle=<label>: the Settings window's title as macOS has it (Window menu, Mission Control), which
+        // names the tab in front: "settings title <label>: <title>" (Discussion #1585).
+        if let label = dict["settingsTitle"] { CraLog.note("settings title \(label): \(settingsWindow?.title ?? "none")"); return true }
         if let v = dict["memberCardPoint"] {
             CraLog.note(MemberCardHover.screenPoint(v, in: debugSettingsPane == SettingsTab.sync.rawValue ? settingsWindow : nil))
             return true
@@ -517,7 +534,9 @@ extension AppDelegate {
         // other profiles shows it really ran there (#621's scenarios ran on Default while their seed didn't load).
         if let label = dict["currentSpace"] {
             let space = main.focusedSpace
-            CraLog.note("current space \(label): \(space.title) profile=\(main.store.profileName(space.profileID))")
+            // Focus changes before the sidebar finishes moving. Report both when a scenario asks.
+            let motion = dict["settled"] == "1" ? " settled=\(!main.sidebarUI.spaceSettling)" : ""
+            CraLog.note("current space \(label): \(space.title) profile=\(main.store.profileName(space.profileID))\(motion)")
             return true
         }
         // extensionMenu=<id>: the toolbar's right-click menu for that pinned extension (#695); press=<row> chooses one,

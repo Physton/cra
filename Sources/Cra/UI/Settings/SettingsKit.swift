@@ -493,12 +493,15 @@ struct SettingsPointsSlider: View {
     var enabled = true
     /// What it reads while greyed (Margin: Edge to edge's 0 pt).
     var disabledValue: Double?
-    /// After the number: points, or nothing for a count (Favorites per row).
+    /// Points, percent, or an empty unit for a count (Favorites per row).
     var unit = "pt"
+    /// How far one notch moves it. Each step draws a tick under the slider, so keep the count near the others' 5 to 17.
+    var step: Double = 1
 
     init(_ label: String, value: Binding<Double>, range: ClosedRange<Double>, clamp: @escaping (Double) -> Double,
-         enabled: Bool = true, disabledValue: Double? = nil, unit: String = "pt") {
+         enabled: Bool = true, disabledValue: Double? = nil, unit: String = "pt", step: Double = 1) {
         self.unit = unit
+        self.step = step
         self.label = label
         self._value = value
         self.range = range
@@ -509,18 +512,18 @@ struct SettingsPointsSlider: View {
 
     var body: some View {
         HStack(spacing: 8) {
-            Slider(value: Binding(get: { clamp(value) }, set: { value = clamp($0) }), in: range, step: 1) { Text(label) }
+            Slider(value: Binding(get: { clamp(value) }, set: { value = clamp($0) }), in: range, step: step) { Text(label) }
                 .labelsHidden()
                 .controlSize(.small)
                 .frame(width: 120)
-            Text("\(Int(enabled ? clamp(value) : disabledValue ?? clamp(value)))\(unit.isEmpty ? "" : " \(unit)")")
+            Text("\(Int(enabled ? clamp(value) : disabledValue ?? clamp(value)))\(unit == "pt" ? " pt" : unit)")
                 .font(.system(size: 11).monospacedDigit())
                 .foregroundStyle(.secondary)
                 .frame(width: 32, alignment: .trailing)
         }
+        .accessibilityElement(children: .combine)
         .disabled(!enabled)
         .opacity(enabled ? 1 : 0.5)
-        .accessibilityElement(children: .combine)
     }
 }
 

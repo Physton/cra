@@ -38,6 +38,8 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, BrowserM
     /// Points travelled since the space swipe locked, and recent deltas for its release speed.
     var swipeTravel: CGFloat = 0
     var swipeSamples: [(time: TimeInterval, dx: CGFloat)] = []
+    /// When the fingers lifted (the scroll's ended event), so a rest before the lift counts (LibrarySwipe.releaseSamples).
+    var swipeLiftTime: TimeInterval?
     /// The trackpad ticks of the swipe: Arc's page detent, and one on release (issue #260).
     var swipeHaptics = PageDetentHaptics()
     /// Shift + wheel over the sidebar adding up toward a space change.
@@ -89,6 +91,8 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, BrowserM
     var shownFloatingSidebarOutline: Bool?
     var lastSidebarWidth: CGFloat = 0
     var commandBarOpenedAt = Date.distantPast
+    /// The extension whose popup was open as the command bar came up over it, taking its focus (#1654).
+    var popupUnderCommandBar: String?
     /// The sidebar address the open bar hangs from (#663), nil while it is the centred bar.
     var commandBarAnchor: NSRect?
     /// ⌘L opened Arc's panel over the focused page's developer bar (#663 follow-up).
@@ -466,6 +470,7 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, BrowserM
             Task { @MainActor in self?.refreshMaterialActive(); self?.sidebarUI.appActive = true }
         }
         NotificationCenter.default.addObserver(forName: NSApplication.didResignActiveNotification, object: nil, queue: .main) { [weak self] _ in
+            MainActor.assumeIsolated { self?.commandBarCraLeft() }
             Task { @MainActor in
                 self?.refreshMaterialActive()
                 self?.sidebarUI.appActive = false
@@ -533,6 +538,10 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, BrowserM
     var coverageRecheckWork: DispatchWorkItem?
 
     var debugCover: NSWindow?
+
+    /// Scenarios (cra://debug?mainOtherSpace=1): this window counts as on a Space that isn't in front, as a full-screen
+    /// window is from another desktop; a test copy can't switch Spaces (#1459).
+    var debugOffActiveSpace = false
 
     /// Where `cra://debug?coverWindow=park` took the window from.
     var debugParkedFrame: NSRect?
@@ -988,6 +997,17 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, BrowserM
             let view = app.mainWindows.first { $0.window === window }?.currentBrowser?.containerView
                 ?? app.littleWindows.first { $0.window === window }?.browser?.containerView
             return view.flatMap { v in v.window.map { $0.convertToScreen(v.convert(v.bounds, to: nil)) } }
+        }, browser: { [weak app] host, window in
+            guard let app else { return nil }
+            let candidates: [(owner: CraBrowser, hostID: ObjectIdentifier?)]
+            if let main = app.mainWindows.first(where: { $0.window === window }) {
+                candidates = main.browsers.runtimes.values.map { ($0.browser, $0.browser.hostWindow.map(ObjectIdentifier.init)) }
+            } else if let little = app.littleWindows.first(where: { $0.window === window }), let browser = little.browser {
+                candidates = [(browser, browser.hostWindow.map(ObjectIdentifier.init))]
+            } else {
+                candidates = []
+            }
+            return MCPBlocker.resolveUniqueHostOwner(hostID: ObjectIdentifier(host), candidates: candidates)
         })
         ExtensionActions.shared.watchActions { [weak app] in
             app?.mainWindows.flatMap { $0.browsers.runtimes.values.map { (tab: $0.tabID, browser: $0.browser) } } ?? []
@@ -1460,8 +1480,12 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, BrowserM
             CraLog.note("Download \(download.identifier) \(download.state == .cancelled ? "cancelled" : "failed"): \(download.receivedBytes) of \(download.totalBytes) bytes")
         }
         let inserted = windowDownloads.insert(download.identifier).inserted
-        if inserted {
-            ChromeDownloadAnimation.suppress()
+        if inserted { ChromeDownloadAnimation.suppress() }
+        // A download asking where to save flies once the panel has given it a place, never on Cancel (#1645).
+        let asks = sourceBrowser.map { DownloadDestinations.location(profileID: DownloadDestinations.profileID(
+            profilePath: $0.isIncognito ? nil : $0.profilePath)).askWhereToSave } ?? false
+        if DownloadBin.flies(asksWhereToSave: asks, hasFileName: !download.fullPath.isEmpty),
+           flownDownloads.insert(download.identifier).inserted {
             showDownloadInSidebar(download, name: name)
         }
         if !isIncognito, let sourceTab, let sourceBrowser, !sourceBrowser.isIncognito, !sourceBrowser.isAgent, !sourceBrowser.isClosed {
@@ -1559,12 +1583,19 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, BrowserM
         sidebarUI.recentDownload = RecentDownload(id: download.identifier, path: download.fullPath,
                                                   image: NSWorkspace.shared.icon(for: type))
         var flight: TimeInterval = 0
-        if let window, window.isVisible, let anchor = sidebarUI.libraryAnchor, let host = anchor.window,
-           host.isVisible, !anchor.isHiddenOrHasHiddenAncestor {
+        let anchor = sidebarUI.libraryAnchor, host = anchor?.window
+        let onSpace = window?.isOnActiveSpace == true && !debugOffActiveSpace
+        let shown = host?.isVisible == true && anchor?.isHiddenOrHasHiddenAncestor == false
+        // Never at a window on a Space that isn't in front: the flight's panel brought it into view (#1459).
+        if let window, let anchor, let host,
+           DownloadBin.flies(windowVisible: window.isVisible, onActiveSpace: onSpace, libraryShown: shown) {
             // Aim at the bin's centre (screen coordinates are y-up, the offset is SwiftUI's y-down).
             let glyph = host.convertToScreen(anchor.convert(anchor.bounds, to: nil))
             let bin = NSPoint(x: glyph.midX + LibraryButtonView.binOffset.width, y: glyph.midY - LibraryButtonView.binOffset.height)
             flight = DownloadFlight.launch(over: window, from: NSEvent.mouseLocation, to: bin)
+            CraLog.note("Download \(download.identifier) flight: thrown")
+        } else {
+            CraLog.note("Download \(download.identifier) flight: none (visible=\(window?.isVisible == true ? 1 : 0) onSpace=\(onSpace ? 1 : 0) library=\(shown ? 1 : 0))")
         }
         putAwayBin(download.identifier, after: flight + 30)
     }
@@ -1597,6 +1628,8 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, BrowserM
     var finishedDownloadCount: Int { finishedDownloads.count }
     /// Downloads this window's pages started (its flight and stall checks).
     private var windowDownloads: Set<UInt32> = []
+    /// Downloads whose file flew to the bin: once each, after a save panel's answer when it asks (#1645).
+    private var flownDownloads: Set<UInt32> = []
 
     /// Keeps the Library button's file current: its path once known, its Quick Look
     /// thumbnail once the download is complete (Arc showed a text file's page).
@@ -1629,6 +1662,7 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, BrowserM
         // A sidebar that came out over the page's full screen goes home when the shown one comes back (#315).
         if !fullscreen, sidebarVisible { floatingSidebar?.hide(animated: false) }
         shell.contentFullscreen = fullscreen
+        updateTitleBarFill()
         floatingSidebar?.sidebarVisibilityChanged()
         contentFullscreenTab = fullscreen ? tabID : nil
         if !fullscreen {
