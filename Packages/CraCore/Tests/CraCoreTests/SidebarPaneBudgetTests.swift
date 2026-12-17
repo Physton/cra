@@ -1,5 +1,6 @@
 import CoreGraphics
 import CraCore
+import Foundation
 import Testing
 
 /// The split between the pinned and Today panes: the pins take what they need, Today keeps its
@@ -92,5 +93,17 @@ struct SidebarPaneBudgetTests {
         let negative = SidebarPaneBudget(available: 500, pinnedContent: 100, todayContent: 82, pinnedOverride: -10)
         #expect(negative.pinned == 0)
         #expect(negative.today == 500)
+    }
+
+    @Test func aDraggedHeightIsKeptInWindowsJSON() throws {
+        var prefs = WindowPrefs()
+        #expect(prefs.pinnedPaneHeight == nil)
+        prefs.pinnedPaneHeight = 214
+        let back = try JSONDecoder().decode(WindowPrefs.self, from: JSONEncoder().encode(prefs))
+        #expect(back.pinnedPaneHeight == 214)
+        // A file from before the band was draggable, or one whose split follows the content,
+        // carries no height.
+        let old = try JSONDecoder().decode(WindowPrefs.self, from: Data(#"{"sidebarWidth": 300}"#.utf8))
+        #expect(old.pinnedPaneHeight == nil)
     }
 }
