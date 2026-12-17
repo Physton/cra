@@ -641,14 +641,24 @@ final class MCPInput {
           const n = this.node, start = performance.now();
           n.scrollIntoView({behavior: 'smooth', block: 'center', inline: 'nearest'});
           return new Promise(done => {
-            let last = '', still = 0, moved = false;
-            setTimeout(() => done(false), limit);
+            let last = '', still = 0, moved = false, finished = false, timer;
+            const finish = (ok, stop) => {
+              if (finished) return;
+              finished = true;
+              clearTimeout(timer);
+              if (stop) n.scrollIntoView({behavior: 'instant', block: 'center', inline: 'nearest'});
+              done(ok);
+            };
+            timer = setTimeout(() => finish(false, true), limit);
             const tick = () => {
+              if (finished) return;
               const r = n.getBoundingClientRect(), now = r.left + ',' + r.top, waited = performance.now() - start;
               if (last && now !== last) moved = true;
               still = now === last ? still + 1 : 0;
               last = now;
-              if (moved && still >= 3 || !moved && waited > 250 || waited > limit) return done(moved);
+              if (moved && still >= 3) return finish(true, false);
+              if (!moved && waited > 250) return finish(false, false);
+              if (waited > limit) return finish(moved, true);
               requestAnimationFrame(tick);
             };
             requestAnimationFrame(tick);
@@ -701,13 +711,7 @@ final class MCPInput {
           const disabled = n => {
             return n.matches(':disabled') || n.closest('[inert],button:disabled,[aria-disabled="true"]');
           };
-          const visible = n => {
-            for (let a = n; a; a = a.parentElement || (a.getRootNode() instanceof ShadowRoot ? a.getRootNode().host : null)) {
-              const style = getComputedStyle(a);
-              if (style.visibility !== 'visible' || Number(style.opacity) === 0) return false;
-            }
-            return true;
-          };
+          \(MCPTargetVisibility.script)
           const hitPoint = n => {
             const rects = Array.from(n.getClientRects()).map(r => ({left:Math.max(0,r.left),top:Math.max(0,r.top),right:Math.min(innerWidth,r.right),bottom:Math.min(innerHeight,r.bottom)}));
             const r = rects.filter(r => r.right > r.left && r.bottom > r.top).sort((a,b) => (b.right-b.left)*(b.bottom-b.top)-(a.right-a.left)*(a.bottom-a.top))[0];

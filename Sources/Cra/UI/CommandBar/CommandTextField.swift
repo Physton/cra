@@ -42,7 +42,7 @@ final class CommandTextField {
     }
 
     private static func makeField(controller: CommandBarController, coordinator: Coordinator) -> NSTextField {
-        let field = NSTextField(string: controller.fieldText)
+        let field = CommandInputField(string: controller.fieldText)
         field.isBordered = false
         field.isBezeled = false
         field.drawsBackground = false
@@ -84,11 +84,17 @@ final class CommandTextField {
             coord.lastTyped = controller.fieldText
             coord.suppressChange = false
             let selected = controller.fieldTextSelected
+            let caret = controller.fieldTextCaret
+            controller.fieldTextCaret = nil
             DispatchQueue.main.async {
+                // If typing already started, focusing the field again selects the whole query, including
+                // what was typed before the completion. The next key would replace it all (#1318).
+                if field.currentEditor() != nil, coord.lastTyped != controller.fieldText { return }
                 field.window?.makeFirstResponder(field)
                 guard let editor = field.currentEditor() else { return }
                 coord.undo?.adopt(editor)
-                if selected { editor.selectAllShowingStart() } else { editor.selectedRange = NSRange(location: (field.stringValue as NSString).length, length: 0) }
+                let end = (field.stringValue as NSString).length
+                if selected { editor.selectAllShowingStart() } else { editor.selectedRange = NSRange(location: min(caret ?? end, end), length: 0) }
             }
         }
         if coord.appliedPreview != controller.previewVersion {
@@ -172,6 +178,14 @@ final class CommandTextField {
             guard !suppressChange, let field else { return }
             let text = field.stringValue
             let deleting = text.count < lastTyped.count || (pendingCompletion != nil && text == lastTyped)
+            // An input method's text not yet confirmed lists at once, as in Arc, and waits for Return for the rest (#1803).
+            let composing = (field.currentEditor() as? NSTextView)?.hasMarkedText() == true
+            let change = CommandBarComposing.change(composing: composing, deleting: deleting)
+            guard change.settles else {
+                pendingCompletion = nil
+                controller.update(query: text, allowCompletion: change.completes)
+                return
+            }
             // Space typed (not pasted) after a keyword scopes the bar to its engine (#944).
             let typedSpace = NSApp.currentEvent.map { $0.type == .keyDown && $0.charactersIgnoringModifiers == " " } ?? false
             if controller.enterScopeBySpace(before: lastTyped, after: text, typed: typedSpace) {
@@ -184,7 +198,7 @@ final class CommandTextField {
             let extendsPrefix = text.count > lastTyped.count && text.hasPrefix(lastTyped)
             lastTyped = text
             pendingCompletion = nil
-            controller.update(query: text, allowCompletion: !deleting)
+            controller.update(query: text, allowCompletion: change.completes)
             // AppKit replaces the selected suffix as the key goes in. If the refreshed rows still
             // complete to the same address, restore its selection in this edit, not in the view's
             // queued update: otherwise the typed prefix can draw by itself for a frame.

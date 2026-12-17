@@ -14,6 +14,30 @@ extension AppDelegate {
             main.debugHiddenLibraryReveal(CGFloat(Double(r) ?? 0), lift: r == "lift")
             return true
         }
+        // refreshSwap=<label>[&reset=1]: the last ↻ ⇄ ✕ swap's duration and timing curve, or "none" since a reset (#1733).
+        if let label = dict["refreshSwap"] {
+            if dict["reset"] == "1" { SymbolSwapLog.last = "none" }
+            CraLog.note("refresh swap \(label): \(SymbolSwapLog.last)")
+            return true
+        }
+        // refreshButton=<label>[&menuClick=<x>,<y>|none][&height=1]: the sidebar header's ↻ and the toolbar's, the turns the
+        // double-headed ↻ has made so far, and where Developer Mode's ⌄ would open its menu for a press at that point of
+        // it (its own coordinates, as AppKit gives them) or for one from Accessibility, and the header ↻'s height (#1733).
+        if let label = dict["refreshButton"] {
+            let sidebar = main.shell.sidebarHost as? SidebarView
+            let bar = main.shell.focusedCard?.toolbarHost as? PaneToolbarView
+            let spins = sidebar?.debugRefreshSpins ?? []
+            var menu = ""
+            if let click = dict["menuClick"] {
+                let xy = click.split(separator: ",").compactMap { Double($0) }
+                let p = sidebar?.debugChevronMenuPoint(click: xy.count == 2 ? NSPoint(x: xy[0], y: xy[1]) : nil)
+                menu = " menuAt=" + (p.map { "\(Int($0.x)),\(Int($0.y))" } ?? "no chevron")
+            }
+            CraLog.note("refresh button \(label): sidebar=\(sidebar?.debugReloadGlyph ?? "-") toolbar=\(bar?.debugReloadSymbol ?? "-") "
+                + "spins=\(spins.isEmpty ? "none" : spins.joined(separator: ","))" + menu
+                + (dict["height"] != nil ? " height=\(String(format: "%.1f", sidebar?.debugReloadHeight ?? 0))" : ""))
+            return true
+        }
         if let id = dict["extensionToolbarClick"], let w = main.window,
            let bar = main.shell.focusedCard?.toolbarHost as? PaneToolbarView,
            let frame = bar.extensionButtonFrameOnScreen(id) {
@@ -116,6 +140,11 @@ extension AppDelegate {
         // floatingSidebarColour=<label> (#1304): the floating sidebar's colour as composited, and the ground under it.
         if let label = dict["floatingSidebarColour"] {
             CraLog.note("floating sidebar colour \(label): \(main.floatingSidebar?.colourReadout ?? "no controller") active=\(main.shell.windowActive ? 1 : 0)")
+            return true
+        }
+        // floatingSidebarBase=<label> (#1689): whether the opaque base is under the floating sidebar's capture.
+        if let label = dict["floatingSidebarBase"] {
+            CraLog.note("floating sidebar base \(label): \(main.floatingSidebar?.groundBaseReadout ?? "no controller")")
             return true
         }
         if let label = dict["floatingSidebarGround"] {
@@ -343,7 +372,7 @@ extension AppDelegate {
                 let p = NSPoint(x: xy[0], y: (w.contentView?.bounds.height ?? 0) - xy[1])
                 PointerHover.pointer = { win in win === w ? p : win.convertPoint(fromScreen: w.convertPoint(toScreen: p)) }
             } else {
-                PointerHover.pointer = PointerHover.realPointer
+                PointerHover.useRealPointer()
             }
             PointerHover.sweep(window: w)
             CraLog.note("hover pointer \(at)")
@@ -463,6 +492,14 @@ extension AppDelegate {
         if let v = dict["collapsePinned"] {
             let sid = store.focusedSpaceID
             if store.isPinnedCollapsed(sid) != (v == "1") { store.togglePinnedCollapsed(sid) }
+            return true
+        }
+        if let id = dict["pinBadge"] {
+            FavoritesGridView.debugPinBadge(id, text: dict["text"] ?? "", ui: main.sidebarUI, space: store.focusedSpaceID)
+            return true
+        }
+        if let id = dict["readPinBadge"] {
+            FavoritesGridView.debugPinBadge(id, text: nil, ui: main.sidebarUI, space: store.focusedSpaceID)
             return true
         }
         // favoritesGrids=<label> (#1077): how many Favorites grids live and how often they have synced.
@@ -617,7 +654,10 @@ extension AppDelegate {
             // input=<text>: typed into its field first, in place of what it held (Rename Space…).
             if let text = dict["input"] { dialog.input = text }
             let copied = MainWindowController.probeClipboard { dialog.select(index) }
-            CraLog.note("dialog \(dialog.title) answered \(button): \(copied)")
+            // A button that ends in "Default" (#1749's "Move to a space on Default") is quoted: "Default:" would read as a
+            // fault to every scenario's reject-log fault: (cra.log's "fault:" lines).
+            let shown = button.lowercased().hasSuffix("fault") ? "“\(button)”" : button
+            CraLog.note("dialog \(dialog.title) answered \(shown): \(copied)")
             return true
         }
         // permissionCard[=<button>]: the permission card up, where it sits on its page and
@@ -658,7 +698,7 @@ extension AppDelegate {
         }
         // tabMenu=<n>[&label=][&run=<row>]: the n-th listed tab's menu, see testTabMenu (#600).
         if let n = dict["tabMenu"].flatMap(Int.init) {
-            main.testTabMenu(n, label: dict["label"] ?? "\(n)", run: dict["run"], icons: dict["icons"] == "1")
+            main.testTabMenu(n, label: dict["label"] ?? "\(n)", run: dict["run"], icons: dict["icons"] == "1", show: dict["show"].flatMap(Double.init))
             return true
         }
         // splitMenu=<n>[&label=][&run=<row>]: the n-th split row's menu, from the top (#600).
@@ -799,10 +839,11 @@ extension AppDelegate {
             return true
         }
         // dropSplit=<text>[&link=1][&name=<link text>]&x=<0…1>&y=<0…1>: the tab whose URL holds the
-        // text (or a page's link to it) let go over the panes, at that fraction from their top left (#419).
+        // text (or a page's link to it) let go over the panes, at that fraction from their top left (#419). With
+        // held=1 it's only held there and taken away again: how the room for it slides open and shut (#1828).
         if let text = dict["dropSplit"] {
             main.splitDrop.test(text, link: dict["link"] != nil, name: dict["name"],
-                                x: Double(dict["x"] ?? "") ?? 0.5, y: Double(dict["y"] ?? "") ?? 0.5)
+                                x: Double(dict["x"] ?? "") ?? 0.5, y: Double(dict["y"] ?? "") ?? 0.5, hover: dict["held"] == "1")
             return true
         }
         // agentDownloadCancelEarly=<label>&url=<page>&file=<address>: an agent page (MCP's windowless tab) starts a

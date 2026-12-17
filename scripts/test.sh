@@ -37,6 +37,7 @@ suite "Web features check" python3 Tests/test_web_features.py
 suite "Harness list" python3 Tests/test_harnesses.py
 suite "CI workflow" python3 Tests/test_ci_workflow.py
 suite "Test runner (scripts/suites.py)" python3 Tests/test_suites.py
+suite "Virtual display wrapper" python3 Tests/test_virtual_display.py
 suite "Discord release post" python3 Tests/test_discord_release.py
 suite "Discord iPhone release post" python3 Tests/test_discord_release_ios.py
 suite "Notarize dist (#720)" scripts/test-notarize-dist.sh
@@ -56,6 +57,7 @@ suite "Scenario stalls" scripts/test-scenario-stalls.sh
 if [ "${1:-}" != core ]; then
   suite "Browser manager" Tests/test-browser-manager.sh
   suite "Filter group disclosure" scripts/test-filter-group-card.sh
+  suite "Settings switches" scripts/test-settings-switches.sh
   suite "Ask on Page DOM" scripts/test-ask-on-page-content.sh
   suite "Ask on Page quote scripts" scripts/test-ask-on-page-quotes.sh
   suite "Ask on Page service" scripts/test-ask-on-page-service.sh
@@ -95,6 +97,7 @@ if [ "${1:-}" != core ]; then
   suite "Tidy Tabs lifecycle" scripts/test-tidy-tabs.sh
   suite "DNS provider menu" scripts/test-dns-provider-menu.sh
   suite "Policies" scripts/test-policies.sh
+  suite "CloudKit sync mirror (#1670)" scripts/test-cloud-sync.sh
   suite "Import skipped list" scripts/test-skipped-list.sh
   suite "Import lists" scripts/test-import-list.sh
   suite "Content blocker" scripts/test-content-blocker.sh

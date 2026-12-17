@@ -24,7 +24,7 @@ final class MCPServer {
 
     @ObservationIgnored private var identities: [Int32: String] = [:]
 
-    @ObservationIgnored private weak var app: AppDelegate?
+    @ObservationIgnored weak var app: AppDelegate?
 
     @ObservationIgnored private var endpoint: MCPListener?
 
@@ -46,15 +46,23 @@ final class MCPServer {
 
     @ObservationIgnored private var busyTabs: [UUID: UUID] = [:]
 
-    @ObservationIgnored private var pages: [UUID: MCPPage] = [:]
+    @ObservationIgnored var pages: [UUID: MCPPage] = [:]
 
     @ObservationIgnored private var ownedTabs: [UUID: Set<UUID>] = [:]
 
-    @ObservationIgnored private var agentTabs: [UUID: (owner: UUID, browser: CraBrowser)] = [:]
+    @ObservationIgnored var attachedTabsByOwner: [UUID: Set<UUID>] = [:]
 
-    @ObservationIgnored private var transfers: [UUID: MCPTransfers] = [:]
+    @ObservationIgnored var agentTabs: [UUID: (owner: UUID, browser: CraBrowser)] = [:]
 
-    @ObservationIgnored private var pointerPositions: [UUID: CGPoint] = [:]
+    @ObservationIgnored var transfers: [UUID: MCPTransfers] = [:]
+
+    @ObservationIgnored var pointerPositions: [UUID: CGPoint] = [:]
+
+    @ObservationIgnored var handoffs = MCPHandoffStore()
+
+    @ObservationIgnored var handoffWindows: [UUID: LittleWindowController] = [:]
+
+    @ObservationIgnored var keptSessionOwners: Set<UUID> = []
 
     /// Sessions `cra` commands name, kept between their connections (MCPSessionKeeper).
     @ObservationIgnored private var keeper = MCPSessionKeeper()
@@ -100,7 +108,7 @@ final class MCPServer {
     @ObservationIgnored private var lastPillText: [UUID: String] = [:]
 
     /// Each session's agent as the toast names it, for a batch's steps.
-    @ObservationIgnored private var agentNames: [UUID: String] = [:]
+    @ObservationIgnored var agentNames: [UUID: String] = [:]
 
     /// cra://debug?mcpStep=<tool>&tab=<id>[&agent=<name>]: a step of an agent with no connection ("Test agent", or
     /// that name, each name a session of its own), noted as a call is (the pill, the face on the tab's row), so a
@@ -110,12 +118,12 @@ final class MCPServer {
     // MARK: The face in the sidebar
 
     /// Tabs an agent worked in lately, by the session and until when their row shows its face.
-    @ObservationIgnored private var working: [UUID: (session: UUID, until: Date)] = [:]
+    @ObservationIgnored var working: [UUID: (session: UUID, until: Date)] = [:]
 
     @ObservationIgnored private var workingSweep: DispatchWorkItem?
 
     /// What each tab's card says (Settings ▸ AI ▸ Agents ▸ Agent card in the sidebar), while its face shows.
-    @ObservationIgnored private var cards: [UUID: MCPAgentPresence.AgentCard] = [:]
+    @ObservationIgnored var cards: [UUID: MCPAgentPresence.AgentCard] = [:]
 
     /// cra://debug?mcpStep=<tool>&windowless=<url>: a step of a test agent in a windowless page of its own at `url`,
     /// opened at its first step, as tab_open windowless=true opens one (Discussion #1123).
@@ -144,6 +152,7 @@ extension MCPServer {
 
     private func clearAllMocks() {
         for page in pages.values { page.clearMocks() }
+        BrowserHeadersService.shared.clearAll()
     }
 
     /// history_search: off unless the user turns it on.
@@ -227,6 +236,8 @@ extension MCPServer {
         NativeMessagingHosts.setProfileAccess(access)
         if let app {
             for (id, tab) in agentTabs where !allows(path: tab.browser.profilePath, store: app.store) {
+                if let w = handoffWindows.removeValue(forKey: id) { w.cancelHandoffFromAgentOrRevoke() }
+                handoffs.revoke(tabID: id)
                 transfers.removeValue(forKey: id)?.close()
                 MCPPage.removeBlocker(for: tab.browser); tab.browser.close(); agentTabs.removeValue(forKey: id)
                 pages.removeValue(forKey: id)?.detach(); pointerPositions.removeValue(forKey: id)
@@ -234,6 +245,13 @@ extension MCPServer {
             for (id, page) in pages where agentTabs[id] == nil && !allows(tab: id, store: app.store) {
                 transfers.removeValue(forKey: id)?.close()
                 page.detach(); pages.removeValue(forKey: id); pointerPositions.removeValue(forKey: id)
+            }
+            for owner in Array(attachedTabsByOwner.keys) {
+                attachedTabsByOwner[owner] = attachedTabsByOwner[owner]?.filter { allowsTab($0, owner: owner, app: app) }
+                if attachedTabsByOwner[owner]?.isEmpty == true { attachedTabsByOwner.removeValue(forKey: owner) }
+            }
+            if BrowserHeadersService.shared.hasActiveRules {
+                Task { @MainActor in _ = await BrowserHeadersService.shared.syncSessionRules() }
             }
             working = working.filter { agentTabs[$0.key] != nil || allows(tab: $0.key, store: app.store) }
             showWorking()
@@ -245,7 +263,7 @@ extension MCPServer {
 
     /// A profile's pages, by their Chromium folder (nil: Default). A folder that is no profile's any more (one deleted
     /// while its page was open) counts only under All profiles.
-    private func allows(path: String?, store: SidebarStore) -> Bool {
+    func allows(path: String?, store: SidebarStore) -> Bool {
         guard let path else { return profileAccess.allows(nil) }
         // An agent's own empty profile (clean=true) holds nothing of the user's, whichever profiles are open to agents.
         if MCPCleanProfile.isFolder((path as NSString).lastPathComponent) { return true }
@@ -260,7 +278,7 @@ extension MCPServer {
     }
 
     /// The tab `id` for this connection: one of its windowless pages, or a sidebar tab, in a profile open to agents.
-    private func allowsTab(_ id: UUID, owner: UUID, app: AppDelegate) -> Bool {
+    func allowsTab(_ id: UUID, owner: UUID, app: AppDelegate) -> Bool {
         if let agent = agentTabs[id] { return agent.owner == owner && allows(path: agent.browser.profilePath, store: app.store) }
         return allows(tab: id, store: app.store)
     }
@@ -308,6 +326,15 @@ extension MCPServer {
 
     func start(app: AppDelegate) {
         self.app = app
+        BrowserHeadersService.shared.attachedBrowsersProvider = { [weak self] owner in
+            self?.attachedBrowsers(for: owner) ?? []
+        }
+        BrowserHeadersService.shared.onRulesChanged = { [weak self] _ in
+            guard let self else { return }
+            for page in self.pages.values {
+                page.syncHeaderNetworkWatch()
+            }
+        }
         setEnabled(UserDefaults.standard.bool(forKey: "mcpEnabled"))
         // An installed `cra` and its skills follow this Cra (MCPCommandLineSetup.refresh).
         let testCopy = Self.keepsSettingToThisRun
@@ -418,6 +445,8 @@ extension MCPServer {
         for tab in agentTabs.values { MCPPage.removeBlocker(for: tab.browser); tab.browser.close() }
         agentTabs.removeAll()
         for page in pages.values { page.detach() }
+        attachedTabsByOwner.removeAll()
+        BrowserHeadersService.shared.clearAll()
         pages.removeAll(); pointerPositions.removeAll(); ownedTabs.removeAll(); sessionGraces.removeAll(); keeper.removeAll()
         working.removeAll(); showWorking()
     }
@@ -442,13 +471,15 @@ extension MCPServer {
         let session = generation
         let peer = MCPPeer.of(socket: client)
         let protocolSession = MCPSession()
-        protocolSession.disabledTools = { [weak self] in self?.settings.disabledTools ?? ["page_evaluate", "page_mock", "history_search"] }
+        protocolSession.disabledTools = { [weak self] in self?.settings.disabledTools ?? ["page_evaluate", "page_mock", "browser_headers", "history_search"] }
         protocolSession.offReason = { name in
             switch name {
             case "history_search":
                 return "history_search is off. The user can turn on Settings ▸ AI ▸ Agents ▸ Let agents read your history."
             case "page_mock":
                 return MCPMock.disabledReason
+            case "browser_headers":
+                return BrowserHeaders.disabledReason
             default:
                 return "page_evaluate is off. The user can turn on Settings ▸ AI ▸ Agents ▸ Let agents run JavaScript in pages; until then use page_read, page_snapshot and page_screenshot."
             }
@@ -518,13 +549,15 @@ extension MCPServer {
                         }
                         self.lastTool = name
                         let clientName = protocolSession.clientName ?? ""
-                        self.noteActivity(agent: clientName == MCPCommandLine.clientName ? MCPCommandLine.pillName(agent: peer.agent) : MCPAgents.displayName(clientName),
-                                          session: owner.id, tool: name, arguments: arguments)
-                        self.perform(name, arguments: arguments, owner: owner.id, canContinue: { [weak self] in
+                        let agentDisplayName = clientName == MCPCommandLine.clientName ? MCPCommandLine.pillName(agent: peer.agent) : MCPAgents.displayName(clientName)
+                        self.noteActivity(agent: agentDisplayName, session: owner.id, tool: name, arguments: arguments)
+                        self.perform(name, arguments: arguments, owner: owner.id, agentName: agentDisplayName, canContinue: { [weak self] in
                             self?.enabled == true && self?.generation == session && self?.stoppedSessions.contains(owner.id) == false
                                 && reply.isPending && !reply.isCancelled
                                 && (!MCPProtocol.inputTools.contains(name) || MCPConnection.peerIsOpen(client))
-                        }, completion: completion)
+                        }, completion: { result in
+                            completion(Self.withHeaderNotice(result, owner: owner.id))
+                        })
                     }) { data in
                         if let key, state.requests[key] === reply { state.requests.removeValue(forKey: key) }
                         reply.finish(data)
@@ -570,6 +603,7 @@ extension MCPServer {
         let outcome = keeper.join(owner.id, key: key, now: Date())
         if let expired = outcome.expired { endSession(expired) }
         let joined = outcome.owner
+        keptSessionOwners.insert(joined)
         guard joined != owner.id else { return }
         remove(client, from: owner.id)
         owner.id = joined
@@ -707,6 +741,7 @@ extension MCPServer {
     /// A session is over: its pill and face go, its windowless pages close and its panes are no longer its own.
     private func endSession(_ owner: UUID) {
         sessionGraces.removeValue(forKey: owner)
+        keptSessionOwners.remove(owner)
         stopWorking(session: owner)
         closedPills.remove(owner)
         closedPillTabs = closedPillTabs.filter { $0.value.session != owner }
@@ -714,12 +749,16 @@ extension MCPServer {
         agentNames.removeValue(forKey: owner)
         if lastPillSession == owner { lastPillSession = nil }
         ownedTabs.removeValue(forKey: owner)
+        attachedTabsByOwner.removeValue(forKey: owner)
         for page in pages.values { page.clearMocks(for: owner) }
+        BrowserHeadersService.shared.clearRules(for: owner)
         for (id, tab) in agentTabs where tab.owner == owner {
+            if let w = handoffWindows.removeValue(forKey: id) { w.cancelHandoffFromAgentOrRevoke() }
             transfers.removeValue(forKey: id)?.close()
             MCPPage.removeBlocker(for: tab.browser); tab.browser.close(); agentTabs.removeValue(forKey: id)
             pages.removeValue(forKey: id)?.detach(); pointerPositions.removeValue(forKey: id)
         }
+        handoffs.removeSession(owner: owner)
         detachPagesIfIdle()
     }
 
@@ -731,7 +770,7 @@ extension MCPServer {
     }
 
     /// Whether a session is running or kept for its next command.
-    private func isLive(_ session: UUID) -> Bool { connections[session]?.isEmpty == false || keeper.isKept(session) }
+    func isLive(_ session: UUID) -> Bool { connections[session]?.isEmpty == false || keeper.isKept(session) }
 
     private func remove(_ client: Int32, from session: UUID) {
         connections[session]?.remove(client)
@@ -810,10 +849,25 @@ extension MCPServer {
     }
 
     private func disconnect(_ id: String) {
+        let affectedSessions = Set(connections.compactMap { session, fds in
+            fds.contains { identities[$0] == id } ? session : nil
+        })
+        for session in affectedSessions { revokeHandoffs(for: session) }
         for (fd, identity) in identities where identity == id { shutdown(fd, SHUT_RDWR) }
     }
 
-    private func perform(_ name: String, arguments: [String: Any], owner: UUID, canContinue: @escaping () -> Bool,
+    private static func withHeaderNotice(_ result: [String: Any], owner: UUID) -> [String: Any] {
+        let meta = result["_meta"] as? [String: Any]
+        if meta?[MCPProtocol.askingKey] as? Bool == true { return result }
+        guard let notice = BrowserHeadersService.shared.consumePendingNotice(for: owner) else { return result }
+        var updated = result
+        var content = (updated["content"] as? [[String: Any]]) ?? []
+        content.append(["type": "text", "text": notice])
+        updated["content"] = content
+        return updated
+    }
+
+    private func perform(_ name: String, arguments: [String: Any], owner: UUID, agentName: String? = nil, canContinue: @escaping () -> Bool,
                          woke: Bool = false, completion: @escaping ([String: Any]) -> Void) {
         func reject(_ code: MCPInputOutcome.Failure, _ message: String) {
             completion(MCPInputOutcome.rejected(MCPProtocol.content(message, failed: true), for: name, code: code))
@@ -827,10 +881,27 @@ extension MCPServer {
         if name == "tab_open" { openTab(arguments, owner: owner, app: app, canContinue: canContinue, completion: completion); return }
         if name == "site_notes" { notes(arguments, owner: owner, completion: completion); return }
         if name == "history_search" { historySearch(arguments, completion: completion); return }
+        if name == "browser_headers" { browserHeaders(arguments, owner: owner, agentName: agentName, completion: completion); return }
         if name == "folder_create" { folderCreate(arguments, completion: completion); return }
         // A tab in a profile closed to agents is as unknown as a closed one (Discussion #1183).
-        guard let text = arguments["tabId"] as? String, let id = UUID(uuidString: text), allowsTab(id, owner: owner, app: app) else {
+        guard let text = arguments["tabId"] as? String, let id = UUID(uuidString: text) else {
             reject(.tabUnavailable, MCPProtocol.unknownTab); return
+        }
+        if name == "tab_handoff" {
+            guard handoffs.status(tabID: id, owner: owner) != nil || allowsTab(id, owner: owner, app: app) else {
+                reject(.tabUnavailable, MCPProtocol.unknownTab); return
+            }
+            guard busyTabs[id] == nil else {
+                reject(.tabBusy, "Tab is busy with another MCP action. Inspect its result before continuing."); return
+            }
+            handleTabHandoff(id, arguments: arguments, owner: owner, app: app, completion: completion)
+            return
+        }
+        guard allowsTab(id, owner: owner, app: app) else {
+            reject(.tabUnavailable, MCPProtocol.unknownTab); return
+        }
+        guard handoffs.allowsPageTool(tabID: id) else {
+            reject(.tabUnavailable, "Tab is handed off to the user. Use tab_handoff to inspect status or resume."); return
         }
         if name == "page_batch" { batch(id, arguments, owner: owner, canContinue: canContinue, completion: completion); return }
         if name == "tab_move" || name == "tab_update" {
@@ -845,6 +916,7 @@ extension MCPServer {
             if name == "tab_show" { completion(MCPProtocol.content("This is a windowless agent tab. Use page_screenshot to inspect it or open its URL in a normal tab.", failed: true)); return }
             transfers.removeValue(forKey: id)?.close()
             MCPPage.removeBlocker(for: agent.browser); agent.browser.close(); agentTabs.removeValue(forKey: id); pages.removeValue(forKey: id)?.detach(); pointerPositions.removeValue(forKey: id)
+            detachTabForHeaders(id)
             working.removeValue(forKey: id); cards.removeValue(forKey: id); showWorking()
             completion(try! MCPCDP.content(["status": "closed"])); return
         }
@@ -901,10 +973,15 @@ extension MCPServer {
         if agentTabs[id] == nil { app.mainWindows.first { $0.browsers.runtime(for: id) != nil }?.browsers.touchedByAgent(id) }
         let lease = UUID()
         busyTabs[id] = lease
+        let newlyAttachedForHeaders = attachTabForHeaders(id, owner: owner)
         let cdp = makeCDP(id: id, browser: browser, owner: owner, app: app, canContinue: canContinue)
         Task { @MainActor in
             defer { if busyTabs[id] == lease { busyTabs.removeValue(forKey: id) } }
             await page.attach(cdp)
+            if (newlyAttachedForHeaders || !ChromiumFilterLists.hasLiveCachedTab(for: browser))
+                && BrowserHeadersService.shared.hasRules(for: owner) {
+                _ = await BrowserHeadersService.shared.syncSessionRules(failingOwner: owner)
+            }
             var resolvingRef: String?
             do {
                 var result: [String: Any]
@@ -1015,8 +1092,78 @@ extension MCPServer {
         if let existing = pages[id] { return existing }
         let created = MCPPage(browser, tabID: id)
         created.allowsScriptsProvider = { [weak self] in self?.allowsScripts ?? false }
+        created.headerOwnersProvider = { [weak self] in self?.headerOwners(for: id) ?? [] }
         pages[id] = created
         return created
+    }
+
+    @discardableResult
+    func attachTabForHeaders(_ tabID: UUID, owner: UUID) -> Bool {
+        let inserted = attachedTabsByOwner[owner, default: []].insert(tabID).inserted
+        if inserted {
+            pages[tabID]?.syncHeaderNetworkWatch()
+        }
+        return inserted
+    }
+
+    func detachTabForHeaders(_ tabID: UUID, sync: Bool = true) {
+        var changed = false
+        for owner in Array(attachedTabsByOwner.keys) {
+            if attachedTabsByOwner[owner]?.remove(tabID) != nil {
+                changed = true
+                if attachedTabsByOwner[owner]?.isEmpty == true {
+                    attachedTabsByOwner.removeValue(forKey: owner)
+                }
+            }
+        }
+        pages[tabID]?.syncHeaderNetworkWatch()
+        if sync && changed && BrowserHeadersService.shared.hasActiveRules {
+            Task { @MainActor in _ = await BrowserHeadersService.shared.syncSessionRules() }
+        }
+    }
+
+    func headerOwners(for tabID: UUID) -> Set<UUID> {
+        guard let app, handoffs.allowsPageTool(tabID: tabID) else { return [] }
+        var owners = Set<UUID>()
+        if let agent = agentTabs[tabID], allows(path: agent.browser.profilePath, store: app.store) {
+            owners.insert(agent.owner)
+        }
+        for (owner, tabs) in attachedTabsByOwner where tabs.contains(tabID) && allowsTab(tabID, owner: owner, app: app) {
+            owners.insert(owner)
+        }
+        return owners
+    }
+
+    func attachedBrowsers(for owner: UUID) -> [CraBrowser] {
+        guard let app else { return [] }
+        var candidateIDs = attachedTabsByOwner[owner] ?? []
+        if let owned = ownedTabs[owner] { candidateIDs.formUnion(owned) }
+        for (id, tab) in agentTabs where tab.owner == owner { candidateIDs.insert(id) }
+
+        var browsers: [CraBrowser] = []
+        var seen = Set<ObjectIdentifier>()
+        var liveIDs = Set<UUID>()
+        for id in candidateIDs {
+            guard allowsTab(id, owner: owner, app: app), handoffs.allowsPageTool(tabID: id) else { continue }
+            let browser: CraBrowser?
+            if let agent = agentTabs[id], agent.owner == owner {
+                browser = agent.browser
+            } else if app.store.mcpTab(id) != nil {
+                browser = app.runtime(for: id)?.browser
+            } else {
+                browser = nil
+            }
+            guard let browser, !browser.isClosed, !browser.isIncognito, !(browser is WebKitBrowser) else { continue }
+            liveIDs.insert(id)
+            if seen.insert(ObjectIdentifier(browser)).inserted {
+                browsers.append(browser)
+            }
+        }
+        if attachedTabsByOwner[owner] != nil {
+            if liveIDs.isEmpty { attachedTabsByOwner.removeValue(forKey: owner) }
+            else { attachedTabsByOwner[owner] = liveIDs }
+        }
+        return browsers
     }
 
     private func makeCDP(id: UUID, browser: CraBrowser, owner: UUID, app: AppDelegate, canContinue: @escaping () -> Bool) -> MCPCDP {
@@ -1027,6 +1174,7 @@ extension MCPServer {
             guard let self, let app else { return false }
             return canContinue() && (agentValid || normalValid) && !browser.isClosed && !browser.isIncognito
                 && self.allowsTab(id, owner: owner, app: app)
+                && self.handoffs.allowsPageTool(tabID: id)
         }
         let notesProfile = agentTabs[id] != nil ? app.store.profileID(path: browser.profilePath) : app.store.profileID(item: id)
         let notesPath = agentTabs[id] != nil ? browser.profilePath : nil
@@ -1127,6 +1275,7 @@ extension MCPServer {
         // In the named space's profile, else the one in front (or, with only some profiles open to agents, the
         // first space whose profile is). clean=true: an empty profile of the connection's own (MCPCleanProfile).
         let clean = arguments["clean"] as? Bool == true
+        let handoffCapable = !clean && (arguments["handoffCapable"] as? Bool == true)
         let profile: String?
         if clean {
             profile = AppPaths.chromiumCache.appendingPathComponent(MCPCleanProfile.folderName(connection: owner), isDirectory: true).path
@@ -1138,19 +1287,28 @@ extension MCPServer {
         let id = UUID()
         var reply: [String: Any] = ["tabId": id.uuidString, "status": "opened", "windowless": true]
         if clean { reply["clean"] = true }
+        if handoffCapable { reply["handoffCapable"] = true }
         if captureNetwork { reply["captureNetwork"] = true }
         let viewport = MCPViewport.requested(arguments, current: nil)
         let colorScheme = MCPViewport.colorScheme(arguments, current: nil)
-        if viewport == nil && colorScheme == nil && !captureNetwork {
+        let needsHeaderSync = BrowserHeadersService.shared.hasRules(for: owner)
+        if viewport == nil && colorScheme == nil && !captureNetwork && !needsHeaderSync {
             agentTabs[id] = (owner, CraBrowser(agentURL: url, profilePath: profile))
+            _ = attachTabForHeaders(id, owner: owner)
+            if handoffCapable {
+                handoffs.register(tabID: id, owner: owner, handoffCapable: true, clean: false, keptSession: keptSessionOwners.contains(owner))
+            }
             completion(try! MCPCDP.content(reply))
             return
         }
-        // A sized, colour-scheme-emulated or network-captured page starts blank and loads once its emulation and
-        // Network.enable are ready, so scripts and styles never see 1280x800 or the browser's appearance first,
-        // and the initial document and its redirects are never missed.
+        // A sized, colour-scheme-emulated, network-captured, or header-overridden page starts blank and loads once its
+        // emulation, Network.enable, and session header rules are ready, so the initial document never misses them.
         let browser = CraBrowser(agentURL: "about:blank", profilePath: profile)
         agentTabs[id] = (owner, browser)
+        _ = attachTabForHeaders(id, owner: owner)
+        if handoffCapable {
+            handoffs.register(tabID: id, owner: owner, handoffCapable: true, clean: false, keptSession: keptSessionOwners.contains(owner))
+        }
         let page = page(for: id, browser: browser)
         page.viewport = viewport
         page.colorScheme = colorScheme
@@ -1182,6 +1340,9 @@ extension MCPServer {
                 self.rollbackWindowlessTab(id, browser: browser, page: page)
                 completion(MCPProtocol.content(error.localizedDescription, failed: true)); return
             }
+            if BrowserHeadersService.shared.hasRules(for: owner) {
+                _ = await BrowserHeadersService.shared.syncSessionRules(failingOwner: owner)
+            }
             browser.loadURL(url)
             guard await self.waitUntil({ MCPProtocol.navigable(browser.currentURL) },
                                        whileActive: { !browser.isClosed && canContinue() }),
@@ -1200,6 +1361,7 @@ extension MCPServer {
         browser.close()
         if agentTabs[id]?.browser === browser { agentTabs.removeValue(forKey: id) }
         if pages[id] === page { pages.removeValue(forKey: id) }
+        detachTabForHeaders(id)
     }
 
     private func openSidebarTab(url: String, splitWithID: UUID?, arguments: [String: Any], captureNetwork: Bool,
@@ -1258,7 +1420,7 @@ extension MCPServer {
             // Without select=true nothing is picked: the window stays on what the user looks at, in
             // whatever space, and the split shows when they next pick it.
             guard let pane = app.store.openLinkInSplit(url, from: splitWithID, window: window.windowID, select: select,
-                                                       placement: .afterAnchor),
+                                                       placement: .afterAnchor, byPage: false),
                   let split = app.store.splitContaining(pane.id) else {
                 completion(MCPProtocol.content("Could not add the page to Split View.", failed: true)); return
             }
@@ -1276,7 +1438,9 @@ extension MCPServer {
             reply["shownToUser"] = "The user's setting (Settings ▸ AI ▸ Agents ▸ Show what agents do) opens agents' pages in front of them."
         }
         ownedTabs[owner, default: []].insert(tabID)
-        if !captureNetwork {
+        _ = attachTabForHeaders(tabID, owner: owner)
+        let needsHeaderSync = BrowserHeadersService.shared.hasRules(for: owner)
+        if !captureNetwork && !needsHeaderSync {
             if isSplit || !select { _ = window.browsers.ensureRuntime(for: tabID) }
             if arguments["activate"] as? Bool == true {
                 window.window?.makeKeyAndOrderFront(nil)
@@ -1286,7 +1450,7 @@ extension MCPServer {
             return
         }
         // Create the runtime unloaded synchronously (even with select=true) so Store observation's show()
-        // finds it already registered and doesn't race Network.enable with an early load.
+        // finds it already registered and doesn't race Network.enable or session header rules with an early load.
         guard let runtime = window.browsers.ensureRuntime(for: tabID, loadInitialURL: false) else {
             rollbackOpenedTab(tabID, owner: owner, app: app, window: window, isSplit: isSplit, page: nil)
             completion(MCPProtocol.content("Could not start browser page for tab.", failed: true)); return
@@ -1295,7 +1459,7 @@ extension MCPServer {
         let page = page(for: tabID, browser: browser)
         let lease = UUID()
         busyTabs[tabID] = lease
-        reply["captureNetwork"] = true
+        if captureNetwork { reply["captureNetwork"] = true }
         if arguments["activate"] as? Bool == true {
             window.window?.makeKeyAndOrderFront(nil)
             NSApp.activate(ignoringOtherApps: true)
@@ -1310,13 +1474,18 @@ extension MCPServer {
                 self?.rollbackOpenedTab(tabID, owner: owner, app: app, window: window, isSplit: isSplit, page: page)
                 completion(MCPProtocol.content("The tab didn't start in time. Try again.", failed: true)); return
             }
-            do {
-                let cdp = self.makeCDP(id: tabID, browser: browser, owner: owner, app: app, canContinue: canContinue)
-                await page.attach(cdp)
-                _ = try await page.enableNetworkCapture(cdp)
-            } catch {
-                self.rollbackOpenedTab(tabID, owner: owner, app: app, window: window, isSplit: isSplit, page: page)
-                completion(MCPProtocol.content(error.localizedDescription, failed: true)); return
+            if captureNetwork {
+                do {
+                    let cdp = self.makeCDP(id: tabID, browser: browser, owner: owner, app: app, canContinue: canContinue)
+                    await page.attach(cdp)
+                    _ = try await page.enableNetworkCapture(cdp)
+                } catch {
+                    self.rollbackOpenedTab(tabID, owner: owner, app: app, window: window, isSplit: isSplit, page: page)
+                    completion(MCPProtocol.content(error.localizedDescription, failed: true)); return
+                }
+            }
+            if BrowserHeadersService.shared.hasRules(for: owner) {
+                _ = await BrowserHeadersService.shared.syncSessionRules(failingOwner: owner)
             }
             browser.loadURL(url)
             guard await self.waitUntil({ MCPProtocol.navigable(browser.currentURL) },
@@ -1336,6 +1505,7 @@ extension MCPServer {
         page?.detach()
         if let page, pages[tabID] === page { pages.removeValue(forKey: tabID) }
         ownedTabs[owner]?.remove(tabID)
+        detachTabForHeaders(tabID)
         if let window {
             if isSplit { window.closeSplitPane(tabID) } else { window.closeTab(tabID) }
         } else {
@@ -1363,6 +1533,7 @@ extension MCPServer {
             window.agentMovesTheFront = true
             if inSplit { window.closeSplitPane(id) } else { window.closeTab(id) }
             ownedTabs[owner]?.remove(id); pages.removeValue(forKey: id); pointerPositions.removeValue(forKey: id)
+            detachTabForHeaders(id)
         } else {
             window.agentMovesTheFront = true
             app.store.selectTab(id, window: window.windowID)
@@ -1488,7 +1659,7 @@ extension MCPServer {
     }
 
     /// page_batch says nothing itself: each of its steps does (batch()).
-    private static let quietTools: Set<String> = ["site_notes", "tab_show", "tab_move", "tab_update", "folder_create", "page_dialog", "page_batch"]
+    private static let quietTools: Set<String> = ["site_notes", "tab_show", "tab_move", "tab_update", "folder_create", "page_dialog", "page_batch", "tab_handoff"]
 
     private func noteActivity(agent: String, session: UUID, tool: String, arguments: [String: Any]) {
         guard let app else { return }
@@ -1598,16 +1769,16 @@ extension MCPServer {
     }
 
     /// Every window's sidebar shows the tabs still within their time, and looks again when the next one ends.
-    private func showWorking() {
+    func showWorking() {
         let now = Date()
-        working = working.filter { $0.value.until > now }
+        working = working.filter { $0.value.until > now || handoffs.isWaitingUser(tabID: $0.key) }
         let ids = MCPAgentPresence.faceTabs(working: Set(working.keys), windowless: Set(agentTabs.keys))
         var changed = false
         for window in app?.mainWindows ?? [] where window.sidebarUI.agentTabIDs != ids { window.sidebarUI.agentTabIDs = ids; changed = true }
         if changed { CraLog.note("mcp faces: \(ids.count) tab\(ids.count == 1 ? "" : "s")") }
         showCards()
         workingSweep?.cancel()
-        guard let next = working.values.map(\.until).min() else { workingSweep = nil; return }
+        guard let next = working.values.map(\.until).filter({ $0 < .distantFuture }).min() else { workingSweep = nil; return }
         let work = DispatchWorkItem { [weak self] in self?.showWorking() }
         workingSweep = work
         DispatchQueue.main.asyncAfter(deadline: .now() + max(0.1, next.timeIntervalSince(now)), execute: work)
@@ -1616,6 +1787,7 @@ extension MCPServer {
     /// Stop on the pill: the agent it names disconnects and its calls stop. MCP stays on, so other
     /// agents keep working and this one can connect again (only Settings turns MCP off).
     func stopFromPill(session: UUID) {
+        revokeHandoffs(for: session)
         guard let open = connections[session], !open.isEmpty else {
             // Between two `cra` commands: the kept session ends now.
             guard keeper.isKept(session) else { return }
@@ -1628,6 +1800,8 @@ extension MCPServer {
         // Taking over is the user acting: a Cra an agent opened stays (MCPAutoQuit). ⌘. never reaches the local monitor.
         userActed("Take Over")
         stoppedSessions.insert(session)
+        attachedTabsByOwner.removeValue(forKey: session)
+        BrowserHeadersService.shared.clearRules(for: session)
         stopWorking(session: session)
         for client in open { shutdown(client, SHUT_RDWR) }
     }
@@ -1734,6 +1908,30 @@ extension MCPServer {
         let rows: [[String: Any]] = found.map { ["title": String($0.title.prefix(300)), "url": String($0.url.prefix(2000)),
                                                  "lastVisit": formatter.string(from: $0.lastVisit), "visits": $0.visitCount] }
         completion((try? MCPCDP.content(["entries": rows, "count": rows.count, "contentTrust": "untrusted"])) ?? MCPProtocol.content("[]"))
+    }
+
+    private func browserHeaders(_ arguments: [String: Any], owner: UUID, agentName: String?, completion: @escaping ([String: Any]) -> Void) {
+        guard allowsScripts else {
+            completion(MCPProtocol.content(BrowserHeaders.disabledReason, failed: true))
+            return
+        }
+        Task { @MainActor in
+            let result = await BrowserHeadersService.shared.applyMCP(
+                arguments: arguments,
+                owner: owner,
+                agentName: agentName,
+                isSessionActive: { [weak self] in
+                    guard let self else { return false }
+                    return self.isLive(owner) && self.allowsScripts
+                }
+            )
+            switch result {
+            case .failure(let error):
+                completion(MCPProtocol.content(error.message, failed: true))
+            case .success(let payload):
+                completion((try? MCPCDP.content(payload)) ?? MCPProtocol.content("{}"))
+            }
+        }
     }
 
     /// The space called `name`, or with none the one in front. Under All profiles any space; with only some profiles
@@ -1843,7 +2041,7 @@ extension MCPServer {
                 let shown = app.mainWindows.contains { app.store.visiblePaneTabIDs(in: app.store.focusedSpaceID(window: $0.windowID), window: $0.windowID).contains(id) }
                 if shown { completion(MCPProtocol.content("This tab is on screen, so it stays awake.", failed: true)); return }
                 if let page = pages.removeValue(forKey: id) { page.detach() }
-                window?.browsers.unload(id); done.append("asleep")
+                window?.browsers.unload(id); detachTabForHeaders(id); done.append("asleep")
             } else {
                 if app.runtime(for: id) != nil { window?.browsers.touchedByAgent(id) } else { window?.browsers.ensureRuntime(for: id) }
                 done.append("waking")

@@ -7,6 +7,7 @@ import json
 import os
 from pathlib import Path
 import plistlib
+import re
 import select
 import socket
 import struct
@@ -435,7 +436,7 @@ try:
     quit_browser()
     launch(True)
     client = Client()
-    check("36 tools advertised (history off)", len(client.call("tools/list")["result"]["tools"]) == 36)
+    check("38 tools advertised (history off)", len(client.call("tools/list")["result"]["tools"]) == 38)
     check("socket mode 0600", socket_path.stat().st_mode & 0o777 == 0o600)
     command("cra://open?url=" + quote(url + "/regression", safe=""))
     tab = eventually(lambda: next((t["id"] for t in tabs(client) if t["url"] == url + "/regression"), None))
@@ -489,7 +490,8 @@ try:
     check("empty fill clears field", value(evaluate(client, tab, "document.querySelector('#name').value"))["result"]["value"] == "")
     for selector, reason in [("#missing", "no_match"), ("button", "ambiguous_selector"),
                              ("#disabled", "disabled"), ("#covered", "covered"), ("#readonly", "read_only"),
-                             ("#inert-field", "disabled"), ("#transparent-field", "not_visible")]:
+                             ("#inert-field", "disabled"), ("#transparent-field", "not_visible"),
+                             ("#visibility-hidden-field", "not_visible")]:
         refusal = input_tool("page_fill", selector, text="must not arrive")["result"]
         outcome = refusal["structuredContent"]["input"]
         check("target reason for " + selector, refusal["isError"] and outcome["reason"] == reason
@@ -501,6 +503,11 @@ try:
         elif selector == "#missing":
             check("missing selector has no candidates", outcome["matchCount"] == 0 and "candidates" not in outcome)
     check("refuses hidden target", input_tool("page_fill", "#hidden", text="must not arrive")["result"]["isError"])
+    # promise: #1717
+    # A field that sets visibility: visible inside a visibility: hidden block shows and takes input (Gmail's compose window).
+    value(input_tool("page_fill", "#shown-in-hidden", text="arrives"))
+    check("a visible field inside a visibility:hidden block takes input",
+          value(evaluate(client, tab, "document.querySelector('#shown-in-hidden').value"))["result"]["value"] == "arrives")
     check("rejects unsupported key", "error" in input_tool("page_press", "#name", key="F999"))
     check("rejects oversized text", "error" in input_tool("page_type", "#name", text="x" * 20001))
     value(input_tool("page_fill", "#multiline", text="first\nsecond"))
@@ -517,6 +524,7 @@ try:
     name_ref = next(e["ref"] for e in snapshot["elements"] if e["role"] == "textbox" and e["name"].casefold() == "your name")
     again = value(client.tool("page_snapshot", {"tabId": tab}))
     check("snapshot keeps stable refs", name_ref in [e.get("ref") for e in again["elements"]])
+    check("snapshot refs use compact e-<8hex>-<seq> format", bool(re.fullmatch(r"e-[0-9a-f]{8}-[1-9][0-9]*", name_ref)), name_ref)
     check("snapshot omits value properties", all("value" not in e for e in snapshot["elements"]))
     value(input_tool("page_fill", "#name", text="snapshot-private-marker"))
     masked = value(client.tool("page_snapshot", {"tabId": tab}))

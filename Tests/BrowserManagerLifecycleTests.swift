@@ -370,6 +370,9 @@ enum BrowserManagerLifecycleTests {
         await snapshotCase()
         loadingTabCase()
         themeDataCase()
+        adoptedStyleCase()
+        pageStyleRefreshCase()
+        await canvasFallbackAfterBoostOffCase()
         keptLightCase()
         keptLightSkippedWhenEngineHandlesAdaptiveDarkCase()
         boostAfterLateAddressCase()
@@ -1886,14 +1889,14 @@ enum BrowserManagerLifecycleTests {
         let redirected = manager.ensureRuntime(for: store.createTab(url: "https://www.google.com/url?q=https://example.test/linked").id)!.browser
         manager.browser(redirected, didChangeCommittedLoad: true)
         redirected.navigate(to: "https://example.test/linked")
-        expect(boostSheet(redirected)?.contains("h1 { color: red }") == true && redirected.scripts == ["window.boosted = 1"],
+        expect(boostSheet(redirected)?.contains("h1 { color: red }") == true && redirected.scripts.map(boostBody) == ["window.boosted = 1"],
                "a page reached through a redirect gets its own site's boost once its address arrives")
         expect(redirected.boostTint == "0.7,0.125,0.27,0.5,0.108,0.838", "and the engine the boosted site's colours")
 
         // Within the page, an address of its own (pushState) styles nothing again: the boost's script runs once.
         let sheets = redirected.isolatedParams.filter { $0.contains("adoptedStyleSheets") }.count
         redirected.navigate(to: "https://example.test/linked#more")
-        expect(redirected.scripts == ["window.boosted = 1"] && redirected.isolatedParams.filter { $0.contains("adoptedStyleSheets") }.count == sheets,
+        expect(redirected.scripts.map(boostBody) == ["window.boosted = 1"] && redirected.isolatedParams.filter { $0.contains("adoptedStyleSheets") }.count == sheets,
                "the page's own address change on its site doesn't run the boost again")
 
         // A new load's address before it commits (a typed address) waits for that load's commit.
@@ -1907,7 +1910,7 @@ enum BrowserManagerLifecycleTests {
         popup.currentURL = ""
         manager.browser(popup, didChangeCommittedLoad: true)
         popup.navigate(to: "https://example.test/popup")
-        expect(boostSheet(popup)?.contains("h1 { color: red }") == true && popup.scripts == ["window.boosted = 1"],
+        expect(boostSheet(popup)?.contains("h1 { color: red }") == true && popup.scripts.map(boostBody) == ["window.boosted = 1"],
                "a link's popup on a boosted site gets the boost")
     }
 
@@ -1964,6 +1967,11 @@ enum BrowserManagerLifecycleTests {
         manager.closeAll()
     }
 
+    /// A boost's script as the page got it, without the line in front that keeps it to its own site (Boost.script, #1740).
+    private static func boostBody(_ script: String) -> String {
+        script.hasPrefix("if ((h => h.startsWith(") ? String(script.drop { $0 != "\n" }.dropFirst()) : script
+    }
+
     /// Arc's "Allow websites to get your theme data" (on by default): each page that commits gets the
     /// space's palette as `--arc-palette-*` variables from Cra's world; off, pages get none.
     @MainActor
@@ -1997,11 +2005,107 @@ enum BrowserManagerLifecycleTests {
         expect(rt.browser.replies.contains { $0.method == isolatedProbe }
                && rt.browser.isolatedParams.contains { $0.contains("__craBoost") && $0.contains("h1 { color: red }") }
                && !rt.browser.isolatedParams.contains { $0.contains("__craBoostCanvas") }
-               && rt.browser.scripts.last == "window.boosted = 1",
-               "a boosted site's page gets its CSS and script, with no Canvas fallback for a boost without a filter")
+               && rt.browser.scripts.last.map(boostBody) == "window.boosted = 1",
+               "a boosted site's page gets its CSS and script (run only on its own site, #1740), with no Canvas fallback for a boost without a filter")
         expect(rt.browser.boostTint == "0.7,0.125,0.27,0.5,0.108,0.838", "and the engine its colours, drawn around images (#602)")
         BrowserManager.boostFor = nil
         manager.closeAll()
+    }
+
+    // promise: #1739
+    /// What the filter lists hide follows them live (refreshElementHiding), and a boost's edits reach its site's pages
+    /// and no others (reapplyBoosts): PageStyle, which a Little Window's page shares with a tab's.
+    @MainActor
+    private static func pageStyleRefreshCase() {
+        let store = SidebarStore()
+        let manager = BrowserManager(store: store, favicons: FaviconCache(), container: NSView())
+        defer { BlockLists.shared.styles = [:]; BlockLists.shared.procedurals = [:]; BrowserManager.boostFor = nil; manager.closeAll() }
+        let rt = manager.ensureRuntime(for: store.createTab(url: "https://hide.test/a").id)!
+        rt.browser.navigate(to: "https://hide.test/a")
+        let sheets = { rt.browser.isolatedParams.filter { $0.contains("__craListFilters") } }
+        let procedural = { rt.browser.isolatedParams.filter { $0.contains("cra-procedural:") } }
+        BlockLists.shared.styles["hide.test"] = ".promo-slot { display: none !important; }"
+        BlockLists.shared.procedurals["hide.test"] = ["div:has-text(Sponsored)"]
+        manager.browser(rt.browser, didChangeCommittedLoad: true)
+        expect(sheets().count == 1 && sheets()[0].contains("@layer cra-list-filters") && sheets()[0].contains(".promo-slot"),
+               "a committed page gets its site's hiding, in Cra's layer")
+        expect(procedural().count == 1 && procedural()[0].contains("Sponsored"), "and its procedural hiding")
+        BlockLists.shared.styles = [:]
+        BlockLists.shared.procedurals = [:]
+        manager.refreshElementHiding()
+        expect(sheets().count == 2 && !sheets()[1].contains(".promo-slot"), "lists that no longer hide anything there take the sheet back")
+        expect(procedural().count == 2 && !procedural()[1].contains("Sponsored"), "and the procedural hiding")
+        manager.refreshElementHiding()
+        expect(sheets().count == 2 && procedural().count == 2, "once taken back, a refresh runs nothing more")
+        BrowserManager.boostFor = { url, _ in url.contains("hide.test") ? (css: "html { filter: invert(1) }", js: "", tint: nil) : nil }
+        manager.reapplyBoosts(host: "other.test")
+        expect(!rt.browser.isolatedParams.contains { $0.contains("__craBoost") }, "another site's boost leaves the page alone")
+        manager.reapplyBoosts(host: "hide.test")
+        expect(rt.browser.isolatedParams.contains { $0.contains("__craBoost") && $0.contains("invert(1)") }, "its site's boost goes on the page")
+        expect(rt.browser.isolatedParams.contains { $0.contains("__craBoostCanvas") }, "and a filter asks whether the page needs the Canvas background")
+    }
+
+    // promise: #1741
+    /// A filtered boost asks once whether the page needs Cra's Canvas background, and the answer can come seconds later
+    /// (after the page's load). If the boost was switched off, or edited to drop its filter, by then, the answer adds no
+    /// Canvas background to a page that no longer has the boost. It's kept for the document, so the filter coming back
+    /// gets the background without asking again (#846).
+    @MainActor
+    private static func canvasFallbackAfterBoostOffCase() async {
+        let store = SidebarStore()
+        let manager = BrowserManager(store: store, favicons: FaviconCache(), container: NSView())
+        defer { BrowserManager.boostFor = nil; manager.closeAll() }
+        let rt = manager.ensureRuntime(for: store.createTab(url: "https://slow.test/a").id)!
+        let filtered: (String, Bool) -> (css: String, js: String, tint: String?)? = { url, _ in
+            url.contains("slow.test") ? (css: "html { filter: invert(1) }", js: "", tint: nil) : nil
+        }
+        let canvasOn = { rt.browser.isolatedParams.filter { $0.contains("__craBoostCanvas") && $0.contains("Canvas !important") }.count }
+        let probes = { rt.browser.isolatedParams.filter { $0.contains("__craBoostCanvas") && $0.contains("getComputedStyle") }.count }
+        for (change, later) in [("switched off", nil), ("edited to drop its filter", "h1 { color: red }")] as [(String, String?)] {
+            BrowserManager.boostFor = nil
+            rt.browser.navigate(to: "https://slow.test/a")
+            manager.browser(rt.browser, didChangeCommittedLoad: true)
+            BrowserManager.boostFor = filtered
+            manager.reapplyBoosts(host: "slow.test")
+            guard let probe = rt.browser.replies.firstIndex(where: { $0.params.contains("__craBoostCanvas") && $0.params.contains("getComputedStyle") }) else {
+                expect(false, "a filtered boost asks whether the page needs the Canvas background"); return
+            }
+            let before = canvasOn(), asked = probes()
+            BrowserManager.boostFor = later.map { css in { url, _ in url.contains("slow.test") ? (css: css, js: "", tint: nil) : nil } }
+            manager.reapplyBoosts(host: "slow.test")
+            rt.browser.replies.remove(at: probe).completion(#"{"result":{"type":"string","value":"yes"}}"#, nil)
+            await drainMainQueue()
+            expect(canvasOn() == before, "a boost \(change) before the Canvas check answered gets no Canvas background")
+            BrowserManager.boostFor = filtered
+            manager.reapplyBoosts(host: "slow.test")
+            expect(canvasOn() == before + 1 && probes() == asked, "its filter back, the page gets the background from the kept answer")
+        }
+    }
+
+    // promise: #1739
+    /// A Little Window's page moved into a tab brings what was put on it (PageStyle): its boost's script doesn't run
+    /// again, and its theme data becomes the tab's space's, which takes back what the Little Window's space gave it.
+    @MainActor
+    private static func adoptedStyleCase() {
+        let store = SidebarStore()
+        let origin = BrowserManager(store: store, favicons: FaviconCache(), container: NSView())
+        let manager = BrowserManager(store: store, favicons: FaviconCache(), container: NSView())
+        BrowserManager.boostFor = { url, _ in url.contains("example.test") ? (css: "h1 { color: red }", js: "window.boosted = 1", tint: nil) : nil }
+        defer { BrowserManager.boostFor = nil; store.settings.shareThemeWithWebsites = true; manager.closeAll(); origin.closeAll() }
+        let id = store.createTab(url: "https://example.test/moved").id
+        let browser = origin.ensureRuntime(for: id)!.browser
+        _ = origin.release(id)
+        browser.navigate(to: "https://example.test/moved")
+        let style = PageStyle()
+        style.committed(browser, settings: PageStyle.Settings(blockCookieBanners: false, removesAdblockWarnings: false, keptLightCSS: { _ in "" },
+                                                              cookieBannerCSS: { nil }, themeCSS: { ":root { --arc-palette-title: #0A0D4BFF; }" }))
+        expect(browser.scripts.map(boostBody).filter { $0 == "window.boosted = 1" }.count == 1, "the Little Window's page ran its boost's script")
+        store.settings.shareThemeWithWebsites = false
+        let rt = manager.adopt(browser, for: id, style: style)
+        expect(rt.style === style, "the tab keeps the page's PageStyle")
+        expect(browser.scripts.map(boostBody).filter { $0 == "window.boosted = 1" }.count == 1, "and doesn't run the boost's script again")
+        expect(browser.lastIsolatedParams.contains("__craArcTheme") && !browser.lastIsolatedParams.contains("--arc-palette-title"),
+               "the tab's space gives no theme data here, so what the Little Window's gave is taken back")
     }
 
     /// #869: a page opened from a link (a pop-up with no address yet, or Google's `/url?q=` hop)
@@ -2023,10 +2127,10 @@ enum BrowserManagerLifecycleTests {
         expect(boostSheet() == nil, "the redirector's page gets no boost")
         rt.browser.navigate(to: "https://www.scaler.test/problems/151")
         expect(boostSheet()?.contains(".day { display: none") == true
-               && rt.browser.scripts.filter { $0 == "window.boosted = 1" }.count == 1,
+               && rt.browser.scripts.map(boostBody).filter { $0 == "window.boosted = 1" }.count == 1,
                "the boosted site's page gets its zaps once its address comes")
         rt.browser.navigate(to: "https://www.scaler.test/problems/49")
-        expect(rt.browser.scripts.filter { $0 == "window.boosted = 1" }.count == 1, "a later address on the same site doesn't run the script again")
+        expect(rt.browser.scripts.map(boostBody).filter { $0 == "window.boosted = 1" }.count == 1, "a later address on the same site doesn't run the script again")
         BrowserManager.boostFor = nil
         manager.closeAll()
     }
@@ -4657,6 +4761,20 @@ enum BrowserManagerLifecycleTests {
                "a loaded page lets its profile's imported Web Store copies install from the store (#203)")
         expect(ExtensionStore.shared.sharedProfiles == ["Default"],
                "and brings its profile's shared extensions up to date: one a profile lacks is installed as it loads (#595)")
+        // A container tab's page (#1535): its container's one folder gets the profiles' extensions (Macstein23, Discord 15 Dec
+        // 2026: 1Password in a container), and the profile's own steps are left to the profile's tabs.
+        let work = TabContainer(name: "Work", color: .orange)
+        let boxed = store.createTab(url: url).id
+        store.itemContainers[boxed] = work
+        let inBox = manager.ensureRuntime(for: boxed)!
+        ExtensionStore.shared.webStoreProfiles = []
+        ExtensionStore.shared.sharedProfiles = []
+        manager.browser(inBox.browser, didFinishLoadingURL: url, title: "Options", statusCode: 200)
+        expect(ExtensionStore.shared.containerFolders == [work.directoryName],
+               "a container tab's loaded page brings the container's folder the profiles' extensions")
+        expect(ExtensionStore.shared.webStoreProfiles.isEmpty && ExtensionStore.shared.sharedProfiles.isEmpty,
+               "and leaves the profile's imported copies and shared extensions to the profile's own tabs")
+        store.itemContainers = [:]
         manager.browser(rt.browser, didFailLoadingURL: url, errorCode: -20)
         clock.advance(by: 0.25)
         expect(rt.browser.loads.count == ExtensionPageRetry.attempts + 1, "a page that loaded starts counting again")

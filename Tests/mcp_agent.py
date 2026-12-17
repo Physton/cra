@@ -79,6 +79,17 @@ def eventually(predicate, timeout=15):
 class Fixture(http.server.BaseHTTPRequestHandler):
     def do_GET(self):
         path = self.path.split("?")[0]
+        if path == "/api/headers-echo":
+            req_headers = {k.lower(): v for k, v in self.headers.items()}
+            payload = json.dumps({"headers": req_headers}).encode()
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("X-Origin-Resp", "original")
+            self.send_header("X-Custom-Secret", "hdr_test_secret")
+            self.send_header("Content-Length", str(len(payload)))
+            self.end_headers()
+            self.wfile.write(payload)
+            return
         if path == "/api/binary":
             self.send_response(200)
             self.send_header("Content-Type", "application/octet-stream")
@@ -543,16 +554,17 @@ try:
     check("dismissing the re-prompted agent closes its connection", eventually(lambda: auto.proc.poll() is not None))
 
     advertised = client.call("tools/list")["result"]["tools"]
-    check("36 tools advertised (history off)", len(advertised) == 36 and any(t["name"] == "page_mock" for t in advertised), [tool["name"] for tool in advertised])
+    check("38 tools advertised (history off)", len(advertised) == 38 and any(t["name"] == "page_mock" for t in advertised) and any(t["name"] == "tab_handoff" for t in advertised) and any(t["name"] == "browser_headers" for t in advertised), [tool["name"] for tool in advertised])
     command("cra://debug?mcpScripts=off")
-    eventually(lambda: len(client.call("tools/list")["result"]["tools"]) == 34)
+    eventually(lambda: len(client.call("tools/list")["result"]["tools"]) == 35)
     off_names = [t["name"] for t in client.call("tools/list")["result"]["tools"]]
-    check("page_evaluate and page_mock are off unless the user turns scripts on",
-          "page_evaluate" not in off_names and "page_mock" not in off_names
+    check("script-gated tools are off unless the user turns scripts on",
+          "page_evaluate" not in off_names and "page_mock" not in off_names and "browser_headers" not in off_names
           and "page_evaluate is off" in failure(client.tool("page_evaluate", tabId="x", expression="1"))
-          and "page_mock is off" in failure(client.tool("page_mock", tabId="x", action="list")))
+          and "page_mock is off" in failure(client.tool("page_mock", tabId="x", action="list"))
+          and "browser_headers is off" in failure(client.tool("browser_headers", action="list")))
     command("cra://debug?mcpScripts=on")
-    eventually(lambda: len(client.call("tools/list")["result"]["tools"]) == 36)
+    eventually(lambda: len(client.call("tools/list")["result"]["tools"]) == 38)
     def js(tab, expression):
         return value(client.tool("page_evaluate", tabId=tab, expression=expression))["result"].get("value")
     def events(tab):
@@ -1552,6 +1564,96 @@ try:
     check("sidebar tab with active mock closes cleanly", value(client.tool("tab_close", tabId=mock_tab)).get("status") == "closed")
     check("closed mocked tab is no longer reachable", "No tab with that tabId" in failure(client.tool("page_mock", tabId=mock_tab, action="list")))
 
+    # browser_headers: explicit domains, security guardrails, per-tab session isolation, rollback, side-scoped unredaction, no disk storage, clear.
+    check("browser_headers set requires explicit domains",
+          "domains is required" in failure(client.tool("browser_headers", action="set", requestHeaders={"X-Canary-Env": "canary-missing"})))
+    check("browser_headers blocks forbidden transport, credential, and security headers on both sides",
+          all("blocked" in failure(client.tool("browser_headers", action="set", domains=["*"], requestHeaders={h: "bad"}))
+              for h in ("Cookie", "Host", "Origin", "Referer", "Sec-Fetch-Site", "sec-ch-ua"))
+          and all("blocked" in failure(client.tool("browser_headers", action="set", domains=["*"], responseHeaders={h: "bad"}))
+                  for h in ("Set-Cookie", "Content-Security-Policy", "Content-Security-Policy-Report-Only",
+                            "Access-Control-Allow-Origin", "Access-Control-Allow-Credentials", "Access-Control-Expose-Headers",
+                            "X-Frame-Options", "X-Content-Type-Options", "Permissions-Policy", "Strict-Transport-Security",
+                            "Cross-Origin-Opener-Policy", "Cross-Origin-Embedder-Policy",
+                            "Cross-Origin-Resource-Policy", "Clear-Site-Data", "Location", "Refresh")))
+    hdr_set = value(client.tool(
+        "browser_headers",
+        action="set",
+        id="e2e",
+        domains=["*"],
+        requestHeaders={"X-Canary-Env": "canary-e2e", "X-Custom-Secret": "dummy-req-secret"},
+        responseHeaders={"X-Origin-Resp": "overridden"},
+    ))
+    check("browser_headers set confirms DNR apply synchronously",
+          hdr_set.get("applied") is True and hdr_set.get("ruleCount") == 1, hdr_set)
+    hdr_tab = value(client.tool("tab_open", url=url + "/index.html?hdr=1"))["tabId"]
+    value(client.tool("page_wait", tabId=hdr_tab, url=url + "/index.html?hdr=1"))
+    value(client.tool("page_network", tabId=hdr_tab))
+    hdr_echo = js(hdr_tab, "fetch('/api/headers-echo?step=1').then(r => r.json())")
+    check("browser_headers injects request header immediately without delay",
+          isinstance(hdr_echo, dict) and hdr_echo.get("headers", {}).get("x-canary-env") == "canary-e2e", hdr_echo)
+    hdr_reqs = eventually(lambda: [r for r in value(client.tool("page_network", tabId=hdr_tab))["requests"] if "/api/headers-echo?step=1" in r["url"]])
+    hdr_detail = value(client.tool("page_network", tabId=hdr_tab, id=hdr_reqs[-1]["id"]))
+    check("browser_headers overrides response header and unredacts only the side the agent set",
+          hdr_detail.get("requestHeaders", {}).get("x-canary-env") == "canary-e2e"
+          and hdr_detail.get("requestHeaders", {}).get("x-custom-secret") == "dummy-req-secret"
+          and hdr_detail.get("responseHeaders", {}).get("x-origin-resp") == "overridden"
+          and hdr_detail.get("responseHeaders", {}).get("x-custom-secret") == "…"
+          and "hdr_test_secret" not in json.dumps(hdr_detail),
+          hdr_detail)
+    other_client = Client("preapproved-agent")
+    try:
+        # A sidebar tab in the same profile, as the user's own tabs are, not a windowless page.
+        other_tab = value(other_client.tool("tab_open", url=url + "/index.html?hdr=other"))["tabId"]
+        value(other_client.tool("page_wait", tabId=other_tab, url=url + "/index.html?hdr=other"))
+        other_echo = value(other_client.tool("page_evaluate", tabId=other_tab, expression="fetch('/api/headers-echo?step=other').then(r => r.json())"))["result"]["value"]
+        other_resp = value(other_client.tool("page_evaluate", tabId=other_tab, expression="fetch('/api/headers-echo?step=other2').then(r => r.headers.get('x-origin-resp'))"))["result"]["value"]
+        check("browser_headers rules stay scoped to the owning session's tabs",
+              "x-canary-env" not in other_echo.get("headers", {}) and other_resp == "original",
+              (other_echo, other_resp))
+        value(other_client.tool("tab_close", tabId=other_tab))
+    finally:
+        other_client.close()
+    rules_file = profile / "NetworkFilters/rules.json"
+    check("browser_headers rules are never written to NetworkFilters/rules.json",
+          not rules_file.exists() or ("x-canary-env" not in rules_file.read_text() and "headerRules" not in rules_file.read_text()))
+    # The header bridge talks only to Cra's own native hosts (children of the Cra process). Another
+    # process of the same user, like this test, is dropped as it connects, before it can answer a
+    # tab probe or be sent the sentinel (PR #1721).
+    bridge_paths = [p for p in (Path(tempfile.gettempdir()) / f"cra-hdr-{process.pid}.sock",
+                                *profile.rglob(f"hdr-{process.pid}.sock")) if p.exists()]
+    check("the header bridge socket is there while rules are active", bool(bridge_paths), str(tempfile.gettempdir()))
+    stranger = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    stranger.settimeout(5)
+    try:
+        stranger.connect(str(bridge_paths[0]))
+        stranger_read = stranger.recv(4)
+    except socket.timeout:
+        stranger_read = "kept open"
+    except ConnectionResetError:
+        stranger_read = b""
+    finally:
+        stranger.close()
+    check("the header bridge drops a same-user process that Cra didn't start", stranger_read == b"", repr(stranger_read))
+    bad_err = failure(client.tool("browser_headers", action="set", id="bad-filter", domains=["*"], urlFilter="||*", requestHeaders={"X-Bad": "1"}))
+    hdr_list = value(client.tool("browser_headers", action="list"))
+    check("browser_headers rolls back a rejected DNR rule and preserves existing rules",
+          bool(bad_err) and [r["id"] for r in hdr_list.get("rules", [])] == ["e2e"] and not hdr_list.get("conflicts"),
+          (bad_err, hdr_list))
+    hdr_clear = value(client.tool("browser_headers", action="clear"))
+    check("browser_headers clear confirms removal",
+          hdr_clear.get("applied") is True and hdr_clear.get("ruleCount") == 0, hdr_clear)
+    value(client.tool("page_network", tabId=hdr_tab, clear=True))
+    hdr_after_clear = js(hdr_tab, "fetch('/api/headers-echo?step=2').then(async r => ({body: await r.json(), resp: r.headers.get('x-origin-resp')}))")
+    hdr_after_reqs = eventually(lambda: [r for r in value(client.tool("page_network", tabId=hdr_tab))["requests"] if "/api/headers-echo?step=2" in r["url"]])
+    hdr_after_detail = value(client.tool("page_network", tabId=hdr_tab, id=hdr_after_reqs[-1]["id"]))
+    check("cleared browser_headers stops injecting, restores origin response header, and resumes redaction",
+          "x-canary-env" not in hdr_after_clear.get("body", {}).get("headers", {})
+          and hdr_after_clear.get("resp") == "original"
+          and hdr_after_detail.get("responseHeaders", {}).get("x-origin-resp") == "…",
+          (hdr_after_clear, hdr_after_detail))
+    check("browser_headers test tab closes cleanly", value(client.tool("tab_close", tabId=hdr_tab)).get("status") == "closed")
+
     # Opt-in pre-navigation capture on tab_open (normal, split, and windowless clean+viewport) and page_navigate.
     cap_open = value(client.tool("tab_open", url=url + "/pre-capture-redirect?token=start_secret", captureNetwork=True))
     cap_tab = cap_open["tabId"]
@@ -1972,8 +2074,13 @@ try:
     # steps in a shown tab had the whole pill, so a step out of sight shrinks it). The copy may be on screen by now
     # (activate=true above brings it forward), and an agent's tab the user watches keeps the whole pill (#1161), so
     # nobody watches here.
-    command("cra://debug?mcpWatched=never")
-    time.sleep(.5)
+    def set_watched(mode):
+        marker = "mcp watched: " + mode
+        before = (folder / "browser.log").read_text(errors="replace").count(marker)
+        command("cra://debug?mcpWatched=" + mode)
+        eventually(lambda: (folder / "browser.log").read_text(errors="replace").count(marker) > before)
+
+    set_watched("never")
     out_of_sight = value(client.tool("tab_open", url=url + "/agent.html?out-of-sight"))["tabId"]
     value(client.tool("page_click", tabId=out_of_sight, selector="#bottom"))
     looks = [l for l in (folder / "browser.log").read_text(errors="replace").splitlines() if "mcp pill look:" in l]
@@ -1984,14 +2091,15 @@ try:
     # by a smooth scroll the user can follow (not a jump), and a wheel scroll is paced under the
     # cursor. This copy is behind other apps, so the shown tab is counted as watched.
     value(client.tool("tab_show", tabId=tab))
-    command("cra://debug?mcpWatched=on")
+    set_watched("on")
     js(tab, "scrollTo(0, 0); window.scrolls = []; addEventListener('scroll', () => window.scrolls.push(Math.round(scrollY))); 1")
+    watched_log_start = len((folder / "browser.log").read_text(errors="replace"))
     value(client.tool("page_click", tabId=tab, selector="#bottom"))
-    log = (folder / "browser.log").read_text(errors="replace")
+    watched_log = (folder / "browser.log").read_text(errors="replace")[watched_log_start:]
     check("a watched click below the fold still clicks", "bottom clicked" in events(tab)[-1:])
-    check("the cursor shows over the watched tab", "mcp cursor: shown over the watched tab" in log)
+    check("the cursor shows over the watched tab", "mcp cursor: shown over the watched tab" in watched_log)
     check("a watched page scrolls to a target out of view, with the cursor on it",
-          "mcp cursor: the page scrolls to the target" in log and "mcp cursor: scrolling" in log)
+          "mcp cursor: the page scrolls to the target" in watched_log and "mcp cursor: scrolling" in watched_log)
     scrolls = js(tab, "window.scrolls")
     check("the watched scroll is smooth, not one jump", len(set(scrolls)) >= 4, scrolls)
     js(tab, "window.scrolls = []; 1")
@@ -2003,8 +2111,7 @@ try:
     pill_log = lambda: (folder / "browser.log").read_text(errors="replace")
     check("the tab the user looks at gets the whole pill", "mcp pill look: full" in pill_log())
     # A step in a tab out of sight: back to the face; a click on the face opens the whole pill.
-    command("cra://debug?mcpWatched=never")
-    time.sleep(.5)
+    set_watched("never")
     faces = pill_log().count("mcp pill look: face")
     out_of_sight = value(client.tool("tab_open", url=url + "/agent.html?out-of-sight-again"))["tabId"]
     value(client.tool("page_click", tabId=out_of_sight, selector="#bottom"))
@@ -2013,7 +2120,7 @@ try:
     command("cra://debug?mcpPill=open")
     check("a click on the face opens the whole pill",
           eventually(lambda: "mcp pill: opened from the face" in pill_log() and pill_log().count("mcp pill look: full") > fulls))
-    command("cra://debug?mcpWatched=off")
+    set_watched("off")
     # The ×: the pill stays away while this agent works on, and ⌘. still takes over.
     command("cra://debug?mcpPill=close")
     check("the × puts the pill away", eventually(lambda: "mcp pill: closed until the session ends" in pill_log()))

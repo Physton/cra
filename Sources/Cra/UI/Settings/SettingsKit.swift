@@ -1,3 +1,4 @@
+import AppKit
 import SwiftUI
 
 /// Geometry of Arc 1.172.2's Settings window, measured on 11 and 12 Nov 2026 from its window captures and
@@ -24,7 +25,6 @@ enum SettingsMetrics {
     static let cardRowInset: CGFloat = 10
     static let cardRowHeight: CGFloat = 36
     static let controlHeight: CGFloat = 24
-    static let switchSize = CGSize(width: 36, height: 16)
 }
 
 /// Arc's Settings colours as they read in its window captures (raw Display P3 bytes, dark and light). The
@@ -50,42 +50,19 @@ enum SettingsPalette {
     static let selectedTabBorder = dynamic(dark: white(0.12), light: p3(255, 255, 255))
     /// A chosen row of a list (the profiles).
     static let selectedRow = dynamic(dark: white(0.1), light: black(0.06))
-    static let switchOff = dynamic(dark: white(0.22), light: p3(224, 224, 224))
-    static let knobOn = dynamic(dark: p3(223, 235, 255), light: p3(255, 255, 255))
-    static let knobOff = dynamic(dark: p3(200, 200, 205), light: p3(255, 255, 255))
 }
 
 extension Color {
-    /// Arc's blue (a chosen tab, a switch that is on): the system's own.
-    static let settingsBlue = Color(nsColor: .systemBlue)
+    /// The system's accent colour (a chosen tab, a chosen choice), as Arc's Settings and every macOS app show it (#1772).
+    static let settingsAccent = Color(nsColor: .controlAccentColor)
     static let settingsWindow = Color(nsColor: SettingsPalette.window)
     static let settingsHairline = Color(nsColor: SettingsPalette.hairline)
 }
 
-/// Arc's switch: 36 × 16 pt, a round knob 3 pt inside the track.
-struct SettingsSwitchStyle: ToggleStyle {
-    func makeBody(configuration: Configuration) -> some View {
-        let size = SettingsMetrics.switchSize
-        Button { configuration.isOn.toggle() } label: {
-            Capsule()
-                .fill(configuration.isOn ? Color.settingsBlue : Color(nsColor: SettingsPalette.switchOff))
-                .overlay(alignment: configuration.isOn ? .trailing : .leading) {
-                    Circle()
-                        .fill(Color(nsColor: configuration.isOn ? SettingsPalette.knobOn : SettingsPalette.knobOff))
-                        .frame(width: size.height - 3, height: size.height - 3)
-                        .padding(1.5)
-                }
-                .frame(width: size.width, height: size.height)
-                .animation(.easeOut(duration: 0.12), value: configuration.isOn)
-                .contentShape(Rectangle())
-        }
-        .buttonStyle(.plain)
-        .accessibilityRepresentation { Toggle(isOn: configuration.$isOn) { configuration.label } }
-    }
-}
-
-extension ToggleStyle where Self == SettingsSwitchStyle {
-    static var arcSwitch: SettingsSwitchStyle { SettingsSwitchStyle() }
+/// The macOS switch, small, in the system's accent colour, as Arc 1.17x's Settings use (#1772). Cra drew its own 36 × 16 pt
+/// capsule in a fixed blue, so the accent chosen in System Settings never showed.
+extension View {
+    func settingsSwitch() -> some View { toggleStyle(.switch).controlSize(.small) }
 }
 
 private extension View {
@@ -300,9 +277,8 @@ struct SettingsSwitchRow<Picture: View, Below: View>: View {
     var body: some View {
         SettingsFeatureRow(title, detail: detail, picture: { picture }, trailing: {
             Toggle(title, isOn: Binding(get: { isOn && enabled }, set: { isOn = $0 }))
-                .toggleStyle(.arcSwitch).labelsHidden()
+                .settingsSwitch().labelsHidden()
                 .disabled(!enabled)
-                .opacity(enabled ? 1 : 0.5)
         }, below: { below })
     }
 }
@@ -384,7 +360,7 @@ struct SettingsSwitchLine<Note: View>: View {
             }
         } trailing: {
             Toggle(title, isOn: Binding(get: { isOn && enabled }, set: { isOn = $0 }))
-                .toggleStyle(.arcSwitch).labelsHidden()
+                .settingsSwitch().labelsHidden()
                 .disabled(!enabled).opacity(enabled ? 1 : 0.5)
         }
         .environment(\.settingsRowTitle, title)
@@ -464,7 +440,7 @@ struct SettingsTileRow: View {
                 Text(title).font(.system(size: 13))
             }
         } trailing: {
-            Toggle(title, isOn: $isOn).toggleStyle(.arcSwitch).labelsHidden()
+            Toggle(title, isOn: $isOn).settingsSwitch().labelsHidden()
         }
         .environment(\.settingsRowTitle, title)
         .settingsSearchTarget(title)
@@ -623,6 +599,36 @@ extension View {
     }
 }
 
+/// How many lines each probed label takes, for `cra://debug?settingsLabels`: a short name squeezed onto two lines by
+/// the control beside it (Tab size's "Corners" came out as "Corner" over "s").
+@MainActor
+enum SettingsLabelLines {
+    private(set) static var lines: [String: Int] = [:]
+    static func set(_ name: String, _ count: Int) { lines[name] = count }
+    static func remove(_ name: String) { lines[name] = nil }
+}
+
+private struct SettingsLabelLinesProbe: ViewModifier {
+    let name: String
+    let fontSize: CGFloat
+
+    func body(content: Content) -> some View {
+        content
+            .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { height in
+                let line = NSLayoutManager().defaultLineHeight(for: .systemFont(ofSize: fontSize))
+                SettingsLabelLines.set(name, max(1, Int((height / line).rounded())))
+            }
+            .onDisappear { SettingsLabelLines.remove(name) }
+    }
+}
+
+extension View {
+    /// Records how many lines this label takes, set in the system font at `fontSize`, for `SettingsLabelLines`.
+    func settingsLabelLines(_ name: String, fontSize: CGFloat) -> some View {
+        modifier(SettingsLabelLinesProbe(name: name, fontSize: fontSize))
+    }
+}
+
 private struct SettingsSearchTarget: ViewModifier {
     let title: String
     @Environment(\.settingsHighlight) private var highlight
@@ -634,7 +640,7 @@ private struct SettingsSearchTarget: ViewModifier {
             .onDisappear { SettingsShownRows.disappeared(title) }
             .background {
                 RoundedRectangle(cornerRadius: SettingsMetrics.cardCorner, style: .continuous)
-                    .fill(Color.settingsBlue.opacity(lit ? 0.18 : 0))
+                    .fill(Color.settingsAccent.opacity(lit ? 0.18 : 0))
                     .animation(.easeOut(duration: lit ? 0.15 : 0.6), value: lit)
             }
             .id(settingsSearchAnchor(title))

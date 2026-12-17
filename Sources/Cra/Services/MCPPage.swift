@@ -139,8 +139,10 @@ final class MCPPage {
     private var styleCSSEnabled = false
     private var styleSheets: [String: MCPStyles.StyleSheetMeta] = [:]
     private var networkLog = MCPNetworkLog()
+    private var networkRequestURLs: [String: String] = [:]
     private var mockLifecycle = MCPMockLifecycle()
     var allowsScriptsProvider: () -> Bool = { false }
+    var headerOwnersProvider: () -> Set<UUID> = { [] }
     /// Image pixels per CSS pixel of the last inline viewport page_screenshot; x/y arguments use the same pixels.
     var screenshotScale = 1.0
     /// The size a windowless page lays out at (tab_open width/height, page_viewport), nil for its 1280x800.
@@ -253,6 +255,13 @@ final class MCPPage {
             MainActor.assumeIsolated { self?.event(method, params, id: id) }
         }
         _ = try? await cdp.call("Page.enable", cleanup: true)
+        if BrowserHeadersService.shared.hasRules(forAny: headerOwnersProvider()) && !(browser is WebKitBrowser) {
+            let first = networkUsers.isEmpty
+            networkUsers.insert("headers")
+            if first && !networkLog.isCapturing {
+                _ = try? await cdp.call("Network.enable", ["maxTotalBufferSize": 0, "maxResourceBufferSize": 0], timeout: 2, cleanup: true)
+            }
+        }
         // The size and colour scheme its agent asked for, again: a DevTools host that lost the page (a prerendered page swapped in) lost them.
         if reapplyEmulation {
             if viewport != nil { try? await applyViewport(cdp: cdp) }
@@ -281,6 +290,7 @@ final class MCPPage {
         Self.dialogWaiters.removeValue(forKey: ObjectIdentifier(browser))
         Self.fileChoosers.removeValue(forKey: ObjectIdentifier(browser))
         clearMocks()
+        networkRequestURLs.removeAll()
         guard !browser.isClosed else { return }
         if !browser.isAgent { browser.sendDevToolsMethod("Emulation.setFocusEmulationEnabled", params: #"{"enabled":false}"#) { _, _ in } }
         if viewport != nil {
@@ -344,7 +354,9 @@ final class MCPPage {
         case "Page.fileChooserOpened":
             guard let object = Self.json(params), let node = object["backendNodeId"] as? Int else { return }
             Self.fileChoosers[id] = (node, object["mode"] as? String == "selectMultiple")
-        case "Network.requestWillBeSent", "Network.responseReceived", "Network.loadingFinished", "Network.loadingFailed":
+        case "Network.requestWillBeSent", "Network.requestWillBeSentExtraInfo",
+             "Network.responseReceived", "Network.responseReceivedExtraInfo",
+             "Network.loadingFinished", "Network.loadingFailed":
             if (networkLog.isCapturing || !networkUsers.isEmpty), let object = Self.json(params) { networkEvent(method, object) }
         case "Runtime.consoleAPICalled" where capturingConsole:
             guard let object = Self.json(params) else { return }
@@ -849,6 +861,32 @@ final class MCPPage {
             browserClosed: browser.isClosed,
             allowsScripts: allowsScriptsProvider()
         ))
+    }
+
+    /// Clears armed mocks, disables network/console capture, and wipes retained logs before user handoff.
+    func clearAndPauseObservation() {
+        clearMocks()
+        if networkLog.isCapturing || !networkUsers.isEmpty {
+            networkUsers.removeAll()
+            networkLog.stopCapture()
+            if !browser.isClosed {
+                browser.sendDevToolsMethod("Network.disable", params: "{}") { _, _ in }
+            }
+        }
+        networkLog.clearAll()
+        if !browser.isClosed {
+            browser.sendDevToolsMethod("Runtime.discardConsoleEntries", params: "{}") { _, _ in }
+            browser.sendDevToolsMethod("Log.clear", params: "{}") { _, _ in }
+        }
+        if capturingConsole {
+            capturingConsole = false
+            releaseObjects(console.releaseAllLiveObjects())
+            if !browser.isClosed {
+                browser.sendDevToolsMethod("Runtime.disable", params: "{}") { _, _ in }
+                browser.sendDevToolsMethod("Log.disable", params: "{}") { _, _ in }
+            }
+        }
+        releaseObjects(console.clearAll())
     }
 
     private func mock(_ arguments: [String: Any], cdp: MCPCDP, allowsScripts: Bool, owner: UUID?) async throws -> [String: Any] {
@@ -1770,10 +1808,74 @@ final class MCPPage {
         }
     }
 
+    func syncHeaderNetworkWatch() {
+        guard attached, !(browser is WebKitBrowser), !browser.isClosed else { return }
+        if BrowserHeadersService.shared.hasRules(forAny: headerOwnersProvider()) {
+            let first = networkUsers.isEmpty
+            networkUsers.insert("headers")
+            if first && !networkLog.isCapturing {
+                browser.sendDevToolsMethod("Network.enable", params: #"{"maxTotalBufferSize":0,"maxResourceBufferSize":0}"#) { _, _ in }
+            }
+        } else {
+            stopNetwork("headers")
+        }
+    }
+
     private func networkEvent(_ method: String, _ object: [String: Any]) {
-        guard object["requestId"] is String else { return }
+        guard let requestID = object["requestId"] as? String else { return }
         lastNetworkEvent = .now
-        networkLog.recordEvent(method: method, params: object)
+        if method == "Network.requestWillBeSent",
+           let reqURL = (object["request"] as? [String: Any])?["url"] as? String {
+            if networkRequestURLs.count >= 1000 { networkRequestURLs.removeAll() }
+            networkRequestURLs[requestID] = reqURL
+        }
+        let url = (object["request"] as? [String: Any])?["url"] as? String
+            ?? (object["response"] as? [String: Any])?["url"] as? String
+            ?? networkRequestURLs[requestID]
+        let owners = headerOwnersProvider()
+        let visible = (!owners.isEmpty && url != nil)
+            ? BrowserHeadersService.shared.visibleHeaders(forURL: url!, owners: owners)
+            : .empty
+        // Recorded while capturing and while an action watches the network: a click's change
+        // report reads its form posts from here (mcp_agent "a click reports its form post").
+        networkLog.recordEvent(
+            method: method,
+            params: object,
+            extraVisibleRequestHeaders: visible.request,
+            extraVisibleResponseHeaders: visible.response
+        )
+        if !owners.isEmpty, BrowserHeadersService.shared.hasRules(forAny: owners), let url {
+            if method == "Network.requestWillBeSentExtraInfo",
+               let headers = object["headers"] as? [String: Any] {
+                BrowserHeadersService.shared.recordWireHeaders(
+                    target: .request,
+                    headers: headers,
+                    url: url,
+                    profilePath: browser.profilePath,
+                    tabOwners: owners
+                )
+            } else if method == "Network.responseReceived",
+                      let response = object["response"] as? [String: Any],
+                      response["fromDiskCache"] as? Bool != true,
+                      response["fromPrefetchCache"] as? Bool != true,
+                      response["fromServiceWorker"] as? Bool != true,
+                      let headers = response["headers"] as? [String: Any],
+                      !headers.isEmpty {
+                let status = (response["status"] as? Int) ?? (response["status"] as? NSNumber)?.intValue ?? 0
+                if status != 0 && status != 304 {
+                    BrowserHeadersService.shared.recordWireHeaders(
+                        target: .response,
+                        headers: headers,
+                        url: url,
+                        profilePath: browser.profilePath,
+                        tabOwners: owners
+                    )
+                }
+            }
+        }
+        if method == "Network.loadingFinished" || method == "Network.loadingFailed" {
+            networkRequestURLs.removeValue(forKey: requestID)
+        }
     }
 
     private func networkList(writesOnly: Bool, failedOnly: Bool, resourceTypes: [String]?, clear: Bool, cdp: MCPCDP) async throws -> [String: Any] {

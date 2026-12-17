@@ -151,7 +151,7 @@ enum SidebarMenus {
         guard let item = store.item(id), let tab = item.tab else { return menu }
         let open = store.isSelected(id, window: ui.windowID)
         add(menu, action: "copyURL", "Copy Link") { copy(CleanURL.withoutTrackers(tab.url)) }
-        let web = URL(string: CleanURL.withoutTrackers(tab.url)).flatMap { $0.scheme?.hasPrefix("http") == true ? $0 : nil }
+        let web = SerializedURL.parse(CleanURL.withoutTrackers(tab.url)).flatMap { $0.scheme?.hasPrefix("http") == true ? $0 : nil }
         if let web { SharePicker.addMenu(to: menu, url: web) }
         // Arc's Share on an easel copied an arc.net link; Cra's carries the easel after its # (EaselShare).
         if let easel = Easel.id(fromURL: tab.url) {
@@ -260,9 +260,10 @@ enum SidebarMenus {
 
     /// Move to Container ▸ (#1535, not in Arc; Firefox's and Ardia's tab containers): No Container, then each container with
     /// its colour, ✓ on the tab's, then New Container. The page loads again in the container's own cookies and storage.
+    /// Only in a space on Default: a space on a profile has none, as in Arc (Discussion #1749), and incognito none either.
     private static func containerItems(_ menu: NSMenu, _ ids: [UUID], list: SpaceListView) {
         let store = list.store
-        guard ids.contains(where: { !store.isIncognito(item: $0) }) else { return }
+        guard ids.contains(where: { store.offersContainers(item: $0) }) else { return }
         let sub = submenu(menu, "Move to Container")
         let own = ids.first.flatMap { store.container(ofItem: $0)?.id }
         let offered = store.containersForMenu
@@ -773,7 +774,7 @@ enum SidebarMenus {
         // No shortcut glyphs: every pane has this submenu, and the keys act on the focused one.
         add(menu, "Separate from Split View") { store.separateFromSplit(id) }
         menu.addItem(.separator())
-        if let url = URL(string: CleanURL.withoutTrackers(tab.url)), url.scheme?.hasPrefix("http") == true {
+        if let url = SerializedURL.parse(CleanURL.withoutTrackers(tab.url)), url.scheme?.hasPrefix("http") == true {
             SharePicker.addMenu(to: menu, url: url)
         }
         add(menu, tab.muted ? "Unmute" : "Mute", enabled: tab.muted || ui.audibleTabIDs.contains(id)) {

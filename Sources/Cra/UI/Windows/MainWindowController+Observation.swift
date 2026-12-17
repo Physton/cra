@@ -23,6 +23,9 @@ extension MainWindowController {
             _ = TidyTabsService.shared.modelAvailable
             _ = PowerSource.shared.onBattery
             _ = PowerSource.shared.lowBattery
+            _ = BrowserHeadersService.shared.store
+            _ = BrowserHeadersService.shared.conflicts
+            _ = BrowserHeadersService.shared.bannerDismissed
         } onChange: { [weak self] in
             Task { @MainActor in
                 self?.refresh()
@@ -87,6 +90,7 @@ extension MainWindowController {
             FavoritesGridView.densityChanged()
             SpaceDockView.densityChanged()
             NowPlayingIslandCardView.densityChanged()
+            SidebarURLPill.densityChanged()
         }
         // Its extensions belong to the space's profile.
         if siteControlCenter.isShown, siteControlCenterSpaceID != space.id { siteControlCenter.close() }
@@ -122,6 +126,7 @@ extension MainWindowController {
         if shell.edgeToEdge != store.settings.edgeToEdgeContent { shell.edgeToEdge = store.settings.edgeToEdgeContent }
         shell.edgeToEdgeRoundedCorners = store.settings.edgeToEdgeRoundedCorners
         shell.pageMargin = store.settings.pageMargin
+        shell.cornerRoundness = store.settings.tabSize.roundness
         shell.sidePanelLook = ExtensionSidePanelLook(headerAbove: store.settings.sidePanelHeaderAbove)
         if shell.sidebarSide != store.settings.sidebarSide { moveSidebar(to: store.settings.sidebarSide) }
         // Before setPanes: a pane whose page is not live yet gets its bar colour now, not white.
@@ -149,6 +154,7 @@ extension MainWindowController {
         }
         syncVideoSpaceStandIns()
         syncElsewhereStandIns()
+        askAboutContainerTabsSoon()
         sidebarUI.splitPaneIDs = panes.count > 1 ? panes : []
         // Arc keeps the find bar with the tab it was opened on: it goes when you switch away (before
         // browsers.show, so the old page stops finding) and comes back when you return.
@@ -174,6 +180,10 @@ extension MainWindowController {
         sidePanel.followSelectedTab()
         // One pill per window (#579): the whole pill only over the agent's tab, from the moment it is in front.
         followAgentPill()
+        shell.updateHeaderOverrideBanner(
+            summary: isIncognito ? nil : BrowserHeadersService.shared.bannerSummary,
+            dismissed: BrowserHeadersService.shared.bannerDismissed
+        )
         shell.layoutContentChildren()
         floatingSidebar?.finishMaterialHandoff(to: space.id)
         // A pill per page (#1123), after the layout: each agent tab's pill over its pane as the panes now lie, or away.
@@ -420,6 +430,8 @@ extension MainWindowController {
         }
         let place = parent.isFolder ? (parent.title ?? "folder") : (store.isPinned(tab.id) ? "Pinned" : "Today")
         CraLog.note("dropLink: opened \(link.url) in \(place) at \(parent.children.firstIndex(of: tab.id) ?? -1)")
+        // The row's title before the page loads (#1800): "" leaves it to the page.
+        CraLog.note("dropLink: titled \"\(tab.tab?.savedTitle ?? "")\"")
     }
 
     /// `cra://debug?pickedMenu=<n>`: picks the focused space's first n listed tabs, as ⌘-click does,
@@ -463,7 +475,8 @@ extension MainWindowController {
     /// name in edit if the row opened one. `group`: the n-th Tidy Tabs header's menu. `run=Color <name>` picks a color
     /// from a group's swatches (Open folders on cards), as a click on it does; `run=Color custom` presses the ring after
     /// them, which opens its picker beside the group.
-    func testTabMenu(_ n: Int, label: String, run: String?, icons: Bool = false, split: Bool = false, folder: Bool = false, group: Bool = false) {
+    func testTabMenu(_ n: Int, label: String, run: String?, icons: Bool = false, split: Bool = false, folder: Bool = false, group: Bool = false,
+                     show: TimeInterval? = nil) {
         let kind = group ? "group menu" : folder ? "folder menu" : split ? "split menu" : "tab menu"
         func rows(in v: NSView) -> [SidebarRowView] {
             if let r = v as? TabRowView, !split, !folder, !group { return [r] }
@@ -504,6 +517,16 @@ extension MainWindowController {
         }
         guard let menu else { CraLog.note("\(kind) \(label): no menu"); return }
         CraLog.note("\(kind) \(label): \(Self.menuReadout(menu))")
+        // show=<seconds>: the menu on screen at the row for that long, as a right-click opens it, for a picture of it.
+        if let show {
+            let close = Timer(timeInterval: show, repeats: false) { _ in menu.cancelTracking() }
+            RunLoop.main.add(close, forMode: .eventTracking)
+            DispatchQueue.main.async {
+                CraLog.note("\(kind) \(label) shown")
+                menu.popUp(positioning: nil, at: NSPoint(x: row.bounds.midX, y: row.bounds.midY), in: row)
+            }
+            return
+        }
         // Every row, submenus' rows too at any depth (a live folder's Pull Requests ▸ Single Sign-On ▸ Required, #1279).
         func flat(_ m: NSMenu) -> [NSMenuItem] { m.items.flatMap { [$0] + ($0.submenu.map(flat) ?? []) } }
         for item in flat(menu) where item.title == "Single Sign-On" {
@@ -774,70 +797,35 @@ extension MainWindowController {
         if sidebarUI.canGoForward != (b?.canGoForward ?? false) { sidebarUI.canGoForward = b?.canGoForward ?? false }
         let loading = b?.showsPageLoading ?? false
         if sidebarUI.isLoading != loading { sidebarUI.isLoading = loading }
-        shell.setLoading(LoadingIndicator.Phase(isLoading: loading, committed: b?.hasCommittedLoad ?? false),
-                         tab: browsers.visibleTabID)
+        syncLoadingBar()
         let themeColor = browsers.visibleRuntime?.themeColor ?? ""
         if sidebarUI.pageThemeColor != themeColor { sidebarUI.pageThemeColor = themeColor }
         // A colour read while the page is up (its load ended, a reload) reaches the sidebar too.
         if syncPageTint() { refreshSpaceAppearance(for: focusedSpace) }
         for (id, rt) in browsers.runtimes where sidebarUI.progress[id] != rt.progress { sidebarUI.progress[id] = rt.progress }
         syncNavStates(browsers.visibleTabIDs)
-        syncSlowResponse()
     }
 
-    /// The front tab still waiting for its first response after ten seconds says so in the toast,
-    /// with Stop Loading (SlowResponseNotice, GitHub #256). Runs on every page event and when the
-    /// front tab's notice falls due.
-    private func syncSlowResponse() {
+    /// The bar pulses its pill until a load has run LoadingIndicator.trackDelay, then widens into the sweeping track,
+    /// whether or not the page answered, as Arc's does (#942). Each tab keeps its own clock, so the window shows a tab it
+    /// comes to as far along as that tab's load; a check is due when the shown pill is to widen.
+    func syncLoadingBar() {
         let now = app.composition.clock.now
-        var next: [UUID: SlowResponseNotice] = [:]
+        var next: [UUID: LoadingIndicator.Clock] = [:]
+        var shown: LoadingIndicator.Clock.Update?
         for (id, rt) in browsers.runtimes {
-            var n = slowResponses[id] ?? SlowResponseNotice()
-            n.update(LoadingIndicator.Phase(isLoading: rt.browser.isLoading, committed: rt.browser.hasCommittedLoad),
-                     navigation: rt.browser.navigationStarts, now: now)
-            next[id] = n
+            var c = loadingClocks[id] ?? LoadingIndicator.Clock()
+            let u = c.update(isLoading: rt.browser.showsPageLoading, now: now)
+            next[id] = c
+            if id == browsers.visibleTabID { shown = u }
         }
-        slowResponses = next
-        let id = browsers.visibleTabID
-        let notice = id.flatMap { next[$0] }
-        slowResponseCheck?.cancel()
-        slowResponseCheck = nil
-        if let due = notice?.showsAt, due > now {
-            slowResponseCheck = app.composition.clock.after(due.timeIntervalSince(now)) { [weak self] in self?.syncSlowResponse() }
+        loadingClocks = next
+        loadingBarCheck?.cancel()
+        loadingBarCheck = nil
+        if let due = shown?.recheck {
+            loadingBarCheck = app.composition.clock.after(due) { [weak self] in self?.syncLoadingBar() }
         }
-        if let id, notice?.isShown(at: now) == true {
-            if slowResponseToastTab != id { showSlowResponse(id) }
-        } else if let shown = slowResponseToastTab {
-            slowResponseToastTab = nil
-            CraLog.note("page \(slowResponseLogHost(shown)) no longer waiting: notice gone (navigation \(browsers.runtime(for: shown)?.browser.navigationStarts ?? 0))")
-            toast.dismiss()
-        }
-    }
-
-    private func showSlowResponse(_ id: UUID) {
-        guard let window, let browser = browsers.runtime(for: id)?.browser else { return }
-        let url = browser.navigatingURL ?? store.item(id)?.tab?.url ?? ""
-        let page = shell.webContainer.convert(shell.webContainer.bounds, to: nil)
-        protectedVideoPromptUp = false
-        toast.show(SlowResponseNotice.message(for: url),
-                   action: ShinyToast.Action(title: "Stop Loading") { [weak self] in
-                       CraLog.note("page \(self?.slowResponseLogHost(id) ?? "") stopped from the notice")
-                       self?.browsers.runtime(for: id)?.browser.stopLoading()
-                   },
-                   page: page, in: window, theme: focusedSpace.theme,
-                   onClose: { [weak self] in
-                       // ✕: the page goes on waiting, without the notice.
-                       self?.slowResponses[id]?.close()
-                       if self?.slowResponseToastTab == id { self?.slowResponseToastTab = nil }
-                   })
-        slowResponseToastTab = id
-        CraLog.note("page \(slowResponseLogHost(id)) still waiting for a response: notice shown (navigation \(browser.navigationStarts))")
-    }
-
-    /// The host for log lines, as CraLog writes pages.
-    private func slowResponseLogHost(_ id: UUID) -> String {
-        guard let browser = browsers.runtime(for: id)?.browser else { return "?" }
-        return browser.isIncognito ? "(incognito)" : CraLog.host(browser.navigatingURL ?? store.item(id)?.tab?.url ?? "")
+        shell.setLoading(shown?.phase ?? .hidden, tab: browsers.visibleTabID)
     }
 
     /// Each pane's toolbar state, for the panes whose page is live in this window.

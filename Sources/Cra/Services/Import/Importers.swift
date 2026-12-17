@@ -111,10 +111,12 @@ struct ImportedSettings {
     var defaultLinkDestination: ImportedLinkDestination?
     /// Arc's domainToProfilePreferences, by site, so two reads of one file are equal.
     var siteProfiles: [ImportedSiteProfile] = []
+    /// Arc's switches it stored a value for (ArcHabitsImport, #1726), in that table's order.
+    var habits: [ArcHabitsImport.Value] = []
 
     var isEmpty: Bool {
         autoArchive == nil && sidebarWidth == nil && showToolbar == nil && toolbarShowsFullURL == nil && linkRoutes.isEmpty && defaultLinkDestination == nil
-            && siteProfiles.isEmpty
+            && siteProfiles.isEmpty && habits.isEmpty
     }
 }
 
@@ -129,6 +131,9 @@ struct ImportPlan {
     var skipped: [ImportSkip] = []
     /// Archived tabs the importer left out, listed when the archive comes over.
     var archiveSkipped: [ImportSkip] = []
+    /// Arc's ⌘T memory, what was picked for each text typed in its bar (#1726). No tile: like the typed addresses
+    /// (#809), it comes with the import, and the log says how many.
+    var commandBarPicks: [ImportedCommandBarPicks.Pick] = []
 
     var tabCount: Int {
         func count(_ items: [ImportedItem]) -> Int { items.reduce(0) { $0 + ($1.isFolder ? count($1.children) : 1) } }
@@ -239,6 +244,17 @@ enum ArcImporter {
         return UserDefaults(suiteName: "company.thebrowser.Browser")?.dictionary(forKey: key) as? [String: String] ?? [:]
     }
 
+    /// The preferences Arc's switches are read from (ArcHabitsImport.arcKeys, #1726). Under CRA_ARC_DIR they are the
+    /// fixture's company.thebrowser.Browser.plist, like siteProfileFolders, so a test never reads this Mac's Arc.
+    static var habitPreferences: [String: Any] {
+        if ProcessInfo.processInfo.environment["CRA_ARC_DIR"] != nil {
+            let plist = NSDictionary(contentsOf: supportDir.appendingPathComponent("company.thebrowser.Browser.plist"))
+            return ArcHabitsImport.arcKeys.reduce(into: [:]) { out, key in out[key] = plist?[key] }
+        }
+        let defaults = UserDefaults(suiteName: "company.thebrowser.Browser")
+        return ArcHabitsImport.arcKeys.reduce(into: [:]) { out, key in out[key] = defaults?.object(forKey: key) }
+    }
+
     /// The editor's pad for a space imported from Arc (#1330): the dots Arc's own editor shows, from its file; nil for
     /// a theme with its own pad, or when Arc isn't here or none of its spaces has these colours. Read when Edit Theme
     /// Color… opens, so a launch never reads Arc's file for it.
@@ -258,14 +274,17 @@ enum ArcImporter {
         return plan
     }
 
-    /// The plan from a StorableSidebar.json's contents and a StorableArchiveItems.json's (favicons
-    /// and profiles still come from `supportDir`).
+    /// The plan from a StorableSidebar.json's contents, a StorableArchiveItems.json's and a
+    /// StorableCommandBarAdditionalRanking.json's (favicons and profiles still come from `supportDir`).
     static func plan(sidebar data: Data,
-                     archive: Data? = try? Data(contentsOf: supportDir.appendingPathComponent("StorableArchiveItems.json"))) throws -> ImportPlan {
+                     archive: Data? = try? Data(contentsOf: supportDir.appendingPathComponent("StorableArchiveItems.json")),
+                     ranking: Data? = try? Data(contentsOf: supportDir.appendingPathComponent("StorableCommandBarAdditionalRanking.json"))) throws -> ImportPlan {
         guard let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
               let sidebar = root["sidebar"] as? [String: Any],
               let containers = sidebar["containers"] as? [[String: Any]] else { throw ImportError.unreadable("Arc's sidebar") }
         var plan = ImportPlan(source: "Arc")
+        // ⌘T's picks (#1726), whatever the sidebar holds; a file that is missing or damaged brings none.
+        plan.commandBarPicks = ranking.map(ImportedCommandBarPicks.picks(fromArcRanking:)) ?? []
         // A file can hold an older spaces container ahead of the real one, one untitled space with an
         // empty Today (#749): take the one holding the most items, the first of equals.
         guard let main = containers.filter({ $0["spaces"] != nil })
@@ -385,11 +404,12 @@ enum ArcImporter {
                                                          faviconPath: (si["id"] as? String).flatMap { faviconFile(forItemID: $0, in: "ArchiveItemsFaviconCache") }))
             }
             plan.archive.sort { $0.archivedAt > $1.archivedAt }
-            if plan.archive.count > 1500 {
-                plan.archiveSkipped += plan.archive[1500...].map {
-                    ImportSkip(title: $0.customTitle ?? $0.pageTitle, url: $0.url, reason: .olderArchive(limit: 1500), kind: .archive)
+            // As many as Cra's archive keeps (#614), as the Crest import takes; the older ones are listed as left out.
+            if plan.archive.count > ArchiveLimit.kept {
+                plan.archiveSkipped += plan.archive[ArchiveLimit.kept...].map {
+                    ImportSkip(title: $0.customTitle ?? $0.pageTitle, url: $0.url, reason: .olderArchive(limit: ArchiveLimit.kept), kind: .archive)
                 }
-                plan.archive.removeLast(plan.archive.count - 1500)
+                plan.archive.removeLast(plan.archive.count - ArchiveLimit.kept)
             }
         }
 
@@ -405,6 +425,7 @@ enum ArcImporter {
         plan.settings.showToolbar = showsToolbar
         plan.settings.toolbarShowsFullURL = showsFullURL
         plan.settings.siteProfiles = siteProfileFolders.sorted { $0.key < $1.key }.map { ImportedSiteProfile(site: $0.key, folder: $0.value) }
+        plan.settings.habits = ArcHabitsImport.values(in: habitPreferences)
         if let ldata = try? Data(contentsOf: supportDir.appendingPathComponent("StorableLinkRouting.json")),
            let lroot = try? JSONSerialization.jsonObject(with: ldata) as? [String: Any] {
             plan.settings.defaultLinkDestination = linkDestination(lroot["defaultDestination"], spaceTitles: spaceTitleByID)
@@ -632,6 +653,8 @@ extension SidebarStore {
         var historySources: [ImportHistorySource] = []
         /// How much of the plan is in Cra, and what was left out, a tile each.
         var report = ImportReports(tabs: 0, favorites: [], archive: 0, skipped: [])
+        /// How many of Cra's switches took Arc's value (#1726); none when they already had it.
+        var habits = 0
     }
 
     /// Add a plan to the sidebar. Like Dia, every imported space is a new one (importing
@@ -801,6 +824,7 @@ extension SidebarStore {
 
         if includeArchive {
             let known = Set(archive.compactMap { $0.item.tab?.url })
+            var entries: [ArchivedItem] = []
             for e in plan.archive where !known.contains(e.url) {
                 var item = SidebarItem.tab(e.url, title: e.pageTitle, parent: nil)
                 item.title = e.customTitle
@@ -809,9 +833,10 @@ extension SidebarStore {
                     item.data = .tab(t)
                 }
                 let sid = e.spaceTitle.flatMap(spaceID(titled:))
-                appendArchived(ArchivedItem(archivedAt: e.archivedAt, reason: e.reason, sourceSpaceID: sid, wasPinned: false, item: item))
-                result.archived += 1
+                entries.append(ArchivedItem(archivedAt: e.archivedAt, reason: e.reason, sourceSpaceID: sid, wasPinned: false, item: item))
             }
+            appendArchived(contentsOf: entries)
+            result.archived += entries.count
         }
 
         if includeSettings {
@@ -819,6 +844,13 @@ extension SidebarStore {
             if let w = plan.settings.sidebarWidth { prefs.sidebarWidth = SidebarWidth.clamped(w) }
             if let t = plan.settings.showToolbar { settings.showToolbar = t }
             if let f = plan.settings.toolbarShowsFullURL { settings.toolbarShowsFullURL = f }
+            // Arc's switches (#1726), on a copy: setting `settings` saves it and runs its hooks, so only when one changed.
+            var switches = settings
+            result.habits = ArcHabitsImport.apply(plan.settings.habits, to: &switches)
+            if result.habits > 0 {
+                settings = switches
+                CraLog.note("import: \(result.habits) of Arc's switches")
+            }
             // Air Traffic Control, pointed at the spaces of the same name.
             func destination(_ d: ImportedLinkDestination) -> LinkDestination {
                 switch d {
@@ -841,6 +873,9 @@ extension SidebarStore {
             prefs.siteProfiles.adopt(Dictionary(plan.settings.siteProfiles.compactMap { pick in profile(folder: pick.folder).map { (pick.site, $0) } },
                                                 uniquingKeysWith: { a, _ in a }))
         }
+        // Arc's ⌘T memory (#1726) joins what Cra's bar learned; importing again adds nothing.
+        let picks = adoptCommandBarPicks(plan.commandBarPicks)
+        if picks > 0 { CraLog.note("import: \(picks) command bar picks") }
         touchAfterImport()
         return result
     }

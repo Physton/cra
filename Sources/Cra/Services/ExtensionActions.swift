@@ -55,7 +55,9 @@ final class ExtensionActions {
     /// pipe can list.
     /// `profile`: the profile folder the page loads in, kept with the popup (ExtensionPopupToggle, #1430).
     @discardableResult
-    func run(_ extensionID: String, on browser: CraBrowser, anchor: NSPoint, inDefaultProfile: Bool, profile: String? = nil) async -> Bool {
+    /// `edge`: which corner of the popup's frame `anchor` holds; its top left at the window's corner when no button ran it (#1703).
+    func run(_ extensionID: String, on browser: CraBrowser, anchor: NSPoint, edge: ExtensionPopupCorner.Edge = .topRight,
+             inDefaultProfile: Bool, profile: String? = nil) async -> Bool {
         guard isAvailable else { return false }
         var triggered = false
         HitchMonitor.mark("extension request \(extensionID)")
@@ -76,8 +78,8 @@ final class ExtensionActions {
             HitchMonitor.mark("extension trigger \(extensionID)")
             _ = try await call("Extensions.triggerAction", ["id": extensionID, "targetId": tab])
             HitchMonitor.mark("extension trigger-replied \(extensionID)")
-            placePopup(appearingAfter: before, anchor: anchor, sourceHost: browser.hostWindow, own: true, extensionID: extensionID,
-                       profile: profile)
+            placePopup(appearingAfter: before, anchor: anchor, edge: edge, sourceHost: browser.hostWindow, own: true,
+                       extensionID: extensionID, profile: profile)
             return true
         } catch {
             placingOwnPopup = false
@@ -114,7 +116,8 @@ final class ExtensionActions {
     /// `target`: the popup's page when known (a popup Cra did not ask for); `run`'s own (`own`) is `ownPopupTarget`.
     /// `own` says it is `run`'s, not `sourceHost`: on the Chromium engine a page has no Chrome window of its own, so
     /// `sourceHost` is nil there, and a popup from its button whose page loaded longer than 3 s was left unframed.
-    private func placePopup(appearingAfter before: WindowSnapshot, anchor: NSPoint, sourceHost: NSWindow? = nil,
+    private func placePopup(appearingAfter before: WindowSnapshot, anchor: NSPoint, edge: ExtensionPopupCorner.Edge = .topRight,
+                            sourceHost: NSWindow? = nil,
                             own: Bool = false, target: String? = nil, extensionID: String? = nil, profile: String? = nil,
                             startedAt: Date = Date(),
                             shownAt: Date? = nil) {
@@ -150,7 +153,7 @@ final class ExtensionActions {
                 CraLog.note("extension popup shown")
                 placingOwnPopup = false
                 if let page = target ?? ownPopupTarget { popupPageTargets.remove(page) }
-                Perf.time(.extensionPopup) { ExtensionPopupWindow.present(popup, anchor: anchor, extensionID: extensionID, profile: profile) }
+                Perf.time(.extensionPopup) { ExtensionPopupWindow.present(popup, anchor: anchor, edge: edge, extensionID: extensionID, profile: profile) }
                 revealHiddenBubbles()
                 return
             }
@@ -168,7 +171,8 @@ final class ExtensionActions {
         }
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.008) { [weak self] in
             MainActor.assumeIsolated {
-                self?.placePopup(appearingAfter: before, anchor: anchor, sourceHost: sourceHost, own: own, target: target, extensionID: extensionID,
+                self?.placePopup(appearingAfter: before, anchor: anchor, edge: edge, sourceHost: sourceHost, own: own, target: target,
+                                 extensionID: extensionID,
                                  profile: profile, startedAt: startedAt, shownAt: shownAt)
             }
         }
@@ -280,13 +284,15 @@ final class ExtensionActions {
         }
         let before = snapshotsAtCreation.removeValue(forKey: target) ?? WindowSnapshot()
         guard let url = URL(string: address), url.scheme == "chrome-extension",
-              let id = url.host, url.fragment == nil, info["type"] as? String != "service_worker" else { return }
+              let id = url.host, info["type"] as? String != "service_worker" else { return }
         guard let entry = ExtensionStore.shared.entries.first(where: { $0.extensionID == id }) else {
             // For scenarios: a page of an extension Cra hasn't listed yet can't be told to be its popup.
             if url.path.hasSuffix(".html"), !seenPopupTargets.contains(target) { CraLog.note("extension popup \(id): not listed yet") }
             return
         }
-        guard let popup = entry.popupPath, url.path == "/" + popup.trimmingCharacters(in: CharacterSet(charactersIn: "/")),
+        // A fragment counts: Bitwarden's popup is "popup/index.html#/" once it has set it (#1710). Its later route changes
+        // are the same target, placed once.
+        guard let popup = entry.popupPath, ExtensionPopupPage.isPopup(address: address, extensionID: id, popupPath: popup),
               seenPopupTargets.insert(target).inserted else { return }
         if popupPageTargets.count > 64 { popupPageTargets.removeAll() }
         popupPageTargets.insert(target)

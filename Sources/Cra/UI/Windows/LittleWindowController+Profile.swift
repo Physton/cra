@@ -242,8 +242,8 @@ extension LittleWindowController {
 
     /// Archive the page to the Library (Arc keeps closed Little Arcs there too).
     func archivePage() {
-        // A Peek is a look at a link, not a page to keep.
-        guard hasPage, !promoted, !isPeek else { return }
+        // A Peek is a look at a link, not a page to keep. Agent handoff pages stay out of the user's Library too.
+        guard hasPage, !promoted, !isPeek, !isHandoff else { return }
         store.archiveLittleWindowPage(url: currentURL, title: browser?.currentTitle ?? state.title, profile: state.profileID)
         if let favicon, let key = FaviconKey.key(for: currentURL) { app.favicons.store(favicon, forKey: key) }
         promoted = true  // archived once; a later close must not archive again
@@ -275,7 +275,9 @@ extension LittleWindowController {
         case "clearCache": browser?.clearSiteDataAndReload(.cache)
         case "clearCookies": browser?.clearSiteDataAndReload(.cookies)
         case "clearSiteData": browser?.clearSiteDataAndReload(.siteData)
-        case "stop": browser?.stopLoading()
+        case "stop":
+            if takeOverHandoff() { return true }
+            browser?.stopLoading()
         case "zoomIn": if let label = browser?.zoomStep(in: true) { showToast(label) }
         case "zoomOut": if let label = browser?.zoomStep(in: false) { showToast(label) }
         case "resetZoom": if let label = browser?.resetZoomShowing() { showToast(label) }
@@ -351,7 +353,6 @@ extension LittleWindowController {
     /// The toast sits 8 pt under the window's top, over the toolbar (Arc's Little Arc).
     func showToast(_ text: String, keyCap: (keys: String, after: String)? = nil, action: ShinyToast.Action? = nil) {
         guard let window, let content = window.contentView else { return }
-        slowResponseShown = false
         toast.show(text, keyCap: keyCap, action: action, page: content.convert(content.bounds, to: nil), in: window,
                    colors: LittlePalette.toast)
     }
@@ -415,7 +416,7 @@ extension LittleWindowController {
         // Its page is being asked: the answer closes it or brings it back (#944).
         guard closeQuestion == nil else { return }
         if isPeek, !closingPeek {
-            if hasPage, !promoted, let parent = peekParent {
+            if hasPage, !promoted, !closedForDownload, let parent = peekParent {
                 closedPeekBefore = parent.closedPeek
                 parent.closedPeek = (currentURL, peekSourceTab, store.clock.now)
             }
