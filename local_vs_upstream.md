@@ -30,8 +30,8 @@
 | `Sources/Cra/UI/Sidebar/List/SidebarRowViews.swift` | `DividerRowView` 的 1pt 线改为 `DividerLineView`（`hitTest` 返回 nil，让事件落到分隔带用于拖动）；`ClearButton` 与 `TidyButton` 加 `resetCursorRects` 的箭头光标（分隔带整块是 resize 光标） |
 | `Sources/Cra/UI/Sidebar/SidebarListDrop.swift` | `SidebarListScope`；`SidebarListDrop.scope`；`SidebarListDrop.fromDivider` |
 | `Packages/CraCore/Sources/CraCore/SidebarPaneBudget.swift` | 高度分配决策移入 CraCore；`pinnedShare = 0.55`；`pinnedOverride`（拖动后的手动高度优先于内容自适应） |
-| `Packages/CraCore/Sources/CraCore/SidebarModel.swift` | `WindowPrefs.pinnedPaneHeight: Double?`（拖动后的高度，存 windows.json；nil = 内容自适应） |
-| `Packages/CraCore/Tests/CraCoreTests/SidebarPaneBudgetTests.swift` | 高度分配测试，含 `pinnedOverride` 与 `draggedHeight*` |
+| `Packages/CraCore/Sources/CraCore/SidebarModel.swift` | `WindowPrefs.pinnedPaneHeight: Double?`（拖动后的高度，存 windows.json，并在自定义 `init(from:)` 中 `decodeIfPresent` 解码；nil = 内容自适应） |
+| `Packages/CraCore/Tests/CraCoreTests/SidebarPaneBudgetTests.swift` | 高度分配测试，含 `pinnedOverride` 与 `draggedHeight*`；`aDraggedHeightIsKeptInWindowsJSON` 覆盖 windows.json 往返与旧文件缺键 |
 
 复用且未修改：`SidebarMenus.swift`、`FolderPreview.swift`、`SpacePagerView.swift`、`SpacesManagerView.swift`。
 
@@ -147,6 +147,7 @@ SpaceColumnView
 - 同步给 `SpaceColumnView.swift` 增加了裸 `withObservationTracking`（lint 失败）。
 - 分隔带按压会移动窗口、无反应，或线吞掉拖动。
 - 每次 `mouseDragged` 都写 `windows.json`，而不是松手写一次。
+- `WindowPrefs.init(from:)` 未解码 `pinnedPaneHeight`（保存了但加载时不读，拖动高度重启即丢；2026-12-17 修）。
 - Today 有标签时仍能被整个拖走。
 - 窗格在分隔带一侧画了滚动边缘发丝线（`updateHairlines()` 丢了 `.pinned`/`.today` 守卫）。
 
