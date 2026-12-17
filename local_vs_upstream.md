@@ -2,11 +2,12 @@
 
 > 本文档描述 Physton fork（origin: `https://github.com/Physton/cra.git`）相对上游（upstream: `https://github.com/VictorKildahl/cra.git`）的**全部本地修改与维护方法**。
 >
-> - 基线：`upstream/main`（`c082897b`）；本地 `main` 通过 merge 同步上游（最近一次合并提交 `60275077`，2026-12-13）
+> - 基线：`upstream/main`（`44482d00c`）；本地 `main` 通过 merge 同步上游（最近一次合并提交 `a71bbdb39`，2026-12-17）
 > - 同步方式：`git fetch upstream && git merge upstream/main`（历史含 merge 提交）
-> - 同步后 `git diff upstream/main HEAD --stat` 应只出现 **9 个文件**：8 个代码/测试 + 本文件
+> - 同步后 `git diff upstream/main HEAD --stat` 应只出现 **8 个文件**：7 个代码 + 本文件
 > - 多窗口全屏恢复已由上游实现（`FullScreenEntry`：等待窗口进入活动 Space、入口失败重试一次）；本地不再保留 `FullScreenRestore` 队列与按屏幕保存窗口化 frame 的代码，不要把它们加回来
 > - 链接标签落位已由上游实现（#1106 前景弹窗跟到来源下方、#532 后台弹窗跟随设置），本地不再保留差异；不要把它加回来
+> - `ExtensionIconsTests` 与上游一致：2026-12-17 起不再保留本地循环写法（上游参数化 `@Test(arguments:)` 在本机通过），不要再改回循环
 > - 本文件是本地唯一的差异文档：不要修改 `CLAUDE.md`、`docs/*.md` 等上游文档，也不要在其中追加本地说明
 
 ## 1. 本地修改概览
@@ -14,7 +15,6 @@
 | 修改 | 文件数 | 说明 |
 |---|---|---|
 | 侧边栏双窗格 | 7 | Pinned 与 Today 两个独立滚动窗格，中间是可拖动的固定分隔带 |
-| 测试兼容 | 1 | `ExtensionIconsTests` 使用本地循环实现，而非上游参数化写法 |
 | 本文档 | 1 | 记录以上修改、不变量、冲突解法与验证方法 |
 
 ## 2. 侧边栏双窗格
@@ -28,9 +28,9 @@
 | `Sources/Cra/UI/Sidebar/List/SpaceColumnView.swift` | `pinnedList`、`todayList`、`divider`；`place(animated:)` 负责三者的尺寸与位置；`observeDivider()`、`contentHeightChanged()`、`scrollerStyleChanged()`；拖动接口 `paneDragLimit`、`draggedPinnedHeight`、`resizeDivider(to:)`、`commitDividerDrag()`、`resetDividerSplit()`；私有 `SidebarSectionDividerView`（拖动字段 `pinnedHeight`、`onResize`、`onResizeEnded`、`onReset`，`hitTest` 保留 Clear/Tidy 可点） |
 | `Sources/Cra/UI/Sidebar/List/SpaceListView.swift` | `scope`、`contentHeight(forWidth:)`、`onContentHeightChange`、`contentTopInset`、`rowsInset`、`measuredContentHeight`；`layoutAllRows()` / `layoutPaneRows()`；按 scope 分支的 `build()`、`resolve()`、`performDrop()`、`dragExited()` |
 | `Sources/Cra/UI/Sidebar/List/SidebarRowViews.swift` | `DividerRowView` 的 1pt 线改为 `DividerLineView`（`hitTest` 返回 nil，让事件落到分隔带用于拖动）；`ClearButton` 与 `TidyButton` 加 `resetCursorRects` 的箭头光标（分隔带整块是 resize 光标） |
-| `Sources/Cra/UI/Sidebar/SidebarListDrop.swift` | `SidebarListScope`；`SidebarListDrop.scope`；`SidebarListDrop.fromDivider` |
+| `Sources/Cra/UI/Sidebar/SidebarListDrop.swift` | `SidebarListDrop.Scope`（嵌在结构体内，顶层 `typealias SidebarListScope` 供列表引用）；`SidebarListDrop.scope`；`SidebarListDrop.fromDivider` |
 | `Packages/CraCore/Sources/CraCore/SidebarPaneBudget.swift` | 高度分配决策移入 CraCore；`pinnedShare = 0.55`；`pinnedOverride`（拖动后的手动高度优先于内容自适应） |
-| `Packages/CraCore/Sources/CraCore/SidebarModel.swift` | `WindowPrefs.pinnedPaneHeight: Double?`（拖动后的高度，存 windows.json，并在自定义 `init(from:)` 中 `decodeIfPresent` 解码；nil = 内容自适应） |
+| `Packages/CraCore/Sources/CraCore/SidebarModel.swift` | `WindowPrefs.pinnedPaneHeight: Double?`（拖动后的高度，存 windows.json；合成 Codable 缺键即 nil；nil = 内容自适应） |
 | `Packages/CraCore/Tests/CraCoreTests/SidebarPaneBudgetTests.swift` | 高度分配测试，含 `pinnedOverride` 与 `draggedHeight*`；`aDraggedHeightIsKeptInWindowsJSON` 覆盖 windows.json 往返与旧文件缺键 |
 
 复用且未修改：`SidebarMenus.swift`、`FolderPreview.swift`、`SpacePagerView.swift`、`SpacesManagerView.swift`。
@@ -116,7 +116,7 @@ SpaceColumnView
 
 ### 2.6 同步后验证（侧边栏）
 
-运行第 4 节的命令后，走一遍人工矩阵（功能是视觉的，测试不覆盖滚动视图）：
+运行第 3 节的命令后，走一遍人工矩阵（功能是视觉的，测试不覆盖滚动视图）：
 
 - 1 个、14 个、0 个 pinned；0、1、25 个 Today 标签。
 - 在 pinned 窗格滚轮/触控板：只有 pinned 移动；到边缘停住（无链式滚动、无回弹）。
@@ -153,34 +153,30 @@ SpaceColumnView
 
 若某步失败，先与引入该功能的提交对比，再改设计。
 
-## 3. 测试兼容（ExtensionIconsTests）
-
-`Packages/CraCore/Tests/CraCoreTests/ExtensionIconsTests.swift` 使用本地循环实现：上游用参数化 `@Test(arguments:)`，本地改为 `for (icons, files) in cases` 逐项 `#expect`。同步时保留本地实现，不要恢复上游写法。
-
-## 4. 同步流程与验证
+## 3. 同步流程与验证
 
 ```bash
 # 同步上游（历史含 merge 提交）
 git fetch upstream && git merge upstream/main --no-edit
 
-# 差异面：应只出现本文件列出的 9 个文件
+# 差异面：应只出现本文件列出的 8 个文件
 git diff upstream/main HEAD --stat
 
 # 核心逻辑与侧边栏预算
 swift test --package-path Packages/CraCore
 scripts/lint.py
 
-# 构建（见第 5 节签名说明）
+# 构建（见第 4 节签名说明）
 CRA_SIGN_IDENTITY="Apple Development: physton@163.com (7XSZ62JM7Y)" scripts/build.sh
 ```
 
-同步纪律：本地 commit 只包含本文档列出的文件与行为，不混入上游内容、格式化或无关重构。同步后差异清单必须仍是这 9 个文件；改写已推送历史时用 `git push --force-with-lease`，不要用裸 `--force`。
+同步纪律：本地 commit 只包含本文档列出的文件与行为，不混入上游内容、格式化或无关重构。同步后差异清单必须仍是这 8 个文件；改写已推送历史时用 `git push --force-with-lease`，不要用裸 `--force`。
 
-## 5. 本地构建与签名
+## 4. 本地构建与签名
 
 `scripts/build.sh` 默认 ad-hoc 签名，每次构建 cdhash 都变，macOS 会把它当成新 App：TCC（摄像头/麦克风/蓝牙/屏幕录制）、登录钥匙串里的 Chrome Safe Storage、登录项会反复失效或弹窗。用固定的个人 Apple 证书签名可让身份稳定；**不改 `build.sh`**（它本来就支持 `CRA_SIGN_IDENTITY`），保持上游文件零差异。
 
-### 5.1 使用的证书
+### 4.1 使用的证书
 
 | 项 | 值 |
 |---|---|
@@ -193,7 +189,7 @@ CRA_SIGN_IDENTITY="Apple Development: physton@163.com (7XSZ62JM7Y)" scripts/buil
 
 该证书是 Apple Development（开发）证书，只用于本机，不能分发或公证。
 
-### 5.2 构建命令
+### 4.2 构建命令
 
 ```bash
 CRA_SIGN_IDENTITY="Apple Development: physton@163.com (7XSZ62JM7Y)" scripts/build.sh
@@ -203,7 +199,7 @@ CRA_SIGN_IDENTITY="Apple Development: physton@163.com (7XSZ62JM7Y)" scripts/buil
 - `scripts/dev.sh` 仍硬编码 ad-hoc；如需 dev 构建也用该证书，要单独改 dev.sh（会产生本地差异，默认不做）。
 - 非 ad-hoc 分支会使用 `--options runtime --timestamp` + `resources/Cra.entitlements`，并在末尾校验所有 Mach-O 的 TeamIdentifier 与 Timestamp。该证书已实测通过（`TeamIdentifier=6SGP99KNR4`，Timestamp 正常，`codesign --verify --strict` 通过）。
 
-### 5.3 验证
+### 4.3 验证
 
 ```bash
 security find-identity -v -p codesigning | grep "Apple Development: physton@163.com"
@@ -214,7 +210,7 @@ codesign -dv --verbose=2 build/Cra.app 2>&1 | grep -E "Authority|TeamIdentifier|
 defaults read com.apple.dt.Xcode IDEProvisioningTeamByIdentifier
 ```
 
-### 5.4 首次运行与已知限制
+### 4.4 首次运行与已知限制
 
 - 第一次用新身份启动会重新弹一次钥匙串与 TCC 授权；钥匙串选「始终允许」，保留旧 Chrome Safe Storage 密钥与已保存密码。之后重建不再反复询问。
 - 构建后替换 `/Applications/Cra.app`，保持路径一致。

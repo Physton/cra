@@ -1,18 +1,19 @@
 import AppKit
 
-/// Which list a drop belongs to. The sidebar draws the pinned tabs and Today as two panes, so
-/// each pane only shows the insertion line its own list resolved; the Spaces page draws them
-/// as one list (`.all`).
-enum SidebarListScope: Equatable {
-    case all
-    case pinned
-    case today
-}
-
 /// What releasing a sidebar drag over the space's list would do right now. The
 /// rows read it to draw the live preview (insertion line, rows easing apart,
 /// the row a drop would combine with) and SpaceListView applies it on drop.
 struct SidebarListDrop: Equatable {
+    /// Which list a drop belongs to. The sidebar draws the pinned tabs and Today as two panes, so
+    /// each pane only shows the insertion line its own list resolved; the Spaces page draws them
+    /// as one list (`.all`). Nested in the value, not beside it: scripts/test-tidy-titles.sh and
+    /// scripts/test-tidy-group-names.sh compile this struct alone, cut out of the file with sed.
+    enum Scope: Equatable {
+        case all
+        case pinned
+        case today
+    }
+
     enum Target: Equatable {
         /// Before the child at `index` of `parent` (`index == count` appends).
         case insert(parent: UUID, index: Int)
@@ -32,7 +33,7 @@ struct SidebarListDrop: Equatable {
     /// The dragged row, or `link` for a link from a page or another app (#419).
     var draggedID: UUID
     /// The list that resolved the drop.
-    var scope: SidebarListScope = .all
+    var scope: Scope = .all
     /// The fixed band between the panes resolved it, not a pane: a pane's drag exit must not
     /// clear it when the pointer leaves that pane for the band.
     var fromDivider = false
@@ -47,6 +48,10 @@ struct SidebarListDrop: Equatable {
     var rowAbove: UUID?
     var rowBelow: UUID?
 }
+
+/// A drop's list under the name SpaceListView carries it by (`space.scope`, `scope != .today`).
+/// Outside the struct, so the sed cut the tidy harnesses take stays self-contained.
+typealias SidebarListScope = SidebarListDrop.Scope
 
 /// Scrolls a space's list while a drag hovers near its top or bottom edge, so
 /// with a long pinned list everything past the fold (Today included) stays in reach.
