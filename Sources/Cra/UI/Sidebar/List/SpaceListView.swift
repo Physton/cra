@@ -414,7 +414,7 @@ final class SpaceListView: NSView, NSDraggingSource {
 
     private func contentInsetChanged() {
         layoutRows()
-        placeViews(animated: false, fresh: [], gone: [])
+        placeViews(motion: nil, fresh: [], gone: [])
         materialize()
         needsLayout = true
     }
@@ -1755,7 +1755,7 @@ final class SpaceListView: NSView, NSDraggingSource {
     private func updateJumpPill(animated: Bool) {
         // A short pinned pane has no room for the capsule without covering its only rows.
         guard bounds.height >= 2 * CraMetrics.rowHeight else {
-            jumpPill.show(edge: nil, icons: [], animated: false)
+            jumpPill.show(edge: nil, title: nil, animated: false)
             return
         }
         let visible = scrollView.contentView.bounds
