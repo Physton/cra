@@ -157,6 +157,9 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, BrowserM
     let isIncognito: Bool
     /// The link preview over the page's bottom left (#689).
     private(set) var statusBubble: StatusBubbleView?
+    /// The tab whose page reported the link under the pointer: the preview sits over that pane, which in a split need not
+    /// be the focused one, and speaks for that tab (#1771).
+    private(set) var linkPreviewTabID: UUID?
     /// Arc's Blank Window (#220): a sidebar of its own, "This Window", in the normal profile.
     var isBlank: Bool { store.isBlank(window: windowID) }
     /// Shows only a space of its own (incognito or Blank): no other spaces, no space switching.
@@ -235,19 +238,31 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, BrowserM
                                             onClose: { [weak self] in self?.hideFindBar() }))
         sidebarUI.observeSpaceSwipe { [weak self] in self?.updateSpaceSwipeBackdrop() }
         // ⇧ over a link says "in Peek" only where a Shift-click peeks (browserManagerOpensPeek, #689).
+        statusBubble.onScreenChanged = { [weak self] onScreen in
+            guard let self, self.shell.statusVisible != onScreen else { return }
+            self.shell.statusVisible = onScreen
+            self.shell.layoutContentChildren()
+        }
         statusBubble.peekOnShiftClick = { [weak self] in
             guard let self else { return false }
             return self.app.store.settings.peekOnShiftClick
         }
         // ⌥⇧ says "in a new tab" where "⌥⇧-click opens tab in group" takes the click (BrowserManager, GroupLinkClick).
         statusBubble.optionShiftOpensTab = { [weak self] in
-            guard let self, self.app.store.settings.optionShiftClickOpensTabInGroup, let id = self.browsers.visibleTabID else { return false }
+            guard let self, self.app.store.settings.optionShiftClickOpensTabInGroup,
+                  let id = self.linkPreviewTabID ?? self.browsers.visibleTabID else { return false }
             return GroupLinkClick.groupSlot(of: id, atTop: self.app.store.settings.newTabsAtTop, item: { self.app.store.item($0) }) != nil
         }
         // The capsule is a dark shade of the focused space's colour, as Arc's (#1771).
         statusBubble.themeColor = { [weak self] in
             guard let self else { return nil }
             return self.app.store.space(self.focusedSpaceID)?.theme.resolved(systemDark: SystemAppearance.shared.isDark).paletteSource
+        }
+        // A plain click in a frame of a WebKit page loads in the frame (LinkPreview.surface, #1771).
+        statusBubble.surface = { [weak self] in
+            guard let self, let id = self.linkPreviewTabID ?? self.browsers.visibleTabID else { return .tab }
+            let webKit = self.browsers.runtime(for: id)?.browser as? WebKitBrowser
+            return LinkPreview.surface(webKit: webKit != nil, inFrame: webKit?.linkInFrame == true)
         }
         // ⌘⌥ says "in a Little Window" where the switch takes that click, as BrowserManager decides (not incognito, #1771).
         statusBubble.optionCommandOpensLittleWindow = { [weak self] in
@@ -313,6 +328,7 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, BrowserM
         // so the window's own flag is what keeps a row press for the row's drag.
         sidebarUI.onPointerOverDraggableChange = { [weak window] over in window?.isMovableByWindowBackground = !over }
         browsers.paneHost = { [weak self] id in self?.shell.card(for: id)?.webArea }
+        browsers.pictureInPictureReturning = { [weak self] returning in self?.floatingSidebar?.liftOverPictureInPicture(returning) }
         browsers.windowCloses = { [weak self] in self.map { $0.isTornDown || $0.isPutAway } ?? true }
         // A drop on a page from another app leaves Cra behind (#1332).
         browsers.pageViewShown = { container in
@@ -447,9 +463,6 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, BrowserM
         shell.onEdgeHover = { [weak self] inStrip in
             if inStrip { self?.floatingSidebar?.edgeHovered() } else { self?.floatingSidebar?.edgeLeft() }
         }
-        shell.headerBannerView.onDismiss = { BrowserHeadersService.shared.dismissBanner() }
-        shell.headerBannerView.onAbort = { BrowserHeadersService.shared.abortFromBanner() }
-        shell.headerStripView.onExpand = { BrowserHeadersService.shared.expandBanner() }
 
         installSwipeMonitor()
         installChildClickMonitor()
@@ -471,6 +484,7 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, BrowserM
             guard let self, let find = findPanel, overlay.findVisible else { return [] }
             return [find]
         }
+        shell.libraryOpenedFromHidden = { [weak self] in self?.sidebarUI.libraryOpenedFromHidden == true }
         // Only an embedded page is cut off by the window; one in its own window would show past it.
         shell.pageBesideLibrary = { [weak self] in
             guard let self, EmbeddedPages.isEnabled, sidebarUI.libraryPage != nil || sidebarUI.libraryReveal != nil else { return nil }
@@ -552,6 +566,8 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, BrowserM
     var offScreenTimer: Timer?
     /// A see-through window's shadow, drawn once under it (refreshShadow).
     var drawnShadow: DrawnWindowShadow?
+    /// The light line inside the window's edge while the system's shadow is off (refreshShadow, #1881).
+    var windowRim: WindowRimLayer?
 
     var offScreenWait = WindowCoverage.OffScreenWait()
 
@@ -924,7 +940,8 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, BrowserM
             guard let self else { return }
             let t = typed.trimmingCharacters(in: .whitespacesAndNewlines)
             guard !t.isEmpty else { return }
-            self.store.createTab(url: SuggestionEngine.looksLikeURL(t) ? SuggestionEngine.urlFromInput(t) : self.commandBar.engine.searchURL(t), window: self.windowID)
+            self.store.createTab(url: SuggestionEngine.looksLikeURL(t) ? SuggestionEngine.urlFromInput(t) : self.commandBar.engine.searchURL(t), window: self.windowID,
+                                 fresh: true)
         }
         sidebarActions.focusPane = { [weak self] id in
             guard let self, self.selectedTabID != id else { return }
@@ -975,6 +992,11 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, BrowserM
             // A pin in the sidebar's grid (toolbar hidden) hangs its popup under its own button; one in
             // a bar above the page (the toolbar, a split pane's, the developer bar) under that bar.
             let inBar = button.map { self.isInPaneBar($0) } ?? false
+            // A pin in the address field while it shows a Peek runs on the Peek's page, its popup under the pin (#1891).
+            if !inBar, let peek = self.sidebarPeek {
+                return peek.runExtension(id, hangingFrom: NSPoint(x: button?.maxX ?? NSEvent.mouseLocation.x + 17,
+                                                                 y: button?.minY ?? NSEvent.mouseLocation.y - 14))
+            }
             self.runExtensionAction(id, buttonRightX: button?.maxX ?? NSEvent.mouseLocation.x + 17,
                                     buttonBottomY: inBar ? self.toolbarBottomOnScreen()?.y
                                         : self.store.settings.showToolbar == false ? button?.minY : nil,
@@ -1099,12 +1121,20 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, BrowserM
     // MARK: Protected videos on mixed sites (docs/protected-media.md)
 
     func browserManagerProtectedVideoPromptChanged(_ tabID: UUID) { syncProtectedVideoPrompt() }
+    func browserManagerDidLoadFormPage(_ browser: CraBrowser) { app.watchVerificationFields(in: browser) }
 
     /// Chromium's extension install prompt for a page of this window (#998): Cra's sheet over it.
     func browserManagerAsksExtensionInstall(_ prompt: [String: Any], icon: NSImage?, acceptDelay: TimeInterval,
                                             answer: @escaping (Bool) -> Void) -> (() -> Void)? {
         guard let window else { return nil }
         return app.askExtensionInstall(prompt, icon: icon, over: window, acceptDelay: acceptDelay, answer: answer)
+    }
+
+    /// Chromium's "Save password?" for a page of this window (#1513): Arc's sheet over it.
+    func browserManagerAsksPasswordSave(_ prompt: [String: Any],
+                                        answer: @escaping (PasswordSavePrompt.Answer) -> Void) -> (() -> Void)? {
+        guard let window else { return nil }
+        return app.askPasswordSave(prompt, over: window, answer: answer)
     }
 
     /// A Chromium page of a mixed site (YouTube) asked for Widevine: while that page is in front
@@ -1237,6 +1267,24 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, BrowserM
         openCommandBar(.editURL)
     }
 
+    /// Add Right Split and Add Bottom Split (⇧⌘↑, ⇧⌘↓): a new empty pane beside the focused one, where a page dropped on
+    /// that edge of it would go, with the command bar ready to fill it.
+    func addSplitPane(on side: SplitDropProposal.Side) {
+        guard let current = selectedTabID else { openCommandBar(.newTab); return }
+        let panes = store.paneTabIDs(for: current)
+        let orientation = store.splitContaining(current)?.split?.orientation ?? .horizontal
+        guard let index = panes.firstIndex(of: current),
+              let target = SplitDropProposal.beside(index, on: side, ids: panes, orientation: orientation, paneLimit: store.splitPaneLimit,
+                                                    stacking: PageSplitDrop.stacking(store: store, shell: shell), lines: shell.shownStackLines),
+              PageSplitDrop.drop(.link(.init(url: "", title: "")), at: target, panes: panes, splitOrientation: orientation,
+                                 store: store, window: windowID) != nil else {
+            showToast("Cannot Add New Pane")
+            return
+        }
+        refresh()
+        openCommandBar(.editURL)
+    }
+
     /// A sidebar tab card's Add Split View (TabHoverCardController): the pane joins that tab in this window, as Open in
     /// Split View acts in its own, also while the window is behind the one in use.
     func addSplitPane(beside id: UUID) {
@@ -1284,6 +1332,7 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, BrowserM
             store.selectTab(id, window: windowID)
             return
         }
+        let stacks = split.split?.stacks
         store.addToSplit(split.id, tabID: id, at: index, replacing: empty)
         guard let joined = store.splitContaining(empty), let pane = store.paneID(for: id, in: joined) else {
             store.selectTab(id, window: windowID)
@@ -1291,6 +1340,8 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, BrowserM
         }
         store.selectTab(pane, window: windowID)
         closeSplitPane(empty)
+        // In a stack it takes the empty pane's place there, with its size; a pane no stack lists gets a line at the end.
+        if let stacks { store.setSplitStacks(split.id, stacks.replacing(empty, with: pane)) }
     }
 
     /// Arc's "Close this Split Pane" (⌃⇧-): the pane's tab closes like any tab;
@@ -1356,6 +1407,15 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, BrowserM
         store.selectTab(panes[((idx + delta) % n + n) % n])
     }
 
+    /// ⌃⌘ and an arrow: the pane on that side of the focused one, as the split shows now (SplitPaneFocus). At the
+    /// split's edge, or with one pane in full screen over the others, the focus stays.
+    func focusSplitPane(_ direction: SplitPaneFocus.Direction) {
+        guard let current = selectedTabID, store.paneTabIDs(for: current).count > 1, !shell.contentFullscreen,
+              let next = SplitPaneFocus.neighbor(of: current, direction, frames: shell.dropBaseFrames,
+                                                 recent: store.recentlyShownTabs(window: windowID)) else { return }
+        store.selectTab(next, window: windowID)
+    }
+
     // MARK: BrowserManagerDelegate
 
     func browserManagerDidUpdate(_ tabID: UUID) {
@@ -1382,9 +1442,13 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, BrowserM
     }
 
     func browserManager(statusMessage: String, tabID: UUID?) {
+        // Over the pane of the link, not the focused one (#1771); kept as the preview goes, so it goes where it was.
+        if !statusMessage.isEmpty { linkPreviewTabID = tabID }
         overlay.status = statusMessage
-        shell.statusVisible = !statusMessage.isEmpty
+        shell.statusPaneID = linkPreviewTabID
+        // The preview's strip comes and goes with the preview, which waits and fades (statusBubble.onScreenChanged, #1811).
         shell.layoutContentChildren()
+        placeLinkPreviewPanel()
         linkHovered(statusMessage, tabID: tabID)
     }
 
@@ -1572,11 +1636,11 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, BrowserM
     /// Downloads logged as stuck, once each.
     private var stuckDownloads: Set<UInt32> = []
 
-    /// CEF stops reporting a download once the tab that started it is gone (the download
-    /// carries on, or ends, silently), which left its row "in progress" for good. A row that
+    /// CEF stopped reporting a download once the tab that started it was gone (the download
+    /// carried on, or ended, silently), which left its row "in progress" for good. A row that
     /// hasn't heard from Chromium for a while reads the file instead (DownloadList.quietEnding):
-    /// the full size with no .crdownload beside it means it's done; gone means it ended on CEF
-    /// only, since the engine writes a running download to "Unconfirmed <n>.crdownload" (#895).
+    /// the full size with no .crdownload beside it means it's done; gone means nothing, since the
+    /// engine writes a running download to "Unconfirmed <n>.crdownload" (#895).
     private func checkStalledDownloads() {
         // A paused download hears nothing from Chromium until it resumes, and isn't stalled.
         let inProgress = DownloadHistory.shared.live.filter { $0.running && windowDownloads.contains($0.id) }
@@ -1595,7 +1659,7 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, BrowserM
         for t in inProgress where !t.paused && !t.path.isEmpty && Date().timeIntervalSince(t.updated) > 5 {
             let size = (try? fm.attributesOfItem(atPath: t.path))?[.size] as? Int64
             guard let ending = DownloadList.quietEnding(total: t.total, partialBesideIt: fm.fileExists(atPath: t.path + ".crdownload"),
-                                                        size: size, chromiumEngine: EngineFramework.isChromiumEngine) else { continue }
+                                                        size: size) else { continue }
             let state: CraDownloadState = ending == .complete ? .complete : .cancelled
             let info = CraDownloadInfo()
             info.identifier = t.id
@@ -2017,7 +2081,8 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, BrowserM
         let engines = ChromiumSearchEngine.spaceChoices(among: SearchEngines.shared.keywords(profilePath: profilePath))
         let view = SpaceEditorView(profiles: store.profiles, defaultProfileName: store.profileName(nil), initialProfile: initialProfile, searchEngines: engines,
                                    defaultEngineName: defaultEngine.name, onSave: { [weak panel] title, icon, theme, profile, newName, searchEngine in
-            let id = store.createSpace(title: title, emoji: icon.emoji, symbol: icon.symbol, iconImage: icon.image, theme: theme).id
+            let id = store.createSpace(title: title, emoji: icon.emoji, symbol: icon.symbol, iconImage: icon.image,
+                                       tintsIconImage: icon.image.map(SpaceIconImage.tintsByDefault) ?? false, theme: theme).id
             switch profile {
             case .existing(let p): store.setProfile(p, forSpace: id)
             case .new: store.setProfile(store.createProfile(name: newName).id, forSpace: id)

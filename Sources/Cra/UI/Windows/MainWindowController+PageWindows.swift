@@ -114,9 +114,34 @@ extension MainWindowController {
         }
     }
 
-    /// The status bubble's screen frame: its strip at the focused page's bottom left.
+    /// The status bubble's screen frame: its strip at the bottom left of `page`, the page of the link (`linkPreviewPage`).
     private func overlayPanelFrame(page: NSRect) -> NSRect {
         StatusBubbleStrip.frame(inPage: page)
+    }
+
+    /// The page the link preview sits on, window coordinates: the pane whose page reported the link, which in a split
+    /// need not be the focused one (#1771), else the focused pane's (`focusPage`).
+    private func linkPreviewPage(frames: [UUID: NSRect], focusPage: NSRect) -> NSRect {
+        guard let id = linkPreviewTabID, let body = frames[id] else { return focusPage }
+        return pageRect(forBody: body, tab: id)
+    }
+
+    /// The link preview's panel over the page of the link, as the pointer goes from one pane's link to another's (#1771).
+    func placeLinkPreviewPanel() {
+        guard let window, let panel = overlayPanel, let id = linkPreviewTabID, let body = lastPaneFrames[id] else { return }
+        let frame = overlayPanelFrame(page: window.convertToScreen(pageRect(forBody: body, tab: id)))
+        if panel.frame != frame { panel.setFrame(frame, display: true) }
+    }
+
+    /// For `cra://debug?linkPreviewPlace=<label>`: which pane's page the link preview sits on, counted from the left, of
+    /// how many (#1771: in a split it sat on the focused pane, whichever pane had the link).
+    func linkPreviewPlaceReadout(_ label: String) -> String {
+        guard let bubble = statusBubble, let bw = bubble.window, let window else { return "Cra link preview place \(label): none" }
+        let corner = bw.convertToScreen(bubble.convert(bubble.bounds, to: nil)).origin
+        let pages = shell.paneCards.filter { $0.tabID != ShellView.noTabID }
+            .map { window.convertToScreen($0.webArea.convert($0.webArea.bounds, to: nil)) }.sorted { $0.minX < $1.minX }
+        let pane = pages.firstIndex { $0.insetBy(dx: -1, dy: -1).contains(corner) }
+        return "Cra link preview place \(label): pane=\(pane.map { String($0 + 1) } ?? "-") of \(pages.count)"
     }
 
     /// The find bar's screen frame: the top trailing corner of the focused page, of the part the
@@ -254,7 +279,7 @@ extension MainWindowController {
         // Arc's band reaches 60 pt from the card's top with its bar (#363): 28 pt under the toolbar.
         grabber.barHeight = { [weak card] in
             // A floating bar takes nothing from the page, so the band starts at the card's top.
-            card?.barInset ?? 0
+            (card?.barInset ?? 0) + (card?.headerBannerInset ?? 0)
         }
         grabber.fillsWindow = { [weak self] in self?.shell.fillsWindow ?? false }
         grabber.titleDoubleClick = { [weak window] in (window as? CraWindow)?.performTitleDoubleClickAction() }
@@ -483,7 +508,8 @@ extension MainWindowController {
         let pr: NSRect? = shell.devToolsFrontendDocked ? focusPage : nil
         if shell.frontendPageRect != pr { shell.frontendPageRect = pr }
         let focusOnScreen = window.convertToScreen(focusPage)
-        if let panel = overlayPanel, panel.frame != overlayPanelFrame(page: focusOnScreen) { panel.setFrame(overlayPanelFrame(page: focusOnScreen), display: true) }
+        let statusOnScreen = window.convertToScreen(linkPreviewPage(frames: frames, focusPage: focusPage))
+        if let panel = overlayPanel, panel.frame != overlayPanelFrame(page: statusOnScreen) { panel.setFrame(overlayPanelFrame(page: statusOnScreen), display: true) }
         syncRingPanel()
         if let find = findPanel, find.frame != findPanelFrame(page: focusOnScreen) { find.setFrame(findPanelFrame(page: focusOnScreen), display: true) }
     }
@@ -521,7 +547,8 @@ extension MainWindowController {
                 guard browsers.runtime(for: id)?.hostWindow != nil, let body = frames[id] else { continue }
                 dev.animator().setFrame(window.convertToScreen(body), display: true)
             }
-            overlayPanel?.animator().setFrame(overlayPanelFrame(page: window.convertToScreen(focusPage)), display: true)
+            overlayPanel?.animator().setFrame(overlayPanelFrame(page: window.convertToScreen(linkPreviewPage(frames: frames, focusPage: focusPage))),
+                                              display: true)
             findPanel?.animator().setFrame(findPanelFrame(page: window.convertToScreen(focusPage)), display: true)
         }
     }
@@ -1203,10 +1230,18 @@ extension MainWindowController {
     func browserManagerOpenedInBackground(_ tabID: UUID) { toastBackgroundTab(tabID) }
 
     /// Open Link in Split View (#257): the link opens as a pane beside the page it was clicked in,
-    /// as ⌥Return does from the command bar; a split of four says so, as Add Split View does.
+    /// as ⌥Return does from the command bar; a split of four says so, as Add Split View does, and opens the link in a tab
+    /// behind the page, as Arc 1.178 does (SplitPaneLimit.link, #1771).
     func browserManagerOpenLinkInSplit(_ url: String, fromTab tabID: UUID) {
         // cra:// is Cra's scripting scheme; a page must not drive it.
         if url.isEmpty || url.lowercased().hasPrefix("cra:") || store.item(tabID) == nil { return }
+        if SplitPaneLimit.link(into: store.paneTabIDs(for: tabID).count, morePanes: store.settings.splitMorePanes) == .tabBehind {
+            CraLog.note("split full: link in a tab behind")
+            browsers.openLinkTab(url, from: tabID, inBackground: true, pagesNewTab: true)
+            // After the tab's own toast, so the split's is the one that shows.
+            showToast("Cannot Add New Pane")
+            return
+        }
         guard store.openLinkInSplit(url, from: tabID, window: windowID) != nil else {
             showToast("Cannot Add New Pane")
             return
@@ -1395,64 +1430,94 @@ extension MainWindowController {
     /// `peek` is opening over this window, or back with its tab (`animated` false, #242).
     func showPeekVeil(for peek: UUID, animated: Bool = true) {
         guard peekVeil.show(for: peek) else { return }
-        if animated { applyPeekVeil(duration: PeekLayout.openVeilDuration, timing: PeekTransition.easeOutCubic) } else { applyPeekVeil(duration: 0) }
+        applyPeekVeil(animated: animated)
     }
 
     /// `peek` waits on its tab while another is on screen (#242): the page snaps back, and the
     /// Peek can veil it again.
     func parkPeekVeil(for peek: UUID) {
         guard peekVeil.hide(for: peek) else { return }
-        applyPeekVeil(duration: 0)
+        applyPeekVeil(animated: false)
     }
 
-    /// `peek` is closing: the page comes back over Arc's 0.2 s while the card lands.
+    /// `peek` is closing: the page comes back on Arc's spring while the card lands.
     func hidePeekVeil(for peek: UUID) {
         guard peekVeil.hide(for: peek) else { return }
-        applyPeekVeil(duration: PeekLayout.closeVeilDuration, timing: PeekTransition.easeOutCubic)
+        applyPeekVeil(animated: true)
     }
 
     /// `peek`'s window is gone (Expand and Add To Split don't animate): the page snaps back.
     func endPeekVeil(for peek: UUID) {
         guard peekVeil.end(for: peek) else { return }
-        applyPeekVeil(duration: 0)
+        applyPeekVeil(animated: false)
     }
 
-    /// cra://debug?peekShown: the page behind a Peek as it is set now (the peek-backdrop scenario).
+    /// cra://debug?peekShown: the page behind a Peek as it is set now (the peek-backdrop scenario): its fade, and how far
+    /// the card and its ground sit in at the sides and at the top and bottom ("inset=9.0,9.0", #1826).
     func peekBackdropShown() -> String {
-        func scale(_ v: NSView?) -> String {
-            String(format: "%.3f", v?.layer.map { CATransform3DGetAffineTransform($0.sublayerTransform).a } ?? 1)
+        func inset(_ v: NSView?) -> String {
+            let i = v?.layer.map(PeekTransition.inset(of:)) ?? .zero
+            return String(format: "%.1f,%.1f", i.width, i.height)
         }
         let content = shell.contentContainer
         // Pages in their own windows (DevTools docked, or CRA_EMBED_PAGES=0); embedded ones go with the content.
         let pages = browsers.runtimes.values.compactMap(\.hostWindow).filter { $0.parent === window && !EmbeddedPages.isHost($0) }
-        return String(format: "veiled=%d alpha=%.2f scale=%@ ground=%d groundScale=%.3f windows=%@", peekVeil.isOn ? 1 : 0, content.alphaValue, scale(content),
-                      shell.hasPeekGround ? 1 : 0, shell.peekGroundScale,
-                      pages.map { String(format: "%.2f@", $0.alphaValue) + scale($0.contentView) }.joined(separator: ","))
+        let ground = shell.peekGroundInset.map { String(format: "%.1f,%.1f", $0.width, $0.height) } ?? "none"
+        return String(format: "veiled=%d alpha=%.2f inset=%@ ground=%@ windows=%@", peekVeil.isOn ? 1 : 0, content.alphaValue, inset(content),
+                      ground, pages.map { String(format: "%.2f@", $0.alphaValue) + inset($0.contentView) }.joined(separator: ","))
     }
 
-    func applyPeekVeil(duration: TimeInterval, timing: CAMediaTimingFunction? = nil) {
-        let look = PeekLayout.backdrop(veiled: peekVeil.isOn, edgeToEdge: shell.fillsWindow)
-        let ground = sidebarUI.shownPalette(of: focusedSpace).gradientColors.first ?? .gray
-        shell.setPeekGround(peekVeil.isOn ? NSColor(ground) : nil, scale: look.scale, after: duration, timing: timing)
+    /// Expand from a Peek (#1827): the page, now the tab's, swells a little in its card and settles, Arc's slight
+    /// bounce. The readout lines give the card's scale near the peak and once it has settled.
+    func popExpandedPage() {
         let content = shell.contentContainer
         let center = CGPoint(x: content.bounds.midX, y: content.bounds.midY)
-        PeekTransition.scaleBackdrop(content, around: center, to: look.scale, duration: duration, timing: timing)
+        PeekTransition.pop(content, around: center)
+        if let window {
+            let screenCenter = window.convertPoint(toScreen: content.convert(center, to: nil))
+            let pages = browsers.runtimes.values.compactMap(\.hostWindow).filter { $0.parent === window && !EmbeddedPages.isHost($0) }
+            for page in pages {
+                guard let view = page.contentView else { continue }
+                PeekTransition.pop(view, around: view.convert(page.convertPoint(fromScreen: screenCenter), from: nil))
+            }
+        }
+        func shown() -> CGFloat { content.layer.map { CATransform3DGetAffineTransform(($0.presentation() ?? $0).sublayerTransform).a } ?? 1 }
+        DispatchQueue.main.asyncAfter(deadline: .now() + PeekLayout.expandPopPeak) {
+            CraLog.note(String(format: "Cra peek expand pop: peak=%.3f", shown()))
+        }
+        DispatchQueue.main.asyncAfter(deadline: .now() + PeekLayout.expandPopDuration + 0.2) {
+            CraLog.note(String(format: "Cra peek expand pop: settled=%.3f", shown()))
+        }
+    }
+
+    /// The page behind, its card's ground and any page windows to the Peek's look: on Arc's springs (`animated`), else
+    /// at once (a Peek parked or ended, the window resized: the inset holds at 9 pt whatever the size).
+    func applyPeekVeil(animated: Bool) {
+        let look = PeekLayout.backdrop(veiled: peekVeil.isOn, edgeToEdge: shell.fillsWindow)
+        let spring = animated ? PeekLayout.backdropSpring(veiled: peekVeil.isOn) : nil
+        let content = shell.contentContainer
+        let scale = look.scale(of: content.bounds.size)
+        let ground = sidebarUI.shownPalette(of: focusedSpace).gradientColors.first ?? .gray
+        shell.setPeekGround(peekVeil.isOn ? NSColor(ground) : nil, scale: scale, spring: spring)
+        let center = CGPoint(x: content.bounds.midX, y: content.bounds.midY)
+        PeekTransition.scaleBackdrop(content, around: center, to: scale, spring: spring)
+        PeekTransition.fadeBackdrop(content, to: look.alpha, spring: spring)
         // Not a window drawing for releaseHiddenFrames: a child below this one, it stays transparent.
         let pages = browsers.runtimes.filter { !releasingFrames.contains($0.key) }.values.compactMap(\.hostWindow).filter { $0.parent === window }
         if let window {
-            // Each page window shrinks around the same point on screen as the page's card.
+            // Each page window shrinks around the same point on screen as the page's card, by the card's scale.
             let screenCenter = window.convertPoint(toScreen: content.convert(center, to: nil))
             for page in pages where !EmbeddedPages.isHost(page) {
                 guard let view = page.contentView else { continue }
                 let pageCenter = view.convert(page.convertPoint(fromScreen: screenCenter), from: nil)
-                PeekTransition.scaleBackdrop(view, around: pageCenter, to: look.scale, duration: duration, timing: timing)
+                PeekTransition.scaleBackdrop(view, around: pageCenter, to: scale, spring: spring)
             }
         }
+        // A window's own alpha takes no spring: it eases over the spring's response, about where it reaches 95 %.
         NSAnimationContext.runAnimationGroup { ctx in
-            ctx.duration = duration
-            ctx.timingFunction = timing
-            content.animator().alphaValue = look.alpha
-            for w in pages { w.animator().alphaValue = look.alpha }
+            ctx.duration = spring?.response ?? 0
+            ctx.timingFunction = PeekTransition.easeOutCubic
+            for w in pages { (spring == nil ? w : w.animator()).alphaValue = look.alpha }
         }
     }
 

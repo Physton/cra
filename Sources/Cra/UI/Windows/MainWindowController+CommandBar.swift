@@ -92,6 +92,7 @@ extension MainWindowController {
             if !HitchMonitor.background { NSApp.activate(ignoringOtherApps: true) }
             // ⌘T on the home page is a new tab's page: it plays in again, as one opened fresh does.
             if mode == .newTab, !homeSearchFromPage, group == nil { homePage.appear(first: true) }
+            takeKeysFromFloatingSidebar()
             homePage.beginSearch(commandBar)
             return
         }
@@ -297,13 +298,13 @@ extension MainWindowController {
             if entered { store.recordTyped(url: url, profile: store.profileID(space: destination.space(focused: focusedSpaceID))) }
             switch destination {
             case .selectedTab: loadInSelectedTab(url)
-            case .routed(let space): store.createTab(url: url, in: space, window: windowID)
+            case .routed(let space): store.createTab(url: url, in: space, window: windowID, fresh: true)
             case .newTab:
-                let tab = store.createTab(url: url, window: windowID)
+                let tab = store.createTab(url: url, window: windowID, fresh: true)
                 if !isStandalone { browsers.beginRedirectRouting(for: tab.id, space: focusedSpaceID) }
             case .group(let id):
                 let tab = store.createTab(url: url, in: store.spaceID(ofItem: id), parent: id, index: store.item(id)?.children.count,
-                                          window: windowID)
+                                          window: windowID, fresh: true)
                 if !isStandalone { browsers.beginRedirectRouting(for: tab.id, space: focusedSpaceID) }
             }
         }
@@ -316,20 +317,15 @@ extension MainWindowController {
         switch s.kind {
         case .switchToTab(let id):
             store.recordQuerySelection(query: query, url: s.url ?? "")
-            // Filling Add Split View's new pane, an open tab comes into the split, as in Arc (#645).
-            let empty = selectedTab?.isEmptyTab == true ? selectedTabID : nil
-            let sameProfile = empty.map { store.profileDirectoryName(item: $0) == store.profileDirectoryName(item: id) } ?? false
-            switch SplitPanePick.of(picked: id, emptyPane: empty, panes: empty.map { store.paneTabIDs(for: $0) } ?? [], sameProfile: sameProfile) {
-            case .switchTo:
-                store.selectTab(id, window: windowID)
-            case .selectPane(let empty):
-                store.selectTab(id, window: windowID)
-                closeSplitPane(empty)
-            case .join(let empty):
-                fillEmptyPane(empty, with: id)
-            }
+            showPickedTab(id)
         case .archived(let id):
-            store.restoreArchived(id)
+            // Filling a split's empty pane, the closed tab comes back into the split: restored behind, then picked as an
+            // open tab is. Selected by the restore, it left the split and its empty pane behind.
+            if selectedTab?.isEmptyTab == true, selectedTabID.flatMap({ store.splitContaining($0) }) != nil {
+                if store.restoreArchived(id, select: false) != nil { showPickedTab(id) }
+            } else {
+                store.restoreArchived(id)
+            }
         case .navigate:
             let address = TypedURL.navigation(typed: typed, rowURL: s.url, rowIsForTyped: typed == commandBar.query)
             open(address ?? commandBar.engine.searchURL(typed), address: address != nil)
@@ -367,6 +363,22 @@ extension MainWindowController {
         }
     }
 
+    /// An open tab picked in the bar: filling Add Split View's new pane it comes into the split, as in Arc (#645);
+    /// otherwise the window switches to it.
+    private func showPickedTab(_ id: UUID) {
+        let empty = selectedTab?.isEmptyTab == true ? selectedTabID : nil
+        let sameProfile = empty.map { store.profileDirectoryName(item: $0) == store.profileDirectoryName(item: id) } ?? false
+        switch SplitPanePick.of(picked: id, emptyPane: empty, panes: empty.map { store.paneTabIDs(for: $0) } ?? [], sameProfile: sameProfile) {
+        case .switchTo:
+            store.selectTab(id, window: windowID)
+        case .selectPane(let empty):
+            store.selectTab(id, window: windowID)
+            closeSplitPane(empty)
+        case .join(let empty):
+            fillEmptyPane(empty, with: id)
+        }
+    }
+
     /// Shift-Return on a search in the bar (Instant Links, #407): the row, the plan and the results go to
     /// the space this window shows.
     func runInstantLinks(_ phrase: String, engine: ChromiumSearchEngine) {
@@ -380,7 +392,7 @@ extension MainWindowController {
     func openInBackground(_ s: Suggestion?, typed: String) -> Bool {
         guard let url = pageURL(s, typed: typed) else { return false }
         store.recordQuerySelection(query: commandBar.query, url: url)
-        let tab = store.createTab(url: url, select: false, window: windowID)
+        let tab = store.createTab(url: url, select: false, window: windowID, fresh: true)
         store.markUnread(tab.id, false)  // Arc saves these read, unlike a link opened in the background
         // Creating the page takes key from the bar; it takes key back and stays open, as while
         // opening (windowDidResignKey).

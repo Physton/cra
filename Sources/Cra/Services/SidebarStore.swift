@@ -84,6 +84,7 @@ final class SidebarStore {
 
     private(set) var ranking = RankingData()
 
+    private(set) var quickActions = QuickActions()
     /// Bumped on every structural change; cheap way for AppKit code to observe.
     private(set) var revision = 0
 
@@ -118,7 +119,8 @@ final class SidebarStore {
     /// peeked row, set when a pinned tab comes on screen, so a tab pinned while open isn't listed until it comes on
     /// screen again (offline Arc 1.174.3, 30 Nov 2026).
     private var droppedOpen: [UUID: [UUID: UUID]] = [:]
-
+    /// Copies a tab's live page into its duplicate as Duplicate makes it, before the original moves on or closes (#1893).
+    @ObservationIgnored var duplicatePage: (UUID, UUID) -> Void = { _, _ in }
     /// Whether a tab's page is loaded; AppDelegate asks the windows' browser managers.
     @ObservationIgnored var hasPage: (UUID) -> Bool = { _ in true }
 
@@ -178,6 +180,7 @@ final class SidebarStore {
 
     /// When this launch's session began: ⌃Tab lists only tabs shown since (RecentTabOrder, #1576).
     @ObservationIgnored let sessionStart: Date
+    @ObservationIgnored private var shownInWindow: [UUID: [UUID: Date]] = [:]  // tab → window → last shown (#1910)
 
     init(clock: Scheduler? = nil) {
         self.clock = clock ?? LiveScheduler.shared
@@ -209,6 +212,7 @@ final class SidebarStore {
         if settings.resetPinnedTabsOnLaunch { for it in PinnedLaunchReset.reset(doc.items) { items[it.id] = it } }
         for h in historyFile.load(or: { [] }) { history[h.url] = h }
         ranking = rankingFile.load(or: { RankingData() })
+        quickActions = QuickActions(Self.quickActionsFile.load(or: { [:] }))
         // A Blank Window's space without its window goes; repair drops what was in it.
         for sid in BlankWindow.orphans(spaces: Array(spaces.values), windows: prefs.windows) {
             spaces[sid] = nil
@@ -286,8 +290,6 @@ final class SidebarStore {
     private(set) var closedPinnedTabs: [ReopenClosedTab.ClosedPinnedTab] = []
     /// The tabs closed in incognito windows, in memory only, for ⇧⌘T there (#1369).
     @ObservationIgnored private var closedIncognito = IncognitoClosedTabs()
-    /// How many tabs closed in incognito windows ⇧⌘T can still bring back.
-    var closedIncognitoTabs: Int { closedIncognito.total }
 
     @ObservationIgnored private var lastRemovedFavorite: RemovedFavorite?
 
@@ -536,6 +538,7 @@ extension SidebarStore {
         let own = isStandalone(window: id) ? gone.focusedSpaceID : nil
         prefs.windows.removeAll { $0.id == id }
         pinnedPeeks[id] = nil
+        for tab in shownInWindow.keys { shownInWindow[tab]?[id] = nil }
         if activeWindowID == id { activeWindowID = prefs.windows.first { !isStandalone(window: $0.id) }?.id ?? prefs.windows[0].id }
         if let sid = own, let space = spaces[sid] {
             invalidateTidySpace(sid)
@@ -953,7 +956,7 @@ extension SidebarStore {
     @discardableResult
     func createTab(url: String, title: String = "", in spaceID: UUID? = nil, pinned: Bool = false,
                    select: Bool = true, parent: UUID? = nil, index: Int? = nil, window: UUID? = nil,
-                   referrer: UUID? = nil, container: UUID? = nil) -> SidebarItem {
+                   referrer: UUID? = nil, container: UUID? = nil, fresh: Bool = false) -> SidebarItem {
         var sid = spaceID ?? focusedSpaceID(window: window), window = window, parent = parent, index = index
         // Chrome's Settings, Extensions, History and password pages never load in incognito: as in
         // Chrome they open in the normal window in use last, which comes to the front (#412).
@@ -975,9 +978,14 @@ extension SidebarStore {
             // A link, pop-up or Peek's page stays in its opener's container, sign-ins and all (#1535).
             // `container`: a page that comes with its live browser (a Peek's) stays in the container it loaded in.
             // A space on a profile has none (Discussion #1749): there the tab takes the space's profile.
+            // `fresh`: a tab from nothing (⌘T, the command bar, a link from another app) opens in the space's default
+            // container, if it picked one (Discussion #1749).
             if !leavesIncognito {
+                let inherited = TabContainerRule.inherited(from: container ?? referrer.flatMap { items[$0]?.tab?.containerID }, in: tabContainers)
+                let spaceDefault = SpaceContainerRule.defaultContainer(space.defaultContainerID, spaceProfile: space.profileID,
+                                                                      incognito: isIncognito(space: space.id), in: tabContainers)
                 t.containerID = SpaceContainerRule.kept(
-                    TabContainerRule.inherited(from: container ?? referrer.flatMap { items[$0]?.tab?.containerID }, in: tabContainers),
+                    SpaceContainerRule.newTab(inherited: inherited, fresh: fresh, spaceDefault: spaceDefault),
                     spaceProfile: space.profileID)
                 // A starter in use has a folder now, as Move to Container keeps it: a tab opened straight into one
                 // (an `ext+container:` link, #1716, or Clear Data…) lists its folder with the others.
@@ -993,7 +1001,10 @@ extension SidebarStore {
         let at = index ?? (settings.newTabsAtTop && !pinned ? 0 : p.children.count)
         p.children.insert(tab.id, at: min(max(0, at), p.children.count))
         items[parentID] = p
-        if select { selectTab(tab.id, window: window) } else { touch() }
+        if select { selectTab(tab.id, window: window) } else {
+            if let window { shownInWindow[tab.id, default: [:]][window] = clock.now }
+            touch()
+        }
         if leavesIncognito, let window {
             activeWindowID = window
             pageLeftIncognito(window)
@@ -1094,7 +1105,7 @@ extension SidebarStore {
     private func noteShown(_ id: UUID, window: UUID) {
         guard var it = items[id] else { return }
         it.isUnread = false
-        if var t = it.tab { t.timeLastActiveAt = clock.now; it.data = .tab(t) }
+        if var t = it.tab { t.timeLastActiveAt = clock.now; it.data = .tab(t); shownInWindow[id, default: [:]][window] = clock.now }
         items[id] = it
         // Selecting a pane focuses it inside its split (Arc: focusItemID).
         if let p = it.parentID, var split = items[p], var s = split.split {
@@ -1286,6 +1297,7 @@ extension SidebarStore {
             copy = createTab(url: t.url, title: t.savedTitle, in: space, pinned: false,
                              select: select, parent: parent, index: idx, window: window, container: t.containerID)
         }
+        duplicatePage(id, copy.id)
         guard !select else { return copy }
         markDuplicateRead(copy.id)
         return items[copy.id]
@@ -1531,9 +1543,16 @@ extension SidebarStore {
         recentCardsInAllSpaces(limit: limit, window: window).map(\.opens)
     }
 
+    /// `shownInWindow` holds when each tab was last shown in each window this session (#1910): ⌃Tab in one window leaves
+    /// out what only another window showed since (RecentTabOrder.lastActive). Not saved: after a launch ⌃Tab lists only
+    /// what is shown again anyway (#1576).
     private func recentEntries(in sid: UUID, window: UUID?) -> [RecentTabOrder.Entry] {
-        shortcutTabs(in: sid, window: window).compactMap { items[$0] }.map { t in
-            RecentTabOrder.Entry(id: t.id, lastActive: t.tab?.timeLastActiveAt,
+        let w = self.window(window).id
+        return shortcutTabs(in: sid, window: window).compactMap { items[$0] }.map { t in
+            let shown = shownInWindow[t.id] ?? [:]
+            let lastActive = RecentTabOrder.lastActive(t.tab?.timeLastActiveAt, inWindow: shown[w],
+                                                       elsewhere: shown.filter { $0.key != w }.values.max())
+            return RecentTabOrder.Entry(id: t.id, lastActive: lastActive,
                                  split: t.parentID.flatMap { items[$0]?.isSplit == true ? $0 : nil })
         }
     }
@@ -2811,6 +2830,9 @@ extension SidebarStore {
         return inside.filter { listed.contains($0.id) }
     }
 
+    /// The tabs a window showed before the one it shows now, newest first.
+    func recentlyShownTabs(window: UUID) -> [UUID] { shownTabs[window]?.newestFirst ?? [] }
+
     /// The tabs a container shows as rows, top to bottom: an open folder's, a closed folder's
     /// peeked ones, one pane per split (its focused one). Arc hands a close over to the row
     /// above or below among these, never to a tab hidden in a closed folder (#105). With "Show
@@ -3207,7 +3229,9 @@ extension SidebarStore {
     func archiveTab(_ id: UUID, reason: ArchiveReason) {
         let going = ReopenClosedGroup.goingWith(id, item: { self.items[$0] },
                                                 isOpen: { self.folders().isRecordedExpanded($0, tabGroup: false) })
-        archiveTabs([id], reason: reason)
+        if archiveOne(id, reason: reason, followSidebarOrder: reason == .manual && settings.followSidebarOrderOnClose) {
+            touch()
+        }
         if let going, archive.first?.id == id { closedGroups.keep(going) }
     }
 
@@ -3233,7 +3257,7 @@ extension SidebarStore {
     }
 
     /// One tab out to the archive, without the touch() that saves: archiveTabs does that once.
-    private func archiveOne(_ id: UUID, reason: ArchiveReason, clearBatchID: UUID? = nil) -> Bool {
+    private func archiveOne(_ id: UUID, reason: ArchiveReason, clearBatchID: UUID? = nil, followSidebarOrder: Bool = false) -> Bool {
         guard let it = items[id], it.isTab else { return false }
         // ⌘Z now brings this tab back, not the tidy or the new group before it (Arc's undo stack).
         lastTidy = nil
@@ -3282,8 +3306,11 @@ extension SidebarStore {
             for (w, sid) in selectedIn {
                 // Closing a pane keeps the split on screen: focus a neighbour pane. The split
                 // still goes back to the tab shown before it (Arc): the closed pane is skipped.
+                let list = lists[w] ?? []
+                let follow = followSidebarOrder && split == nil && focusedSpaceID(window: w) == sid
                 let next = split.flatMap { s in items[s.id]?.children.first { items[$0]?.isTab == true } }
-                    ?? closeSuccessor(of: id, openedFrom: it.tab?.referrerID, in: sid, window: w, list: lists[w] ?? [])
+                    ?? (follow ? CloseSuccessor.inSidebarOrder(closing: id, list: list) : nil)
+                    ?? closeSuccessor(of: id, openedFrom: it.tab?.referrerID, in: sid, window: w, list: list)
                 updateWindow(w) { $0.selectedTabPerSpace[sid] = next }
                 guard focusedSpaceID(window: w) == sid else { continue }
                 if let next { noteShown(next, window: w) }
@@ -3683,8 +3710,13 @@ extension SidebarStore {
         }
     }
 
-    func removeFromArchive(_ id: UUID) {
-        archive.removeAll { $0.id == id }
+    func removeFromArchive(_ id: UUID) { removeFromArchive([id]) }
+
+    /// Several at once, with one save (the command bar's Delete Suggestion on an archived tab, #779).
+    func removeFromArchive(_ ids: [UUID]) {
+        guard !ids.isEmpty else { return }
+        let going = Set(ids)
+        archive.removeAll { going.contains($0.id) }
         touch()
     }
 
@@ -4002,8 +4034,10 @@ extension SidebarStore {
     // MARK: Spaces
 
     @discardableResult
-    func createSpace(title: String, emoji: String, symbol: String? = nil, iconImage: Data? = nil, theme: SpaceTheme? = nil,
-                     focus: Bool = true) -> Space {
+    /// `tintsIconImage`: the picture takes the theme's ink, as a symbol does (Space.iconImageTinted); the app says so
+    /// for a picture of one colour (SpaceIconImage.tintsByDefault), which the store, without AppKit, can't read.
+    func createSpace(title: String, emoji: String, symbol: String? = nil, iconImage: Data? = nil, tintsIconImage: Bool = false,
+                     theme: SpaceTheme? = nil, focus: Bool = true) -> Space {
         let id = UUID()
         let favorites = SidebarItem.container(.favorites(spaceID: id))
         let pinned = SidebarItem.container(.pinned(spaceID: id))
@@ -4012,8 +4046,9 @@ extension SidebarStore {
         items[pinned.id] = pinned
         items[today.id] = today
         let t = theme ?? SpaceTheme.presets[spaceOrder.count % SpaceTheme.presets.count]
-        let space = Space(id: id, title: title, emoji: emoji, theme: t, favoritesContainerID: favorites.id,
+        var space = Space(id: id, title: title, emoji: emoji, theme: t, favoritesContainerID: favorites.id,
                           pinnedContainerID: pinned.id, todayContainerID: today.id, createdAt: clock.now, symbol: symbol, iconImage: iconImage)
+        if iconImage != nil, tintsIconImage { space.iconImageTinted = true }
         spaces[id] = space
         spaceOrder.append(id)
         if settings.sharedFavorites { shareFavorites() }
@@ -4236,6 +4271,18 @@ extension SidebarStore {
         for (folder, profile) in previousProfiles where profileDirectoryName(item: folder) != profile {
             invalidateLiveFolder(folder)
         }
+        touch()
+    }
+
+    /// The container new tabs in the space open in (Discussion #1749); nil: none. Only a space on Default takes one, and
+    /// tabs already open stay where they are.
+    func setDefaultContainer(_ containerID: UUID?, forSpace id: UUID) {
+        let cid = container(containerID)?.id
+        guard var s = spaces[id], s.defaultContainerID != cid,
+              cid == nil || SpaceContainerRule.offers(spaceProfile: s.profileID, incognito: isIncognito(space: id)) else { return }
+        s.defaultContainerID = cid
+        spaces[id] = s
+        if cid != nil { tabContainersChanged = true }  // a starter in use has a folder now: keep the list
         touch()
     }
 
@@ -4568,9 +4615,43 @@ extension SidebarStore {
             it.data = .tab(t)
             items[tid] = it
         }
+        // A space whose default it was opens new tabs in none again (Discussion #1749).
+        for (sid, var s) in spaces where s.defaultContainerID == id {
+            s.defaultContainerID = nil
+            spaces[sid] = s
+        }
         tabContainers = TabContainerRule.removing(id, from: tabContainers)
         tabContainersChanged = true
         ProfileCleanup.schedule(c.directoryName)
         touch()
+    }
+}
+
+extension SidebarStore {
+    /// How many tabs closed in incognito windows ⇧⌘T can still bring back.
+    var closedIncognitoTabs: Int { closedIncognito.total }
+
+    /// Quick Actions (Discussion #1686) are kept in quick-actions.json, apart from settings.json, which syncs to other Macs:
+    /// aliases belong to this one. Written as each edit is made; they change only by hand, in Settings.
+    static var quickActionsFile: JSONStore<[String: String]> { JSONStore("quick-actions.json") }
+
+    /// Saves an alias for `url`, in place of `replacing` when one is being edited; the message to show when it can't.
+    func saveQuickAction(alias: String, url: String, replacing old: String? = nil) -> String? {
+        var actions = quickActions
+        let problem = actions.save(alias: alias, url: url, replacing: old)
+        if problem == nil { setQuickActions(actions) }
+        return problem
+    }
+
+    func removeQuickAction(_ alias: String) {
+        var actions = quickActions
+        actions.remove(alias)
+        setQuickActions(actions)
+    }
+
+    private func setQuickActions(_ actions: QuickActions) {
+        guard actions != quickActions else { return }
+        quickActions = actions
+        _ = Self.quickActionsFile.saveNow(actions.destinations)
     }
 }

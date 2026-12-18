@@ -25,7 +25,9 @@ extension MainWindowController {
             _ = PowerSource.shared.lowBattery
             _ = BrowserHeadersService.shared.store
             _ = BrowserHeadersService.shared.conflicts
-            _ = BrowserHeadersService.shared.bannerDismissed
+            _ = BrowserHeadersService.shared.pausedOwners
+            _ = BrowserHeadersService.shared.dismissedOwners
+            _ = BrowserHeadersService.shared.attachmentRevision
         } onChange: { [weak self] in
             Task { @MainActor in
                 self?.refresh()
@@ -58,8 +60,34 @@ extension MainWindowController {
             drawnShadow?.hide()
         }
         if kind != .system, w.hasShadow { w.hasShadow = false }
+        // The light line inside the edge comes with the system's shadow; without it the window draws its own (#1881).
+        let rim = windowRim ?? WindowRimLayer(window: w)
+        windowRim = rim
+        rim.show(WindowRim.drawn(kind: kind, fullScreen: w.styleMask.contains(.fullScreen) || fullScreenTransitioning),
+                 active: shell.windowActive)
         // The loading bar holds still in a window behind while power saving is active (LoadingIndicator.animates).
         shell.loadingIndicator.powerSaving = saving
+    }
+
+    /// Updates each visible pane card's scoped header override banner strictly for the rules affecting that tab.
+    func syncHeaderOverrideBanners() {
+        let svc = BrowserHeadersService.shared
+        for card in shell.paneCards {
+            let summary = isIncognito ? nil : svc.bannerSummary(forTab: card.tabID)
+            let dismissed = summary.map { svc.isBannerDismissed(for: $0.ownerIDs) } ?? false
+            if let owners = summary?.ownerIDs {
+                card.headerBannerView.onDismiss = { BrowserHeadersService.shared.dismissBanner(owners: owners) }
+                card.headerBannerView.onTogglePause = { BrowserHeadersService.shared.togglePause(owners: owners) }
+                card.headerBannerView.onAbort = { BrowserHeadersService.shared.abortFromBanner(owners: owners) }
+                card.headerStripView.onExpand = { BrowserHeadersService.shared.expandBanner(owners: owners) }
+            } else {
+                card.headerBannerView.onDismiss = nil
+                card.headerBannerView.onTogglePause = nil
+                card.headerBannerView.onAbort = nil
+                card.headerStripView.onExpand = nil
+            }
+            card.updateHeaderOverrideBanner(summary: summary, dismissed: dismissed)
+        }
     }
 
     func refresh() { refresh(focusPageOnSelectionChange: true) }
@@ -180,10 +208,7 @@ extension MainWindowController {
         sidePanel.followSelectedTab()
         // One pill per window (#579): the whole pill only over the agent's tab, from the moment it is in front.
         followAgentPill()
-        shell.updateHeaderOverrideBanner(
-            summary: isIncognito ? nil : BrowserHeadersService.shared.bannerSummary,
-            dismissed: BrowserHeadersService.shared.bannerDismissed
-        )
+        syncHeaderOverrideBanners()
         shell.layoutContentChildren()
         floatingSidebar?.finishMaterialHandoff(to: space.id)
         // A pill per page (#1123), after the layout: each agent tab's pill over its pane as the panes now lie, or away.
@@ -270,13 +295,18 @@ extension MainWindowController {
     /// space's own. Returns whether it changed.
     @discardableResult
     func syncPageTint() -> Bool {
-        var tint: SidebarUIState.PageTintState?
-        if store.settings.sidebarFollowsPage, let tab = selectedTabID,
-           let hex = ToolbarColor.hex(reported: browsers.runtime(for: tab)?.themeColor, remembered: store.item(tab)?.tab?.themeColor) {
-            tint = .init(spaceID: focusedSpaceID, color: hex)
+        var fronts: [UUID: (reported: String?, remembered: String?)] = [:]
+        if store.settings.sidebarFollowsPage {
+            // The spaces a swipe pages through each show their own front page's colour, not only this one (#1850).
+            for space in store.pagedSpaces(window: windowID) {
+                let tab = space.id == focusedSpaceID ? selectedTabID : store.selectedTabID(in: space.id, window: windowID)
+                guard let tab else { continue }
+                fronts[space.id] = (browsers.runtime(for: tab)?.themeColor, store.item(tab)?.tab?.themeColor)
+            }
         }
-        guard sidebarUI.pageTint != tint else { return false }
-        sidebarUI.pageTint = tint
+        let tints = PageTint.colors(enabled: store.settings.sidebarFollowsPage, fronts: fronts)
+        guard sidebarUI.pageTints != tints else { return false }
+        sidebarUI.pageTints = tints
         return true
     }
 
@@ -791,6 +821,7 @@ extension MainWindowController {
             if soundPlaying != ui.soundPlayingTabIDs { ui.soundPlayingTabIDs = soundPlaying }
         }
         syncTabSharing()
+        MCPServer.shared.syncWindowMarks(self)
         let b = browsers.visibleRuntime?.browser
         let canGoBack = canNavigateBack(browsers.visibleTabID, b)
         if sidebarUI.canGoBack != canGoBack { sidebarUI.canGoBack = canGoBack }
