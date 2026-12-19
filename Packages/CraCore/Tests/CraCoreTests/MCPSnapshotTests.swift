@@ -403,6 +403,20 @@ struct MCPSnapshotTests {
         #expect(!filter.contains(backendNodeID: 11, frameID: "child"))
     }
 
+    @Test func queryMatchesAllWordsAcrossNameAndRole() {
+        #expect(MCPSnapshotQuery(nil).matches(name: "Submit", role: "button"))
+        #expect(MCPSnapshotQuery("   ").matches(name: "Submit", role: "button"))
+        let single = MCPSnapshotQuery("button")
+        #expect(single.matches(name: "Save", role: "button"))
+        #expect(!single.matches(name: "Save", role: "link"))
+        let multi = MCPSnapshotQuery("express shipping")
+        #expect(multi.matches(name: "Express Overnight Shipping", role: "button"))
+        #expect(!multi.matches(name: "Express Delivery", role: "button"))
+        let roleAndName = MCPSnapshotQuery("button cart")
+        #expect(roleAndName.matches(name: "Add to Cart", role: "button"))
+        #expect(!roleAndName.matches(name: "Add to Cart", role: "link"))
+    }
+
     @Test func estimatedJSONBytesMatchesSerializedRowSize() throws {
         let rows: [[String: Any]] = [
             ["role": "button", "name": "Submit/Save", "ref": "e-1234-1", "level": NSNumber(value: 1)],
@@ -414,6 +428,25 @@ struct MCPSnapshotTests {
             let actual = try JSONSerialization.data(withJSONObject: row).count
             let estimated = MCPSnapshotBudget.estimatedJSONBytes(of: row)
             #expect(estimated == actual)
+        }
+    }
+
+    @Test func truncatedHintMentionsAllNarrowingOptions() throws {
+        var elementCapped = MCPSnapshotBudget(maxElements: 1)
+        let firstAccepted = elementCapped.accept(rowBytes: 50)
+        let secondAccepted = elementCapped.accept(rowBytes: 50)
+        #expect(firstAccepted && !secondAccepted)
+        let elementHint = try #require(elementCapped.hint)
+
+        var byteCapped = MCPSnapshotBudget()
+        let oversizedAccepted = byteCapped.accept(rowBytes: 120_001)
+        #expect(!oversizedAccepted)
+        let byteHint = try #require(byteCapped.hint)
+
+        for hint in [elementHint, byteHint] {
+            for option in ["rootRef", "selector", "viewport", "interactive", "query", "maxElements", "compact"] {
+                #expect(hint.contains(option), "Truncated hint missing \(option): \(hint)")
+            }
         }
     }
 }

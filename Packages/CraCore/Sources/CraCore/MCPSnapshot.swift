@@ -55,7 +55,7 @@ public struct MCPSnapshotBudget {
             let noun = skipped == 1 ? "element" : "elements"
             return "Offset \(offset) is past the end of the \(skipped) matching \(noun) (page changes can shift results). Read again from offset=0."
         }
-        let narrow = "interactive=true (controls and headings) or query (words of a name)."
+        let narrow = "rootRef or selector, viewport=true, interactive=true (controls and headings), query (words matching a name or role), maxElements, or compact=true."
         guard let nextOffset else {
             return "\(prefix) The next element alone exceeds the limit, so pagination cannot continue. Narrow it with \(narrow)"
         }
@@ -93,6 +93,30 @@ public struct MCPSnapshotBudget {
         }
         if value is NSNull { return 4 }
         return (try? JSONSerialization.data(withJSONObject: value).count) ?? 4
+    }
+}
+
+/// Multi-word case-insensitive matcher for `page_snapshot(query:)`.
+/// Matches when every query word appears in the element's accessible name or equals its role.
+public struct MCPSnapshotQuery: Equatable, Sendable {
+    private let words: [String]
+
+    public init(_ query: String?) {
+        self.words = (query ?? "")
+            .lowercased()
+            .split(whereSeparator: \.isWhitespace)
+            .map(String.init)
+    }
+
+    public var isEmpty: Bool { words.isEmpty }
+
+    public func matches(name: String, role: String) -> Bool {
+        guard !words.isEmpty else { return true }
+        let roleLower = role.lowercased()
+        let nameLower = name.lowercased()
+        return words.allSatisfy { word in
+            roleLower == word || nameLower.contains(word)
+        }
     }
 }
 
