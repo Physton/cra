@@ -24,14 +24,18 @@ final class SpaceColumnView: NSView {
         todayList.preparesControlGlass = prepare
     }
 
+    /// Off screen, the panes stop reading the store and catch up when the pager shows them again (#2024).
+    /// Two panes make one page, so either one catching up asks the pager to lay this column out.
     @discardableResult
     func setPagerVisible(_ visible: Bool) -> Bool {
-        list.setPagerVisible(visible)
+        let pinned = pinnedList.setPagerVisible(visible)
+        let today = todayList.setPagerVisible(visible)
+        return pinned || today
     }
 
-    /// True once this column is laid out at a non-zero size and its list is synced and current.
+    /// True once this column is laid out at a non-zero size and both panes are synced and current.
     var isPagerReady: Bool {
-        bounds.width > 0 && bounds.height > 0 && list.isPagerReady
+        bounds.width > 0 && bounds.height > 0 && pinnedList.isPagerReady && todayList.isPagerReady
     }
 
     /// How far SpacePagerView holds the favorites left of their place (see holdFavorites).
