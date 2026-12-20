@@ -261,13 +261,18 @@ extension AppDelegate {
             SoftwareUpdater.shared.debugUpdaterWindow(label: label, offer: dict["phase"] != "checking"); return true
         }
         if let label = dict["downloadGuards"] {
-            let quit: String = switch quitPrompt(source: .appMenu) {
-            case .downloadsInProgress: "downloads in progress"
-            case .confirmQuit: "Quit Cra?"
-            case .none: "none"
-            }
+            // What a download holds: "Quit Cra?", asked with no download too (#1999), is quitPrompt's readout.
+            let quit = Self.debugName(quitPrompt(source: .appMenu, downloadsOnly: true))
             let relaunch = SoftwareUpdater.shared.relaunchAsksAboutDownloads ? "asks" : "none"
             CraLog.note("download guards \(label): quit=\(quit) autoUpdate=\(autoUpdateBlocker() ?? "none") installAndRelaunch=\(relaunch)")
+            return true
+        }
+        // quitPrompt=<label>: what each way of quitting asks first, and the setting (#1999). ⌘Q and Cra ▸ Quit ask
+        // "Quit Cra?" while Warn before quitting is on; a quit Apple Event and the menu bar item's Quit don't.
+        if let label = dict["quitPrompt"] {
+            let sources: [(String, MenuBarMode.QuitSource)] = [("appMenu", .appMenu), ("appleEvent", .appleEvent), ("menuBarItem", .menuBarItem)]
+            let asks = sources.map { "\($0.0)=\(Self.debugName(quitPrompt(source: $0.1)))" }.joined(separator: " ")
+            CraLog.note("quit prompt \(label): \(asks) warn=\(store.settings.warnBeforeQuitting ? 1 : 0)")
             return true
         }
         // The sidebar as if Cra were in front (1) or behind (0), until the app's next activation change:
@@ -366,9 +371,11 @@ extension AppDelegate {
         }
         if let v = dict["bannerReady"] { SoftwareUpdater.shared.debugReady(v == "none" ? nil : v); return true }
         // updateNotice=<label>: what the update banner says ("update notice <label>: …"); =click clicks it, as
-        // for a Cra.app replaced while it runs (app-replaced-while-running).
+        // for a Cra.app replaced while it runs (app-replaced-while-running); =check reads Cra.app's Info.plist on disk
+        // as Cra coming forward does (a test copy in the background is never active, so the 30 s check skips it).
         if let v = dict["updateNotice"] {
             let u = SoftwareUpdater.shared
+            if v == "check" { u.checkInstalledBundle(); return true }
             if v == "click" { if let n = u.notice { u.act(on: n) } else { CraLog.note("update notice click: none") }; return true }
             CraLog.note("update notice \(v): \(u.notice.map { "\($0.title) \($0.subtitle) (\($0.version))" } ?? "none")")
             return true
@@ -703,6 +710,12 @@ extension AppDelegate {
             NSLog("Cra folderPreview %@: selected=%d", label, preview.debugSelected)
             return true
         }
+        // folderPreviewTips=<label>: "Cra folderPreview <label>: tips=<tip> | …", each row's macOS tooltip, "-" without one.
+        if let label = dict["folderPreviewTips"] {
+            guard let preview = FolderPreviewController.shared.preview else { NSLog("Cra folderPreview %@: closed", label); return true }
+            NSLog("Cra folderPreview %@: tips=%@", label, preview.debugTips.joined(separator: " | "))
+            return true
+        }
         if let label = dict["folderPreviewLit"] {
             guard let preview = FolderPreviewController.shared.preview else { NSLog("Cra folderPreview %@: closed", label); return true }
             NSLog("Cra folderPreview %@: lit=%@ top=%.0f", label, preview.debugLit.map(String.init).joined(separator: ","), preview.debugTop)
@@ -913,6 +926,13 @@ extension AppDelegate {
         if let r = dict["rowShadow"] {
             let shadow = UUID(uuidString: r).flatMap { SpaceListView.debugRowShadow($0, ui: main.sidebarUI) }
             CraLog.note("row shadow \(dict["label"] ?? r): \(shadow ?? "absent")")
+            return true
+        }
+        // rowGlowFade=<id>&label=<label> (#2102): "row glow fade <label>: top=<clear>-><full>|none bottom=…", where that
+        // item's open row's Selected tab glow fades at the list's edges; "absent" without a row.
+        if let r = dict["rowGlowFade"] {
+            let fade = UUID(uuidString: r).flatMap { SpaceListView.debugRowGlowFade($0, ui: main.sidebarUI) }
+            CraLog.note("row glow fade \(dict["label"] ?? r): \(fade ?? "absent")")
             return true
         }
         // rowShadowFalls=<id>&label=<label> (#831): "row shadow falls <label>: inside=<yes|no> below=<yes|no>", whether
@@ -1127,15 +1147,32 @@ extension AppDelegate {
                                    pressure: type == .leftMouseDown ? 1 : 0)
             }
             if let down = event(.leftMouseDown) { receiver.mouseDown(with: down) }
+            if dict["motion"] == "1", let layer = t.view.subviews.compactMap({ $0 as? NSImageView }).first?.layer {
+                let slides = layer.animation(forKey: "transform.translation.x") is CASpringAnimation
+                // The additive turn crosses zero when the glyph swings past its resting angle.
+                let animations = (layer.animationKeys() ?? []).compactMap { layer.animation(forKey: $0) }
+                let turnsPastRest = animations.contains { animation in
+                    guard let turn = animation as? CAKeyframeAnimation, turn.keyPath == "transform",
+                          let frames = turn.values as? [NSValue], let first = frames.first else { return false }
+                    return frames.contains { $0.caTransform3DValue.m12 * first.caTransform3DValue.m12 < -0.02 }
+                }
+                CraLog.note("button motion \(name): slideSpring=\(slides) turnPastRest=\(turnsPastRest) crossfade=\(animations.contains { $0 is CATransition })")
+            }
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) {
                 // The glyph's ink on a line of its own (#1750: nearly opaque while held).
                 func ink() -> String {
                     (t.view as? SidebarGlyphButton)?.debugGlyphInk ?? (t.view as? LibraryButtonView)?.debugGlyphInk ?? "-"
                 }
+                func logScale(_ phase: String) {
+                    let scale = t.view.layer?.transform.m11 ?? 1
+                    CraLog.note("button scale \(name) \(phase): " + String(format: "%.2f", Double(scale)))
+                }
+                logScale("held")
                 CraLog.note("button press \(name) held: " + t.readout())
                 CraLog.note("button press \(name) ink held: \(ink())")
                 if let up = event(.leftMouseUp) { receiver.mouseUp(with: up) }
                 DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) {
+                    logScale("let go")
                     CraLog.note("button press \(name) let go: " + t.readout())
                     CraLog.note("button press \(name) ink let go: \(ink())")
                 }
@@ -1232,6 +1269,12 @@ extension AppDelegate {
                 CraLog.note("dev extensions \(label):\(did) symbol=\(bar?.debugExtensionsSymbol ?? "no bar") "
                     + "popover=\(main?.developerExtensions.debugReadout ?? "-") barPins=\(pins.isEmpty ? "none" : pins)")
             }
+            return true
+        }
+        // barsShown=<label>: whether the window lays out its pages' bars (the toolbar, or the developer bar on a Developer
+        // Mode site with the toolbar hidden) and the focused pane's bar's height: 40 for the developer bar (#2142).
+        if let label = dict["barsShown"] {
+            CraLog.note("bars shown \(label): \(main.shell.panesShowBars ? 1 : 0) height=\(Int(main.shell.focusedCard?.toolbarHeight ?? 0))")
             return true
         }
         // developerBar=<label>: the focused pane's developer bar: its glyph, the hover it shows with the pointer on it, the
@@ -1358,6 +1401,15 @@ extension AppDelegate {
             CraLog.note("prewarm \(label) copy: outcome=\(outcome.rawValue) renewed=\(renewed) fresh files=\(fresh)")
             withExtendedLifetime(prewarmer) {}
             try? FileManager.default.removeItem(at: dir)
+        }
+    }
+
+    /// A quit question as the scenario readouts name it.
+    static func debugName(_ prompt: QuitPrompt) -> String {
+        switch prompt {
+        case .downloadsInProgress: "downloads in progress"
+        case .confirmQuit: "Quit Cra?"
+        case .none: "none"
         }
     }
 }
