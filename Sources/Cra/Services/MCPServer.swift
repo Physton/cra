@@ -517,7 +517,7 @@ extension MCPServer {
         }
         protocolSession.privateControl = { [weak self, weak protocolSession] method, params, completion in
             guard let self else {
-                completion(MCPProtocol.content("Cra MCP server is unavailable.", failed: true))
+                completion(MCPError.content("Cra MCP server is unavailable.", code: .pageUnavailable))
                 return
             }
             let clientName = protocolSession?.clientName ?? ""
@@ -529,41 +529,15 @@ extension MCPServer {
         // The connection's session; a `cra` command's initialize may swap it for the one it names (adopt below).
         let owner = Owner(keeper.open())
         connections[owner.id, default: []].insert(client)
-        let state = MCPClientState()
-
-        // Event-driven non-blocking channel directly on .main: zero OS thread spawns per CLI call,
-        // zero E-core utility hops, and synchronous writes on the fast path.
-        let channel = MCPClientChannel(fd: client) { [weak self] channel, line in
-            guard let self, self.enabled, self.generation == session, !self.stoppedSessions.contains(owner.id) else {
-                channel.completeRequest(nil)
+        let dispatcher = MCPChannelDispatcher(isActive: { [weak self] in
+            guard let self else { return false }
+            return self.enabled && self.generation == session && !self.stoppedSessions.contains(owner.id)
+        }) { [weak self] line, parsed, reply, finishReply in
+            guard let self else {
+                finishReply(nil)
                 return
             }
-            let rawParsed = try? JSONSerialization.jsonObject(with: line, options: [.fragmentsAllowed])
-            let request = rawParsed as? [String: Any]
-            if request?["jsonrpc"] as? String == "2.0", request?["id"] == nil,
-               request?["method"] as? String == "notifications/cancelled",
-               let params = request?["params"] as? [String: Any], let id = params["requestId"], let key = MCPClientState.key(id) {
-                state.requests[key]?.cancel()
-                channel.completeRequest(nil)
-                return
-            }
-            let key = request?["id"].flatMap(MCPClientState.key)
-            if let key, state.requests[key] != nil {
-                channel.completeRequest(try? JSONSerialization.data(withJSONObject: MCPProtocol.error(id: request!["id"]!, code: -32600, message: "Request ID is already in flight.")))
-                return
-            }
-            let reply = MCPReply()
-            if let key { state.requests[key] = reply }
-            var completedSync = false
-            var timeoutWork: DispatchWorkItem?
-            let finishReply: (Data?) -> Void = { [weak channel] data in
-                guard reply.finish(data) else { return }
-                timeoutWork?.cancel(); timeoutWork = nil
-                if let key, state.requests[key] === reply { state.requests.removeValue(forKey: key) }
-                completedSync = true
-                channel?.completeRequest(data)
-            }
-            protocolSession.receive(line, parsedObject: rawParsed, perform: { name, arguments, completion in
+            protocolSession.receive(line, parsedObject: parsed, perform: { name, arguments, completion in
                 // Nothing runs before the user allowed this agent.
                 guard self.authorize(client: client, name: protocolSession.clientName ?? "", peer: peer, completion: {
                     completion(MCPInputOutcome.rejected($0, for: name, code: .authorization))
@@ -595,19 +569,14 @@ extension MCPServer {
             }) { data in
                 finishReply(data)
             }
-            if !completedSync && reply.isPending {
-                let work = DispatchWorkItem { [weak channel] in
-                    guard reply.isPending else { return }
-                    reply.cancel()
-                    if let key, state.requests[key] === reply { state.requests.removeValue(forKey: key) }
-                    if reply.finish(nil) {
-                        shutdown(client, SHUT_RDWR)
-                        channel?.completeRequest(nil)
-                    }
-                }
-                timeoutWork = work
-                DispatchQueue.main.asyncAfter(deadline: .now() + MCPProtocol.responseTimeout(line), execute: work)
-            }
+        }
+
+        // Event-driven non-blocking channel directly on .main: zero OS thread spawns per CLI call,
+        // zero E-core utility hops, and synchronous writes on the fast path.
+        let channel = MCPClientChannel(fd: client) { channel, line, parsed in
+            dispatcher.dispatch(channel: channel, line: line, parsed: parsed)
+        } onCancel: { key in
+            dispatcher.cancel(key: key)
         } onEOF: { [weak self] in
             self?.cancelHandoffWaiters(forClient: client)
         } onDisconnected: { [weak self] in
@@ -702,23 +671,23 @@ extension MCPServer {
             completion(jsonContent(["sessions": rows]))
         case "_cra/close":
             guard let session = params["session"] as? String else {
-                completion(MCPProtocol.content("session must be a string (use \"\" for the default session).", failed: true))
+                completion(MCPError.content("session must be a string (use \"\" for the default session).", code: .invalidArgument))
                 return
             }
             let label = session.isEmpty ? "default" : session
             guard let target = keeper.resolveOwned(clientName: clientName, signer: peer.signer, launcher: peer.launcher, session: session, now: now) else {
-                completion(MCPProtocol.content("No session '\(label)' found for this caller.", failed: true))
+                completion(MCPError.content("No session '\(label)' found for this caller.", code: .failed))
                 return
             }
             guard !sessionHasRunningDownloads(target) else {
-                completion(MCPProtocol.content("Session '\(label)' has a running download and cannot be closed.", failed: true))
+                completion(MCPError.content("Session '\(label)' has a running download and cannot be closed.", code: .failed))
                 return
             }
             switch keeper.closeOwned(target, now: now) {
             case .notFound:
-                completion(MCPProtocol.content("No session '\(label)' found for this caller.", failed: true))
+                completion(MCPError.content("No session '\(label)' found for this caller.", code: .failed))
             case .activeConnection:
-                completion(MCPProtocol.content("Session '\(label)' has an active connection and cannot be closed.", failed: true))
+                completion(MCPError.content("Session '\(label)' has an active connection and cannot be closed.", code: .failed))
             case .closed:
                 stoppedSessions.remove(target)
                 endSession(target, stopWorking: true)
@@ -727,23 +696,23 @@ extension MCPServer {
             }
         case "_cra/keepalive":
             guard let session = params["session"] as? String else {
-                completion(MCPProtocol.content("session must be a string (use \"\" for the default session).", failed: true))
+                completion(MCPError.content("session must be a string (use \"\" for the default session).", code: .invalidArgument))
                 return
             }
             let label = session.isEmpty ? "default" : session
             guard let seconds = (params["seconds"] as? NSNumber)?.doubleValue,
                   CFGetTypeID(params["seconds"] as CFTypeRef) != CFBooleanGetTypeID(),
                   seconds.isFinite, seconds > 0 else {
-                completion(MCPProtocol.content("keepalive requires seconds > 0.", failed: true))
+                completion(MCPError.content("keepalive requires seconds > 0.", code: .invalidArgument))
                 return
             }
             guard let target = keeper.resolveOwned(clientName: clientName, signer: peer.signer, launcher: peer.launcher, session: session, now: now) else {
-                completion(MCPProtocol.content("No session '\(label)' found for this caller.", failed: true))
+                completion(MCPError.content("No session '\(label)' found for this caller.", code: .failed))
                 return
             }
             switch keeper.keepalive(target, now: now, grace: seconds) {
             case .notFound:
-                completion(MCPProtocol.content("No session '\(label)' found for this caller.", failed: true))
+                completion(MCPError.content("No session '\(label)' found for this caller.", code: .failed))
             case .open(let grace):
                 let effective = max(sessionGraces[target] ?? sessionGrace, grace)
                 sessionGraces[target] = effective
@@ -755,7 +724,7 @@ extension MCPServer {
                 completion(jsonContent(["session": session, "state": "kept", "graceSeconds": Int(actual.rounded())]))
             }
         default:
-            completion(MCPProtocol.content("Unsupported control method \(method).", failed: true))
+            completion(MCPError.content("Unsupported control method \(method).", code: .invalidArgument))
         }
     }
 
@@ -836,6 +805,10 @@ extension MCPServer {
     /// (Allow / Don't Allow) and remembers the answer; until then calls get a message to wait.
     private func authorize(client: Int32, name: String, peer: MCPPeer, completion: @escaping ([String: Any]) -> Void) -> Bool {
         let id = MCPAgents.identity(clientName: name, signer: peer.signer)
+        if MCPAgents.signer(for: id) == .unknown {
+            completion(MCPProtocol.content("Cra couldn't identify the program calling it.", failed: true))
+            return false
+        }
         let isFirstCheckForConnection = identities[client] != id
         identities[client] = id
         if approvesAgentsForRun { return true }
@@ -947,6 +920,7 @@ extension MCPServer {
     }
 
     private static func withHeaderNotice(_ result: [String: Any], owner: UUID) -> [String: Any] {
+        let result = MCPError.adding(to: result, code: .failed)
         let meta = result["_meta"] as? [String: Any]
         if meta?[MCPProtocol.askingKey] as? Bool == true { return result }
         guard let notice = BrowserHeadersService.shared.consumePendingNotice(for: owner) else { return result }
@@ -957,12 +931,12 @@ extension MCPServer {
                          clientID: Int32 = -1, reply: MCPReply? = nil, finishOnEOF: (() -> Void)? = nil,
                          canContinue: @escaping () -> Bool, peerIsOpen: @escaping () -> Bool = { true }, woke: Bool = false,
                          completion: @escaping ([String: Any]) -> Void) {
-        func reject(_ code: MCPInputOutcome.Failure, _ message: String) {
-            completion(MCPInputOutcome.rejected(MCPProtocol.content(message, failed: true), for: name, code: code))
+        func reject(_ code: MCPInputOutcome.Failure, _ message: String, setting: String? = nil, reason: MCPError.Reason? = nil) {
+            completion(MCPInputOutcome.rejected(MCPProtocol.content(message, failed: true), for: name, code: code, setting: setting, reason: reason))
         }
         guard let app else { reject(.pageUnavailable, "Browser is unavailable"); return }
         if name == "tabs_list" {
-            completion((try? MCPCDP.content(sidebarTabs(owner: owner, app: app, includeOpeners: true))) ?? MCPProtocol.content("Could not list tabs", failed: true))
+            completion((try? MCPCDP.content(sidebarTabs(owner: owner, app: app, includeOpeners: true))) ?? MCPError.content("Could not list tabs", code: .failed))
             return
         }
         if name == "tabs_search" { searchTabs(arguments, owner: owner, app: app, completion: completion); return }
@@ -990,11 +964,11 @@ extension MCPServer {
             reject(.tabUnavailable, MCPProtocol.unknownTab); return
         }
         guard handoffs.allowsPageTool(tabID: id) else {
-            reject(.tabUnavailable, "Tab is handed off to the user. Use tab_handoff to inspect status or resume."); return
+            reject(.tabUnavailable, "Tab is handed off to the user. Use tab_handoff to inspect status or resume.", reason: .handedOff); return
         }
         if name == "page_batch" { batch(id, arguments, owner: owner, canContinue: canContinue, peerIsOpen: peerIsOpen, completion: completion); return }
         if name == "tab_move" || name == "tab_update" {
-            guard agentTabs[id] == nil else { completion(MCPProtocol.content("Windowless pages aren't in the sidebar.", failed: true)); return }
+            guard agentTabs[id] == nil else { completion(MCPError.content("Windowless pages aren't in the sidebar.", code: .tabUnavailable)); return }
             name == "tab_move" ? tabMove(id, arguments, completion: completion) : tabUpdate(id, arguments, completion: completion)
             return
         }
@@ -1002,7 +976,7 @@ extension MCPServer {
             reject(.tabBusy, "Tab is busy with another MCP action. Inspect its result before continuing."); return
         }
         if let agent = agentTabs[id], agent.owner == owner, name == "tab_show" || name == "tab_close" {
-            if name == "tab_show" { completion(MCPProtocol.content("This is a windowless agent tab. Use page_screenshot to inspect it or open its URL in a normal tab.", failed: true)); return }
+            if name == "tab_show" { completion(MCPError.content("This is a windowless agent tab. Use page_screenshot to inspect it or open its URL in a normal tab.", code: .tabUnavailable)); return }
             transfers.removeValue(forKey: id)?.close()
             MCPPage.removeBlocker(for: agent.browser); agent.browser.close(); agentTabs.removeValue(forKey: id); pages.removeValue(forKey: id)?.detach(); pointerPositions.removeValue(forKey: id)
             detachTabForHeaders(id)
@@ -1016,9 +990,14 @@ extension MCPServer {
         }
         if name == "download_status" || name == "download_cancel" {
             do {
-                guard canContinue(), agentTabs[id]?.owner == owner, let transfer = transfers[id] else { throw MCPCDP.Failure(message: "This connection's agent tab has no downloads.") }
+                guard canContinue(), agentTabs[id]?.owner == owner, let transfer = transfers[id] else {
+                    throw MCPCDP.Failure(message: "This connection's agent tab has no downloads.", code: .tabUnavailable)
+                }
                 completion(try transfer.run(name, arguments: arguments))
-            } catch { completion(MCPProtocol.content(error.localizedDescription, failed: true)) }
+            } catch {
+                let code = (error as? MCPCDP.Failure)?.code ?? .failed
+                completion(MCPError.content(error.localizedDescription, code: code))
+            }
             return
         }
         let browser: CraBrowser
@@ -1077,7 +1056,7 @@ extension MCPServer {
             do {
                 var result: [String: Any]
                 if name == "page_download" {
-                    guard browser.isAgent else { throw MCPCDP.Failure(message: "Download tools need a windowless tab this connection opened (tab_open windowless=true).") }
+                    guard browser.isAgent else { throw MCPCDP.Failure(message: "Download tools need a windowless tab this connection opened (tab_open windowless=true).", code: .tabUnavailable) }
                     if transfers[id] == nil {
                         guard transfers.count < 16 else { throw MCPCDP.Failure(message: "File-transfer tab limit reached. Close an existing transfer tab first.") }
                         transfers[id] = MCPTransfers(browser)
@@ -1154,13 +1133,21 @@ extension MCPServer {
                        let ref = arguments["ref"] as? String,
                        Self.text(result).contains("tale"),
                        let fresh = await page.redrawn(ref, cdp: cdp) {
-                        result = MCPProtocol.content(Self.text(result) + " The page redrew it: \(fresh) has the same role and name.", failed: true)
+                        var updated = result
+                        if let withText = MCPProtocol.content(Self.text(result) + " The page redrew it: \(fresh) has the same role and name.", failed: true)["content"] {
+                            updated["content"] = withText
+                        }
+                        result = updated
                     }
                     result = input.reportingOutcome(in: result)
                     if let afterBlocker = MCPPage.blocker(of: browser), afterBlocker.id != beforeBlockerID {
                         result = Self.addingBlocker(afterBlocker, to: result)
                     }
                 } else if name == "page_evaluate" {
+                    guard allowsScripts else {
+                        reject(.toolDisabled, "page_evaluate is off. The user can turn on Settings ▸ AI ▸ Agents ▸ Let agents run JavaScript in pages; until then use page_read, page_snapshot and page_screenshot.", setting: "allowsScripts")
+                        return
+                    }
                     let expression = arguments["expression"] as! String
                     // Non-input stdio EOF still drains the response, as the bridge contract promises.
                     let value = try await cdp.call("Runtime.evaluate", ["expression": expression, "returnByValue": true, "awaitPromise": true, "timeout": 10000], timeout: 15, cleanup: true)
@@ -1174,7 +1161,19 @@ extension MCPServer {
                 if let ref = resolvingRef ?? (arguments["ref"] as? String), message.contains("tale"), let fresh = await page.redrawn(ref, cdp: cdp) {
                     message += " The page redrew it: \(fresh) has the same role and name."
                 }
-                reject(.referenceUnavailable, message)
+                let failure = error as? MCPCDP.Failure
+                let code = failure?.code ?? .failed
+                let setting = failure?.setting
+                if MCPProtocol.inputTools.contains(name) {
+                    let inputFailure = MCPInputOutcome.Failure(rawValue: code.rawValue) ?? .inputFailed
+                    var failed = MCPInputOutcome.rejected(MCPProtocol.content(message, failed: true), for: name, code: inputFailure, setting: setting)
+                    if code != MCPError.Code(inputFailure) {
+                        failed = MCPError.adding(to: failed, code: code, setting: setting, overwrite: true)
+                    }
+                    completion(failed)
+                } else {
+                    completion(MCPError.content(message, code: code, setting: setting))
+                }
             }
         }
     }
@@ -1329,7 +1328,7 @@ extension MCPServer {
         let returned = Array(matches.prefix(limit))
         let result: [String: Any] = ["tabs": returned, "count": matches.count,
                                      "returned": returned.count, "truncated": matches.count > returned.count]
-        completion((try? MCPCDP.content(result)) ?? MCPProtocol.content("Could not search tabs", failed: true))
+        completion((try? MCPCDP.content(result)) ?? MCPError.content("Could not search tabs", code: .failed))
     }
 
     private func openTab(_ arguments: [String: Any], owner: UUID, app: AppDelegate, canContinue: @escaping () -> Bool,
@@ -1340,7 +1339,8 @@ extension MCPServer {
         }
         guard canContinue(), let url = arguments["url"] as? String, MCPProtocol.navigable(url),
               let window = splitWindow ?? app.mainWindows.first(where: { $0.windowID == app.store.lastNormalWindowID && !$0.isIncognito }) else {
-            completion(MCPProtocol.content("Opening a tab requires an HTTP(S) URL and a normal browser window.", failed: true)); return
+            let validURL = (arguments["url"] as? String).map(MCPProtocol.navigable) == true
+            completion(MCPError.content("Opening a tab requires an HTTP(S) URL and a normal browser window.", code: validURL ? .pageUnavailable : .invalidArgument)); return
         }
         let captureNetwork = MCPNetworkLog.captureRequested(arguments)
         // Settings ▸ AI ▸ Agents ▸ Show what agents do (#1557): the page comes to the front, a sidebar tab picked.
@@ -1386,10 +1386,10 @@ extension MCPServer {
                                    owner: UUID, app: AppDelegate, canContinue: @escaping () -> Bool,
                                    completion: @escaping ([String: Any]) -> Void) {
         guard arguments["splitWith"] == nil else {
-            completion(MCPProtocol.content("splitWith cannot be combined with windowless=true.", failed: true)); return
+            completion(MCPError.content("splitWith cannot be combined with windowless=true.", code: .invalidArgument)); return
         }
         if let refusal = MCPProtocol.windowlessRefusal(owner: owner, owners: agentTabs.values.map(\.owner)) {
-            completion(MCPProtocol.content(refusal, failed: true)); return
+            completion(MCPError.content(refusal, code: .failed)); return
         }
         // In the named space's profile, else the one in front (or, with only some profiles open to agents, the
         // first space whose profile is). clean=true: an empty profile of the connection's own (MCPCleanProfile).
@@ -1400,7 +1400,7 @@ extension MCPServer {
             profile = AppPaths.chromiumCache.appendingPathComponent(MCPCleanProfile.folderName(connection: owner), isDirectory: true).path
         } else {
             let found = space(named: arguments["space"] as? String, window: window.windowID)
-            if let error = found.error { completion(MCPProtocol.content(error, failed: true)); return }
+            if let error = found.error { completion(MCPError.content(error, code: found.code ?? .invalidArgument)); return }
             profile = app.store.profilePath(space: found.id)
         }
         let id = UUID()
@@ -1442,7 +1442,8 @@ extension MCPServer {
                   !browser.isClosed, canContinue(),
                   self.agentTabs[id]?.browser === browser, self.allowsTab(id, owner: owner, app: app) else {
                 self?.rollbackWindowlessTab(id, browser: browser, page: page)
-                completion(MCPProtocol.content("The windowless page didn't start in time. Try again.", failed: true)); return
+                let code: MCPError.Code = (!browser.isClosed && canContinue()) ? .timedOut : .pageUnavailable
+                completion(MCPError.content("The windowless page didn't start in time. Try again.", code: code)); return
             }
             do {
                 if captureNetwork {
@@ -1457,7 +1458,7 @@ extension MCPServer {
                 }
             } catch {
                 self.rollbackWindowlessTab(id, browser: browser, page: page)
-                completion(MCPProtocol.content(error.localizedDescription, failed: true)); return
+                completion(MCPError.content(error.localizedDescription, code: (error as? MCPCDP.Failure)?.code ?? .failed)); return
             }
             if BrowserHeadersService.shared.hasRules(for: owner) {
                 _ = await BrowserHeadersService.shared.syncSessionRules(failingOwner: owner)
@@ -1468,7 +1469,8 @@ extension MCPServer {
                   !browser.isClosed, canContinue(),
                   self.agentTabs[id]?.browser === browser, self.allowsTab(id, owner: owner, app: app) else {
                 self.rollbackWindowlessTab(id, browser: browser, page: page)
-                completion(MCPProtocol.content("The windowless page didn't start in time. Try again.", failed: true)); return
+                let code: MCPError.Code = (!browser.isClosed && canContinue()) ? .timedOut : .pageUnavailable
+                completion(MCPError.content("The windowless page didn't start in time. Try again.", code: code)); return
             }
             completion(try! MCPCDP.content(reply))
         }
@@ -1498,15 +1500,15 @@ extension MCPServer {
         let select = arguments["select"] as? Bool == true
         var space: UUID?
         if arguments["splitWith"] != nil, splitWithID == nil {
-            completion(MCPProtocol.content("splitWith must be a tab ID from tabs_list.", failed: true)); return
+            completion(MCPError.content("splitWith must be a tab ID from tabs_list.", code: .invalidArgument)); return
         }
         if let splitWithID {
             guard allowsTab(splitWithID, owner: owner, app: app), let anchor = app.store.mcpTab(splitWithID), let anchorURL = anchor.tab?.url,
                   MCPProtocol.navigable(anchorURL), let anchorSpace = app.store.spaceID(ofItem: splitWithID, window: window.windowID) else {
-                completion(MCPProtocol.content("splitWith must be an open web tab from tabs_list.", failed: true)); return
+                completion(MCPError.content("splitWith must be an open web tab from tabs_list.", code: .invalidArgument)); return
             }
             guard app.store.paneTabIDs(for: splitWithID).count < app.store.splitPaneLimit else {
-                completion(MCPProtocol.content("Cannot Add New Pane: the split has reached its pane limit.", failed: true)); return
+                completion(MCPError.content("Cannot Add New Pane: the split has reached its pane limit.", code: .failed)); return
             }
             let visible = app.mainWindows.contains { candidate in
                 guard !candidate.isIncognito,
@@ -1514,28 +1516,28 @@ extension MCPServer {
                 return app.store.visiblePaneTabIDs(in: candidateSpace, window: candidate.windowID).contains(splitWithID)
             }
             guard !visible || select else {
-                completion(MCPProtocol.content("splitWith is visible; pass select=true to change its view.", failed: true)); return
+                completion(MCPError.content("splitWith is visible; pass select=true to change its view.", code: .invalidArgument)); return
             }
             space = anchorSpace
         }
         if let name = arguments["space"] as? String {
             let found = self.space(named: name, window: window.windowID)
-            if let error = found.error { completion(MCPProtocol.content(error, failed: true)); return }
+            if let error = found.error { completion(MCPError.content(error, code: found.code ?? .invalidArgument)); return }
             if let splitWithID, !app.store.isInSpace(splitWithID, found.id) {
-                completion(MCPProtocol.content("space must match the space of splitWith.", failed: true)); return
+                completion(MCPError.content("space must match the space of splitWith.", code: .invalidArgument)); return
             }
             space = found.id
         } else if space == nil, profileAccess.isLimited {
             // The space in front may be one agents can't use: the first one they can.
             let found = self.space(named: nil, window: window.windowID)
-            if let error = found.error { completion(MCPProtocol.content(error, failed: true)); return }
+            if let error = found.error { completion(MCPError.content(error, code: found.code ?? .invalidArgument)); return }
             space = found.id
         }
         if let refusal = MCPNetworkLog.captureProblem(
             captureNetwork: captureNetwork,
             usesWebKit: PageEngines.engine(for: url, tab: nil) == .webKit
         ) {
-            completion(MCPProtocol.content(refusal, failed: true)); return
+            completion(MCPError.content(refusal, code: .pageUnavailable)); return
         }
         // The agent, not the user, changes the tabs in front: the pill's words keep their hold (followAgentPill).
         if select { window.agentMovesTheFront = true }
@@ -1548,7 +1550,7 @@ extension MCPServer {
             guard let pane = app.store.openLinkInSplit(url, from: splitWithID, window: window.windowID, select: select,
                                                        placement: .afterAnchor, byPage: false),
                   let split = app.store.splitContaining(pane.id) else {
-                completion(MCPProtocol.content("Could not add the page to Split View.", failed: true)); return
+                completion(MCPError.content("Could not add the page to Split View.", code: .failed)); return
             }
             tabID = pane.id
             let panes = app.store.paneTabIDs(for: pane.id).map(\.uuidString)
@@ -1572,14 +1574,14 @@ extension MCPServer {
                 window.window?.makeKeyAndOrderFront(nil)
                 NSApp.activate(ignoringOtherApps: true)
             }
-            completion((try? MCPCDP.content(reply)) ?? MCPProtocol.content("Could not open tab.", failed: true))
+            completion((try? MCPCDP.content(reply)) ?? MCPError.content("Could not open tab.", code: .failed))
             return
         }
         // Create the runtime unloaded synchronously (even with select=true) so Store observation's show()
         // finds it already registered and doesn't race Network.enable or session header rules with an early load.
         guard let runtime = window.browsers.ensureRuntime(for: tabID, loadInitialURL: false) else {
             rollbackOpenedTab(tabID, owner: owner, app: app, window: window, isSplit: isSplit, page: nil)
-            completion(MCPProtocol.content("Could not start browser page for tab.", failed: true)); return
+            completion(MCPError.content("Could not start browser page for tab.", code: .pageUnavailable)); return
         }
         let browser = runtime.browser
         let page = page(for: tabID, browser: browser)
@@ -1598,7 +1600,8 @@ extension MCPServer {
                   self.allowsTab(tabID, owner: owner, app: app),
                   app.runtime(for: tabID)?.browser === browser else {
                 self?.rollbackOpenedTab(tabID, owner: owner, app: app, window: window, isSplit: isSplit, page: page)
-                completion(MCPProtocol.content("The tab didn't start in time. Try again.", failed: true)); return
+                let code: MCPError.Code = (!browser.isClosed && canContinue()) ? .timedOut : .pageUnavailable
+                completion(MCPError.content("The tab didn't start in time. Try again.", code: code)); return
             }
             if captureNetwork {
                 do {
@@ -1607,7 +1610,7 @@ extension MCPServer {
                     _ = try await page.enableNetworkCapture(cdp)
                 } catch {
                     self.rollbackOpenedTab(tabID, owner: owner, app: app, window: window, isSplit: isSplit, page: page)
-                    completion(MCPProtocol.content(error.localizedDescription, failed: true)); return
+                    completion(MCPError.content(error.localizedDescription, code: (error as? MCPCDP.Failure)?.code ?? .failed)); return
                 }
             }
             if BrowserHeadersService.shared.hasRules(for: owner) {
@@ -1620,9 +1623,10 @@ extension MCPServer {
                   self.allowsTab(tabID, owner: owner, app: app),
                   app.runtime(for: tabID)?.browser === browser else {
                 self.rollbackOpenedTab(tabID, owner: owner, app: app, window: window, isSplit: isSplit, page: page)
-                completion(MCPProtocol.content("The tab didn't finish opening in time. Try again.", failed: true)); return
+                let code: MCPError.Code = (!browser.isClosed && canContinue()) ? .timedOut : .pageUnavailable
+                completion(MCPError.content("The tab didn't finish opening in time. Try again.", code: code)); return
             }
-            completion((try? MCPCDP.content(reply)) ?? MCPProtocol.content("Could not open tab.", failed: true))
+            completion((try? MCPCDP.content(reply)) ?? MCPError.content("Could not open tab.", code: .failed))
         }
     }
 
@@ -1643,7 +1647,7 @@ extension MCPServer {
                                 canContinue: @escaping () -> Bool, completion: @escaping ([String: Any]) -> Void) {
         guard canContinue(), let window = app.mainWindows.first(where: { !$0.isIncognito && $0.browsers.runtime(for: id) != nil })
                 ?? app.mainWindows.first(where: { $0.windowID == app.store.lastNormalWindowID && !$0.isIncognito }) else {
-            completion(MCPProtocol.content("Normal browser window unavailable.", failed: true)); return
+            completion(MCPError.content("Normal browser window unavailable.", code: .pageUnavailable)); return
         }
         if name == "tab_close" {
             let inSplit = app.store.splitContaining(id) != nil
@@ -1651,7 +1655,7 @@ extension MCPServer {
             // Any today tab, like ⌘W (Reopen Closed Tab brings it back). An agent can close
             // the pane it opened; pinned/favorite tabs and other split panes stay.
             guard !app.store.isPinned(id), !inSplit || isOwnedPane else {
-                completion(MCPProtocol.content("Pinned tabs, favorites and split panes this connection did not open stay open.", failed: true)); return
+                completion(MCPError.content("Pinned tabs, favorites and split panes this connection did not open stay open.", code: .failed)); return
             }
             transfers.removeValue(forKey: id)?.close()
             if let page = pages[id] { page.detach() }
@@ -2077,7 +2081,7 @@ extension MCPServer {
         var profilePath: String?
         if let text = arguments["tabId"] as? String {
             guard let id = UUID(uuidString: text), allowsTab(id, owner: owner, app: app) else {
-                completion(MCPProtocol.content(MCPProtocol.unknownTab, failed: true)); return
+                completion(MCPError.content(MCPProtocol.unknownTab, code: .tabUnavailable)); return
             }
             if let agent = agentTabs[id] {
                 profile = app.store.profileID(path: agent.browser.profilePath)
@@ -2089,7 +2093,7 @@ extension MCPServer {
             }
         } else {
             let found = space(named: nil, window: app.store.lastNormalWindowID)
-            if let error = found.error { completion(MCPProtocol.content(error, failed: true)); return }
+            if let error = found.error { completion(MCPError.content(error, code: found.code ?? .invalidArgument)); return }
             profile = app.store.profileID(space: found.id)
         }
         let limited = profileAccess.isLimited
@@ -2097,10 +2101,10 @@ extension MCPServer {
             let keys = limited ? ([nil] + app.store.profiles.map(\.id)).filter(profileAccess.allows).map(MCPProfileAccess.key) : nil
             completion((try? MCPCDP.content(["sites": MCPPage.allNotes(profiles: keys)])) ?? MCPProtocol.content("[]")); return
         }
-        guard let site else { completion(MCPProtocol.content("site_notes needs a site (a host like mail.google.com) or the tabId of a web page.", failed: true)); return }
+        guard let site else { completion(MCPError.content("site_notes needs a site (a host like mail.google.com) or the tabId of a web page.", code: .invalidArgument)); return }
         // A clean tab holds nothing of the user's, notes included (#1362).
         guard let place = MCPPage.notesLocation(for: site, profilePath: profilePath, profile: profile, limited: limited) else {
-            completion(MCPProtocol.content(MCPNotesLocation.cleanTabRefusal, failed: true)); return
+            completion(MCPError.content(MCPNotesLocation.cleanTabRefusal, code: .failed)); return
         }
         do {
             let current = MCPPage.notes(for: site, at: place) ?? ""
@@ -2113,7 +2117,7 @@ extension MCPServer {
                 completion(try MCPCDP.content(["site": site, "status": "saved"]))
             default: try MCPPage.setNotes(nil, for: site, at: place); completion(try MCPCDP.content(["site": site, "status": "deleted"]))
             }
-        } catch { completion(MCPProtocol.content(error.localizedDescription, failed: true)) }
+        } catch { completion(MCPError.content(error.localizedDescription, code: (error as? MCPCDP.Failure)?.code ?? .failed)) }
     }
 
     private func historySearch(_ arguments: [String: Any], completion: @escaping ([String: Any]) -> Void) {
@@ -2130,10 +2134,10 @@ extension MCPServer {
 
     private func browserHeaders(_ arguments: [String: Any], owner: UUID, agentName: String?, completion: @escaping ([String: Any]) -> Void) {
         guard allowsScripts else {
-            completion(MCPProtocol.content(BrowserHeaders.disabledReason, failed: true))
+            completion(MCPError.content(BrowserHeaders.disabledReason, code: .toolDisabled, setting: "allowsScripts"))
             return
         }
-        Task { @MainActor in
+        Task { @MainActor [weak self] in
             let result = await BrowserHeadersService.shared.applyMCP(
                 arguments: arguments,
                 owner: owner,
@@ -2145,7 +2149,7 @@ extension MCPServer {
             )
             switch result {
             case .failure(let error):
-                completion(MCPProtocol.content(error.message, failed: true))
+                completion(MCPError.content(error.message, code: .failed))
             case .success(let payload):
                 completion((try? MCPCDP.content(payload)) ?? MCPProtocol.content("{}"))
             }
@@ -2155,24 +2159,24 @@ extension MCPServer {
     /// The space called `name`, or with none the one in front. Under All profiles any space; with only some profiles
     /// open to agents, a space of another profile is as unknown as a missing one (its name isn't listed either), and
     /// with none named the space in front stands in only if agents may use it (MCPProfileAccess.defaultSpace).
-    private func space(named name: String?, window: UUID?) -> (id: UUID, error: String?) {
-        guard let app else { return (UUID(), "Browser is unavailable") }
+    private func space(named name: String?, window: UUID?) -> (id: UUID, error: String?, code: MCPError.Code?) {
+        guard let app else { return (UUID(), "Browser is unavailable", .pageUnavailable) }
         let store = app.store
         guard profileAccess.isLimited else {
-            guard let name else { return (store.focusedSpaceID(window: window), nil) }
-            if let sid = store.spaceOrder.first(where: { store.space($0)?.title.localizedCaseInsensitiveCompare(name) == .orderedSame }) { return (sid, nil) }
-            return (UUID(), "No space is called \(name). Spaces: " + store.spaceOrder.compactMap { store.space($0)?.title }.joined(separator: ", ") + ".")
+            guard let name else { return (store.focusedSpaceID(window: window), nil, nil) }
+            if let sid = store.spaceOrder.first(where: { store.space($0)?.title.localizedCaseInsensitiveCompare(name) == .orderedSame }) { return (sid, nil, nil) }
+            return (UUID(), "No space is called \(name). Spaces: " + store.spaceOrder.compactMap { store.space($0)?.title }.joined(separator: ", ") + ".", .invalidArgument)
         }
         let spaces = spacesWithProfiles(store)
         let allowed = profileAccess.spaces(spaces)
         guard let name else {
             guard let sid = profileAccess.defaultSpace(focused: store.focusedSpaceID(window: window), spaces: spaces) else {
-                return (UUID(), "Agents can't use any profile. The user can check one in Settings ▸ AI ▸ Agents ▸ Profiles agents can access.")
+                return (UUID(), "Agents can't use any profile. The user can check one in Settings ▸ AI ▸ Agents ▸ Profiles agents can access.", .authorization)
             }
-            return (sid, nil)
+            return (sid, nil, nil)
         }
-        if let sid = allowed.first(where: { store.space($0)?.title.localizedCaseInsensitiveCompare(name) == .orderedSame }) { return (sid, nil) }
-        return (UUID(), "No space is called \(name). Spaces: " + allowed.compactMap { store.space($0)?.title }.joined(separator: ", ") + ".")
+        if let sid = allowed.first(where: { store.space($0)?.title.localizedCaseInsensitiveCompare(name) == .orderedSame }) { return (sid, nil, nil) }
+        return (UUID(), "No space is called \(name). Spaces: " + allowed.compactMap { store.space($0)?.title }.joined(separator: ", ") + ".", .invalidArgument)
     }
 
     private func folders(in sid: UUID) -> [SidebarItem] {
@@ -2186,13 +2190,13 @@ extension MCPServer {
     private func folderCreate(_ arguments: [String: Any], completion: @escaping ([String: Any]) -> Void) {
         guard let app else { return }
         let found = space(named: arguments["space"] as? String, window: app.store.lastNormalWindowID)
-        if let error = found.error { completion(MCPProtocol.content(error, failed: true)); return }
+        if let error = found.error { completion(MCPError.content(error, code: found.code ?? .invalidArgument)); return }
         guard let space = app.store.space(found.id) else { return }
         let rawIDs = arguments["tabIds"] as? [String] ?? []
         let ids = rawIDs.compactMap(UUID.init(uuidString:))
         guard ids.count == rawIDs.count,
               ids.allSatisfy({ allows(tab: $0, store: app.store) && app.store.splitContaining($0) == nil }) else {
-            completion(MCPProtocol.content("tabIds must be tabs from tabs_list that aren't in a split.", failed: true)); return
+            completion(MCPError.content("tabIds must be tabs from tabs_list that aren't in a split.", code: .invalidArgument)); return
         }
         let name = MCPProtocol.label(arguments["name"] as! String)
         let folder = app.store.createFolder(named: name.isEmpty ? TabGroupEdits.newName(cards: app.store.settings.folderCards) : name,
@@ -2207,24 +2211,24 @@ extension MCPServer {
     private func tabMove(_ id: UUID, _ arguments: [String: Any], completion: @escaping ([String: Any]) -> Void) {
         guard let app else { return }
         let store = app.store
-        guard store.splitContaining(id) == nil else { completion(MCPProtocol.content("This tab is in a split; move the split in Cra.", failed: true)); return }
+        guard store.splitContaining(id) == nil else { completion(MCPError.content("This tab is in a split; move the split in Cra.", code: .failed)); return }
         var sid = store.spaceID(ofItem: id) ?? store.focusedSpaceID(window: nil)
         // A tab of a profile closed to agents is no place to move beside, and nothing moves first (Discussion #1183).
         if let text = arguments["after"] as? String {
             guard let after = UUID(uuidString: text), allows(tab: after, store: store) else {
-                completion(MCPProtocol.content("after must be another tab from tabs_list.", failed: true)); return
+                completion(MCPError.content("after must be another tab from tabs_list.", code: .invalidArgument)); return
             }
         }
         if let name = arguments["space"] as? String {
             let found = space(named: name, window: nil)
-            if let error = found.error { completion(MCPProtocol.content(error, failed: true)); return }
+            if let error = found.error { completion(MCPError.content(error, code: found.code ?? .invalidArgument)); return }
             if found.id != sid { store.moveTab(id, toSpace: found.id); sid = found.id }
         }
         guard let space = store.space(sid) else { return }
         if let name = arguments["folder"] as? String {
             let all = folders(in: sid)
             guard let folder = all.first(where: { $0.displayTitle.localizedCaseInsensitiveCompare(name) == .orderedSame }) else {
-                completion(MCPProtocol.content("No folder is called \(name) in \(space.title). Folders: " + (all.isEmpty ? "none" : all.map(\.displayTitle).joined(separator: ", ")) + ". folder_create makes one.", failed: true)); return
+                completion(MCPError.content("No folder is called \(name) in \(space.title). Folders: " + (all.isEmpty ? "none" : all.map(\.displayTitle).joined(separator: ", ")) + ". folder_create makes one.", code: .invalidArgument)); return
             }
             store.moveItem(id, to: folder.id, index: nil)
         } else if let section = arguments["section"] as? String {
@@ -2234,7 +2238,7 @@ extension MCPServer {
         if let text = arguments["after"] as? String {
             guard let after = UUID(uuidString: text), after != id, allows(tab: after, store: store), let parent = store.item(after)?.parentID,
                   let index = store.item(parent)?.children.firstIndex(of: after) else {
-                completion(MCPProtocol.content("after must be another tab from tabs_list.", failed: true)); return
+                completion(MCPError.content("after must be another tab from tabs_list.", code: .invalidArgument)); return
             }
             let current = store.item(parent)?.children.firstIndex(of: id)
             store.moveItem(id, to: parent, index: current.map { $0 < index ? index : index + 1 } ?? index + 1)
@@ -2259,7 +2263,7 @@ extension MCPServer {
                 ?? app.mainWindows.first { $0.windowID == app.store.lastNormalWindowID && !$0.isIncognito }
             if sleep {
                 let shown = app.mainWindows.contains { app.store.visiblePaneTabIDs(in: app.store.focusedSpaceID(window: $0.windowID), window: $0.windowID).contains(id) }
-                if shown { completion(MCPProtocol.content("This tab is on screen, so it stays awake.", failed: true)); return }
+                if shown { completion(MCPError.content("This tab is on screen, so it stays awake.", code: .failed)); return }
                 if let page = pages.removeValue(forKey: id) { page.detach() }
                 window?.browsers.unload(id); detachTabForHeaders(id); done.append("asleep")
             } else {
@@ -2289,231 +2293,5 @@ extension MCPServer {
             }
             completion(result)
         }
-    }
-}
-
-/// Single completion, including asynchronous Chromium replies.
-final class MCPReply: @unchecked Sendable {
-    private let lock = NSLock()
-    private var finished = false
-    private var cancelled = false
-    private var onCancelHandler: (() -> Void)?
-    var isCancelled: Bool { lock.lock(); defer { lock.unlock() }; return cancelled }
-    func setOnCancel(_ handler: (() -> Void)?) {
-        let callNow: (() -> Void)?
-        lock.lock()
-        if cancelled {
-            onCancelHandler = nil
-            callNow = handler
-        } else {
-            onCancelHandler = handler
-            callNow = nil
-        }
-        lock.unlock()
-        callNow?()
-    }
-    func cancel() {
-        lock.lock()
-        cancelled = true
-        let handler = onCancelHandler
-        onCancelHandler = nil
-        lock.unlock()
-        handler?()
-    }
-    var isPending: Bool {
-        lock.lock()
-        defer { lock.unlock() }
-        return !finished
-    }
-    @discardableResult
-    func finish(_ value: Data?) -> Bool {
-        lock.lock()
-        defer { lock.unlock() }
-        guard !finished else { return false }
-        finished = true
-        onCancelHandler = nil
-        return true
-    }
-}
-
-/// Non-blocking event-driven Unix socket channel running on `.main` so CLI calls avoid spawning
-/// per-connection OS threads and `.utility` GCD hops. Closes `fd` only after all DispatchSources cancel.
-@MainActor
-private final class MCPClientChannel {
-    private let fd: Int32
-    private let onLine: (MCPClientChannel, Data) -> Void
-    private let onEOF: () -> Void
-    private let onDisconnected: () -> Void
-    private var readSource: DispatchSourceRead?
-    private var readSuspended = false
-    private var writeSource: DispatchSourceWrite?
-    private var activeSources = 0
-    private var lines = MCPLines()
-    private var readBuffer = [UInt8](repeating: 0, count: 16384)
-    private var writeQueue: [Data] = []
-    private var writeOffset = 0
-    private var inFlight = 0
-    private var eofReached = false
-    private var finished = false
-
-    init(fd: Int32, onLine: @escaping (MCPClientChannel, Data) -> Void, onEOF: @escaping () -> Void = {}, onDisconnected: @escaping () -> Void) {
-        self.fd = fd
-        self.onLine = onLine
-        self.onEOF = onEOF
-        self.onDisconnected = onDisconnected
-    }
-
-    func start() {
-        let source = DispatchSource.makeReadSource(fileDescriptor: fd, queue: .main)
-        activeSources += 1
-        source.setEventHandler { [weak self] in self?.handleReadable() }
-        source.setCancelHandler {
-            MainActor.assumeIsolated { self.sourceDidCancel() }
-        }
-        readSource = source
-        source.resume()
-    }
-
-    func completeRequest(_ data: Data?) {
-        inFlight = max(0, inFlight - 1)
-        if let data { enqueueWrite(data) }
-        checkDrain()
-    }
-
-    private func enqueueWrite(_ line: Data) {
-        guard !finished else { return }
-        var framed = Data(capacity: line.count + 1)
-        framed.append(line)
-        framed.append(10)
-        writeQueue.append(framed)
-        flushWrites()
-    }
-
-    private func flushWrites() {
-        while !writeQueue.isEmpty {
-            let chunk = writeQueue[0]
-            let written = chunk.withUnsafeBytes { bytes -> Int in
-                guard let base = bytes.baseAddress else { return 0 }
-                while true {
-                    let n = Darwin.write(fd, base.advanced(by: writeOffset), chunk.count - writeOffset)
-                    if n < 0 && errno == EINTR { continue }
-                    return n
-                }
-            }
-            if written > 0 {
-                writeOffset += written
-                if writeOffset >= chunk.count {
-                    writeQueue.removeFirst()
-                    writeOffset = 0
-                }
-                continue
-            }
-            if written < 0 && (errno == EAGAIN || errno == EWOULDBLOCK) {
-                armWriteSource()
-                return
-            }
-            // Write failed (broken pipe / peer closed): stop writing and mark EOF.
-            writeQueue.removeAll()
-            writeOffset = 0
-            disarmWriteSource()
-            shutdown(fd, SHUT_RDWR)
-            markEOF()
-            return
-        }
-        disarmWriteSource()
-        checkDrain()
-    }
-
-    private func armWriteSource() {
-        guard writeSource == nil else { return }
-        let source = DispatchSource.makeWriteSource(fileDescriptor: fd, queue: .main)
-        activeSources += 1
-        source.setEventHandler { [weak self] in self?.flushWrites() }
-        source.setCancelHandler {
-            MainActor.assumeIsolated { self.sourceDidCancel() }
-        }
-        writeSource = source
-        source.resume()
-    }
-
-    private func disarmWriteSource() {
-        guard let source = writeSource else { return }
-        writeSource = nil
-        source.cancel()
-    }
-
-    private func handleReadable() {
-        while !eofReached {
-            let n = readBuffer.withUnsafeMutableBytes { buf -> Int in
-                while true {
-                    let r = Darwin.read(fd, buf.baseAddress!, buf.count)
-                    if r < 0 && errno == EINTR { continue }
-                    return r
-                }
-            }
-            if n > 0 {
-                let pieces = lines.feed(Data(readBuffer.prefix(n)))
-                for piece in pieces {
-                    switch piece {
-                    case .oversize(let head, let tail):
-                        enqueueWrite(MCPProtocol.oversizeReply(head: head, tail: tail))
-                    case .line(let line):
-                        guard inFlight < 32 else {
-                            shutdown(fd, SHUT_RDWR)
-                            markEOF()
-                            return
-                        }
-                        inFlight += 1
-                        onLine(self, line)
-                    }
-                }
-                continue
-            }
-            if n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK) { break }
-            markEOF()
-            break
-        }
-    }
-
-    private func markEOF() {
-        guard !eofReached else { return }
-        eofReached = true
-        if let source = readSource, !readSuspended {
-            readSuspended = true
-            source.suspend()
-        }
-        onEOF()
-        checkDrain()
-    }
-
-    private func checkDrain() {
-        guard !finished, eofReached, inFlight == 0, writeQueue.isEmpty else { return }
-        finished = true
-        shutdown(fd, SHUT_RDWR)
-        disarmWriteSource()
-        if let source = readSource {
-            readSource = nil
-            if readSuspended {
-                readSuspended = false
-                source.resume()
-            }
-            source.cancel()
-        }
-        onDisconnected()
-    }
-
-    private func sourceDidCancel() {
-        activeSources -= 1
-        if activeSources == 0 { close(fd) }
-    }
-}
-
-@MainActor
-private final class MCPClientState {
-    var requests: [String: MCPReply] = [:]
-    static func key(_ id: Any) -> String? {
-        if let value = id as? String { return "s:" + value }
-        if let value = id as? NSNumber { return "n:" + value.stringValue }
-        return nil
     }
 }
