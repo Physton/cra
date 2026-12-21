@@ -197,9 +197,12 @@ or minimised windows and with Cra in the background:
 - `tabs_search` finds open tabs when every query word appears in the title or URL. Optional `space`,
   `folder`, and `section` filters match exactly, ignoring case. Results keep sidebar order, return
   up to 50 by default (200 maximum), and report the match count and whether results were truncated.
-- `tab_move`, `tab_update` and `folder_create` organize the sidebar as a drag or a menu does:
-  move a tab to another space, to its favorites, pinned or today section, into a folder or after
-  another tab; rename, mute, put to sleep or wake it; make a folder in a space's pinned section.
+- `tab_move`, `tab_update`, `folder_create`, `folder_rename` and `folder_delete` organize the sidebar
+  as a drag or a menu does: move a tab to another space, to its favorites, pinned or today section,
+  into a folder or after another tab; rename, mute, put to sleep or wake it; make a folder in a
+  space's pinned section, rename it, or delete it. `folder_delete` refuses a folder that still holds
+  tabs unless `moveTabsToToday=true`, which moves them to Today first, so an agent never archives
+  them; ⇧⌘T brings a deleted folder back. Live folders are changed only in Cra.
 
 Private tabs and Little Windows are never listed or reachable, even with a known ID. Agents
 work only in web pages (http and https): Chrome's settings and password pages, extension pages,
@@ -230,7 +233,7 @@ extension's frame inside a page (a password manager's menu) are refused too.
 | `page_network` | Requests since capture started: method, redacted URL, type, status; pass `id` for redacted headers, redirects, timing and initiator, and `body=true` for bounded redacted text bodies (`body=true` requires **Let agents run JavaScript in pages**) |
 | `site_notes` | Plain-text notes the agent keeps per site, shown at the top of that site's snapshots |
 | `history_search` | Your history, newest first, only with **Let agents read your history** on (off by default) |
-| `tab_move`, `tab_update`, `folder_create` | Organize the sidebar (see above) |
+| `tab_move`, `tab_update`, `folder_create`, `folder_rename`, `folder_delete` | Organize the sidebar (see above) |
 | `page_dialog` | Accept or dismiss an alert, confirm, prompt or Leave Site? |
 | `page_console` | Console messages, uncaught exceptions and browser messages with one-level object previews; optional `sinceId` returns only newer retained entries; pass `id` for full text, stack trace and deeper object details |
 | `page_styles` | Computed styles, matched CSS cascade rules and optional `box` model geometry for an element (`ref` or `selector`) without running JavaScript in the page |
@@ -445,7 +448,12 @@ On tool errors, `structuredContent.error` gives a stable `code` across all tools
 `input_failed`, `invalid_argument`, `timed_out`, `failed`), keeping `content` text, `_meta`, and
 sibling fields (`input`, `wait`, `blocker`, `notices`, `steps`) unchanged. On `tool_disabled`,
 optional `setting` names the `mcp.json` switch (`allowsScripts` or `allowsHistory`) that turns the
-tool on; optional `reason` names `handed_off` or `handoff_terminal` for handoff refusals. Error
+tool on; optional `reason` names `handed_off` or `handoff_terminal` for handoff refusals, or
+`reclaimed_idle`, `reclaimed_memory_pressure`, or `reclaimed_runaway` when a windowless tab was
+reclaimed: after 30 minutes idle, after 5 minutes idle under macOS memory pressure when Settings'
+"Force tabs out of memory when the Mac is short of memory" is enabled, or when its renderer process
+exclusively crossed the 8 GB runaway limit (tabs with active tool calls, `page_batch`, handoffs, or
+in-flight transfers are protected). Error
 payloads never echo page text, selectors, URLs, or secrets. Clients offering
 `capabilities.experimental["cra.disabledTools"]` at initialization receive a snapshot of the
 disabled tools with optional `setting` keys (reflecting saved `mcp.json` when answered on demand;
@@ -643,7 +651,10 @@ refused. Pass `nativeResolution=true` to opt into full native backing pixels (de
 and eight a page. The site's file name never chooses the path: files go into new 0700 folders
 under `mcp-transfers` as 0600 files. Cancelling or disconnecting removes partial files; finished
 ones stay for you or the agent. A download still running after 60 seconds closes its page;
-`download_status` then says `timed_out` and how to recover.
+`download_status` then says `timed_out` and how to recover. If a windowless tab with a completed
+download is later closed because it sat idle, under memory pressure, or for exceeding the runaway
+memory limit, `download_status` returns `tab_unavailable` with the corresponding `reclaimed_*`
+reason, while the downloaded file remains on disk.
 
 ### Console
 

@@ -319,9 +319,6 @@ built release app with a test profile. Note anything that fails in the release's
   Save: the file lists the bookmarks bar with a folder per space (its emoji and name), its Favorites folder, then its pinned
   folders and tabs in sidebar order; Today tabs are not in it. The sidebar-bookmarks scenario opens the save sheet but can't
   press Save (macOS hosts the panel outside the app).
-- **#2058:** right-click an image on a page and choose Copy Image: no "Image copied" pill appears over the page (as in
-  Arc), and pasting into Preview (File ▸ New from Clipboard) shows the image. The silent-copy-image scenario checks that
-  Chromium gets the switch; the page menu's test hook can't run Copy Image yet.
 
 ### Peek, Little Window, Picture in Picture, split view, Capture
 
@@ -698,6 +695,10 @@ built release app with a test profile. Note anything that fails in the release's
   shows "Synced" on both and never asks which sidebar to keep after the first answer. Needs
   real iCloud: the harness only stands in for a file that is still downloading.
 - **PR #289:** the same with a folder in Dropbox, OneDrive or a similar service instead of iCloud.
+- **#2166:** with a signed build on two Macs and Settings ▸ Sync ▸ Sync through CloudKit on, a tab archived on one Mac
+  is in Library ▸ Archive on the other within a round or two; restoring it there takes it out of the first Mac's Archive
+  and puts it back in both sidebars. A Mac on the Documents container (CloudKit off) and the iPhone don't change. Needs
+  real CloudKit: the harness (`theArchiveReachesTheOtherMacThroughCloudKit`) only stands in for the zone.
 - **#1368:** with the signed release installed over one that showed a "Cra" folder in iCloud Drive, and Sync with iCloud
   on: Finder's iCloud Drive no longer lists "Cra" (after Cra has launched once), System Settings ▸ Apple Account ▸
   iCloud ▸ Manage lists Cra, and a tab opened on this Mac still shows on a Mac running the previous release and in the
