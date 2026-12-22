@@ -124,6 +124,13 @@ extension AppDelegate {
             CraLog.note("command bar target \(label): \(main.commandBar.debugTarget)")
             return true
         }
+        // commandBarDeleteLook=<label>[&pointer=1] (#2048): the selected row's ✕ as drawn, "command bar delete look <label>:
+        // fill=<white alpha> mark=<white alpha>", with the pointer put on it for pointer=1, or "none".
+        if let label = dict["commandBarDeleteLook"] {
+            let look = main.debugCommandBarDeleteLook(main.commandBar.selectedIndex, hover: dict["pointer"] == "1")
+            CraLog.note("command bar delete look \(label): \(look ?? "none")")
+            return true
+        }
         // commandBarDelete=<text> (#779): the open bar's row whose address holds <text> selected, then "command bar
         // delete point: <x> <y>", its ✕ in top-left screen points for scenario.sh's `click bar-delete <text>`, or "none".
         if let text = dict["commandBarDelete"] {
@@ -300,8 +307,10 @@ extension AppDelegate {
         }
         if let label = dict["commandBarLook"] {
             let dark = main.commandPanel.effectiveAppearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
-            // pixel=: the middle of the bar's own window as the window server has it ("RRGGBBAA"), what a person sees.
-            let pixel = WindowColourProbe.ownPixel(main.commandPanel) ?? "-"
+            // pixel=: the middle of the bar's own window as the window server has it ("RRGGBBAA"), what a person sees; drawn
+            // in the browser window (#1927), the middle of the bar there as the screen shows it ("RRGGBB").
+            let panel: CommandBarPanel = main.commandPanel
+            let pixel = (panel.hosted ? panel.content.flatMap(WindowColourProbe.colour(at:)) : WindowColourProbe.ownPixel(panel)) ?? "-"
             CraLog.note("command bar look \(label): open=\(main.commandBar.isOpen ? 1 : 0) dark=\(dark ? 1 : 0) panel=\(main.commandHost.debugPanel) pixel=\(pixel)")
             return true
         }
@@ -684,11 +693,14 @@ extension AppDelegate {
             CraLog.note("window rim \(label): " + (main.windowRim?.readout ?? "drawn=false"))
             return true
         }
-        // shadowMacOS=<n>: the window's shadow as Cra picks it on macOS <n> (WindowShadow.drawsShadow, #1672); 0 goes back
-        // to the macOS it runs on.
-        if let v = dict["shadowMacOS"].flatMap(Int.init) {
-            DrawnWindowShadow.macOSMajorOverride = v > 0 ? v : nil
-            main.refreshShadow()
+        // shadowMacOS=<n> or <n>.<m>: the window's shadow as Cra picks it on that macOS (WindowShadow.drawsShadow, #1672,
+        // #2266; 27 is 27.0); 0 goes back to the macOS it runs on.
+        if let raw = dict["shadowMacOS"] {
+            let parts = raw.split(separator: ".").map { Int($0) }
+            if let major = parts.first ?? nil, parts.count <= 2, !parts.contains(nil) {
+                DrawnWindowShadow.macOSOverride = major > 0 ? (major, parts.count == 2 ? parts[1]! : 0) : nil
+                main.refreshShadow()
+            }
             return true
         }
         // windowOutline=<label>: "window outline <label>: hugs=true|false left=… right=… top=… bottom=…", how far Mission
@@ -801,6 +813,7 @@ extension AppDelegate {
         // Peek after that close attempt: whether it is still open, whether its page uses the camera or
         // microphone, and its Close button, round or Arc's red Confirm pill (#425).
         if let v = dict["peekWait"] { PeekSource.forcedWait = v == "off" ? nil : Double(v); return true }
+        if let v = dict["peekOpening"] { PeekSource.forcedOpening = v == "off" ? nil : Double(v); return true }
         // peekShadow=<label> (#2005): "peek shadow <label>: system=0|1 drawn=<w>x<h> off the card by …|none", whether the
         // window server shadows the front window's Peek card, and the shadow its dim panel casts for it.
         if let label = dict["peekShadow"] {
