@@ -96,7 +96,9 @@ final class LinkSummaryPreviewController {
     }
 
     private func open(_ kind: LinkSummaryPolicy.Kind, for h: Hover, at rect: NSRect?, token: UUID) {
-        guard let parent = h.window, parent.isVisible else { return }
+        // Not over a window on another desktop: macOS would go there (#1930).
+        guard let parent = h.window, parent.isVisible,
+              ChildWindowRaise.raisesNow(windowVisible: true, onActiveSpace: parent.isOnActiveSpace) else { return }
         shown = h
         let request = h.context.request
         let p = panel ?? LinkSummaryPanel()
@@ -281,6 +283,10 @@ final class LinkSummaryPanel: NSPanel {
         guard abs(target.height - frame.height) > 0.5 || abs(target.minY - frame.minY) > 0.5 else { return }
         // The shell keeps its margins by autoresizing while the window animates. (An NSWindow
         // setFrame override runs on the animator proxy here, not the window, and crashed.)
+        if ReduceMotion.isOn {
+            setFrame(target, display: true)
+            return layoutShell()
+        }
         NSAnimationContext.runAnimationGroup { ctx in
             ctx.duration = 0.2
             ctx.timingFunction = CAMediaTimingFunction(name: .easeOut)
@@ -304,7 +310,7 @@ final class LinkSummaryPanel: NSPanel {
     }
 
     /// A vertical scale of the card and its shadow about the card's top (or bottom, when above
-    /// its link) edge.
+    /// its link) edge. With Reduce Motion on only the fade.
     private func squash(from: CGFloat, to: CGFloat, opacity: [Float], at times: [Double], duration: Double,
                         timing: CAMediaTimingFunctionName, completion: (() -> Void)?) {
         guard let layer = shell.layer else { completion?(); return }
@@ -323,7 +329,7 @@ final class LinkSummaryPanel: NSPanel {
         fade.values = opacity
         fade.keyTimes = times.map { NSNumber(value: $0) }
         let group = CAAnimationGroup()
-        group.animations = [scale, fade]
+        group.animations = ReduceMotion.isOn ? [fade] : [scale, fade]
         group.duration = duration
         group.fillMode = .forwards
         group.isRemovedOnCompletion = false

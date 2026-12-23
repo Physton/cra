@@ -13,6 +13,7 @@ enum PerfTests {
     @MainActor static let tests: [(name: String, run: @MainActor () -> Void)] = [
         ("availableFilesystemCapacityIsSampled", { availableFilesystemCapacityIsSampled() }),
         ("cpuSamplesDoNotAccumulateHostReferences", { cpuSamplesDoNotAccumulateHostReferences() }),
+        ("aHelpersArgumentsAreReadCheaply", { aHelpersArgumentsAreReadCheaply() }),
         ("stallsAreRecordedWithTheirBreadcrumbs", { stallsAreRecordedWithTheirBreadcrumbs() }),
         ("aHangIsWrittenWhileItLastsWithItsStack", { aHangIsWrittenWhileItLastsWithItsStack() }),
         ("aSessionThatNeverQuitIsAbnormalNextLaunch", { aSessionThatNeverQuitIsAbnormalNextLaunch() }),
@@ -115,6 +116,29 @@ enum PerfTests {
         expect(references() == before, "CPU samples keep the host port reference count steady")
     }
 
+    /// A new helper's `--type=` out of arguments as long as Chromium's, from a real process. Splitting them all into
+    /// Strings was most of the recorder's cost in a short run (22 Dec 2026). The fastest of 50 reads, so a busy Mac
+    /// doesn't count.
+    static func aHelpersArgumentsAreReadCheaply() {
+        let helper = Process()
+        helper.executableURL = URL(fileURLWithPath: "/bin/sh")
+        helper.arguments = ["-c", "sleep 30; :", "helper"] + (0..<100).map { "--enable-features=SomeFeatureOfChromium\($0)" }
+            + ["--utility-sub-type=audio.mojom.AudioService", "--type=utility"]
+        do { try helper.run() } catch { expect(false, "started a process to read: \(error)"); return }
+        defer { helper.terminate() }
+        let pid = helper.processIdentifier
+        expect(PerfProcessSampler.chromiumType(of: pid) == "utility", "a helper's type read from its arguments")
+        expect(PerfProcessSampler.argument("--utility-sub-type=", of: pid) == "audio.mojom.AudioService", "and its service")
+        expect(PerfProcessSampler.argument("--no-such=", of: pid) == nil, "an argument it doesn't have")
+        let fastest = (0..<50).map { _ in
+            let start = MainLoopObserver.threadCPU()
+            _ = PerfProcessSampler.chromiumType(of: pid)
+            return Double(MainLoopObserver.threadCPU() &- start) / 1e6
+        }.min()!
+        print("  a helper's type read in \(fastest) ms")
+        expect(fastest < 0.08, "reading a helper's type takes \(fastest) ms")
+    }
+
     // promise: #91
     @MainActor static func stallsAreRecordedWithTheirBreadcrumbs() {
         let c = config("stall")
@@ -201,7 +225,9 @@ enum PerfTests {
         expect(hang.map { $0.endedMs ?? 0 >= 1000 } == true, "and how long it was in the end (\(hang?.endedMs ?? -1))")
         expect(hang?.stack.contains { $0.contains("busyMainThreadForPerfTest") } == true,
                "with the main thread's stack from sample (\(hang?.stackNote ?? "")): \(hang?.stack.prefix(6) ?? [])")
-        expect(hang?.stack.contains { $0.contains("/Users") || $0.contains("0x") } == false, "no paths or addresses")
+        // A frame without a name keeps its offset in its image, `Cra+0x41c` (#2426): that is no address.
+        let leaks = hang?.stack.filter { $0.contains("/Users") || $0.replacingOccurrences(of: "+0x", with: "+").contains("0x") }
+        expect(leaks == [], "no paths or addresses: \(leaks ?? [])")
         let r = report()
         expect(r?.mainThread.hangs == 1 && r?.events.first?.kind == "hang", "counted as a hang")
         PerfRecorder.quit()

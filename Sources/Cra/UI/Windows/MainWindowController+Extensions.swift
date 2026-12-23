@@ -54,7 +54,7 @@ extension MainWindowController {
             ?? (shell.sidebarHost as? SidebarView)?.siteControlsButtonFrameOnScreen
         let midX = button.map(\.midX) ?? ((toolbarBottomOnScreen()?.cardMaxX ?? window.frame.maxX) - 40)
         let rect = content.convert(window.convertFromScreen(NSRect(x: midX - 16, y: y + 4, width: 32, height: 28)), from: nil)
-        func told(_ interval: PageWatchInterval) { showToast(L10n.tr("Cra will check this page ") + interval.title.lowercased()) }
+        func told(_ interval: PageWatchInterval) { showToast(L10n.tr("Cra will check this page \(L10n.lowercased(interval.title))")) }
         var model = NotifyMeModel(host: URL(string: tab.url)?.host(percentEncoded: false) ?? "", pageTitle: item.displayTitle,
                                   watch: existing, notificationsOff: PageWatchNotifier.shared.permission == .denied)
         model.confirm = { lookFor, interval in
@@ -163,7 +163,7 @@ extension MainWindowController {
     /// (screen x of the clicked button; nil = the extension's toolbar button or the card's right end),
     /// its top at `buttonBottomY` (nil = under the URL bar).
     /// `shownBefore`: the extension whose popup was open as the command bar came up and took its focus (#1654).
-    /// `withoutButton`: its keyboard shortcut or its command bar row ran it, so its popup opens at the window's top left,
+    /// `withoutButton`: its keyboard shortcut, its command bar row or the menu bar's Extensions menu ran it, so its popup opens at the window's top left,
     /// as Arc's does (ExtensionPopupCorner, #1703).
     func runExtensionAction(_ id: String, buttonRightX: CGFloat? = nil, buttonBottomY: CGFloat? = nil,
                             triggerFrame: NSRect? = nil, shownBefore: String? = nil, withoutButton: Bool = false) {
@@ -295,7 +295,10 @@ extension MainWindowController {
         guard let window, commandPanel.isVisible else { return "closed" }
         let p = commandPanel.frame, w = window.frame
         func f(_ v: CGFloat) -> String { String(format: "%.1f", Double(v)) }
-        return "top \(f(w.maxY - p.maxY)) below the window's top, \(f(p.maxY - w.midY)) above its middle, height \(f(p.height))"
+        let pane = focusedPaneFrameOnScreen ?? w
+        return "top \(f(w.maxY - p.maxY)) below the window's top, \(f(p.maxY - w.midY)) above its middle, height \(f(p.height)); "
+            + "\(f(p.maxY - pane.midY)) above the pane's middle, \(f(p.midX - pane.midX)) right of the pane's middle, "
+            + "\(f(p.midX - w.midX)) right of the window's middle, \(f(w.maxX - p.maxX)) inside the window's right edge"
     }
     /// cra://debug?commandBarShown (#805): which of the open bar's rows are in view.
     var debugCommandBarShown: String { commandHost?.debugShown ?? "none" }
@@ -346,6 +349,7 @@ extension MainWindowController {
         // The cards, for a scenario: a tab by its title, a split as its panes' titles (#554).
         let cards = items.map { $0.panes.isEmpty ? $0.title : "split(" + $0.panes.map(\.title).joined(separator: " | ") + ")" }
         CraLog.note("tab switcher: \(items.count) cards: \(cards.joined(separator: ", "))")
+        CraLog.note("tab switcher previews: \(items.filter { $0.snapshot != nil }.count)/\(items.count)")
         tabSwitcher.debugOpen(items, held: held)
     }
 
@@ -356,7 +360,8 @@ extension MainWindowController {
         let onScreen = (CGWindowListCopyWindowInfo([.optionOnScreenOnly], kCGNullWindowID) as? [[String: Any]] ?? [])
             .compactMap { $0[kCGWindowNumber as String] as? Int }
         let over = peeks.compactMap(\.window).first.map { peek in
-            (onScreen.firstIndex(of: tabSwitcherPanel.windowNumber) ?? .max) < (onScreen.firstIndex(of: peek.windowNumber) ?? .max)
+            let switcherIdx = tabSwitcherPanelIfLoaded.flatMap { onScreen.firstIndex(of: $0.windowNumber) } ?? .max
+            return switcherIdx < (onScreen.firstIndex(of: peek.windowNumber) ?? .max)
                 ? " overPeek=1" : " overPeek=0"
         } ?? ""
         CraLog.note("tab switcher state: " + tabSwitcher.debugState + (tabSwitcher.isOpen ? over : ""))
@@ -447,17 +452,14 @@ extension MainWindowController {
         showToolbarExtensionsMenu(from: button, inToolbar: false)
     }
 
-    /// Arc's Extensions popover from the developer bar's puzzle piece (#944): the page's profile and its extensions.
-    func showDeveloperExtensions(from anchor: NSRect?) {
-        guard let window, let content = window.contentView, let anchor else { return }
+    /// Arc's Extensions popover from the developer bar's puzzle piece (#944): the current profile’s extensions and management actions.
+    func showDeveloperExtensions(from anchor: DeveloperExtensionsAnchor) {
+        guard let window else { return }
         ExtensionStore.shared.reload()
-        let rect = content.convert(window.convertFromScreen(anchor), from: nil)
-        let profileID = selectedTabID.flatMap { id in
-            store.profileList(ofItem: id)?.profileID ?? store.spaceID(ofItem: id).flatMap { store.spaces[$0]?.profileID }
-        } ?? store.spaces[focusedSpaceID]?.profileID
-        developerExtensions.show(relativeTo: rect, of: content, profile: profileDirectoryName, profileName: store.profileName(profileID),
+        developerExtensions.show(anchor: anchor, in: window, profile: profileDirectoryName,
                                  incognito: pageIsIncognito, tab: selectedTabID, dark: SystemAppearance.shared.isDark,
-                                 run: { [weak self] id in self?.runExtensionAction(id) })
+                                 run: { [weak self] id in self?.runExtensionAction(id) },
+                                 open: { [weak self] in self?.openTab($0) })
     }
 
     func showToolbarExtensionsMenu(from anchor: NSRect? = nil, inToolbar: Bool = false) {
@@ -537,6 +539,7 @@ extension MainWindowController {
             actions.manageBoosts = { [weak self] in self?.showLibrary(.boosts) }
         }
         siteControlCenterSpaceID = focusedSpaceID
+        let engine = page.map(PageEngines.engine(of:)) ?? .chromium
         let show = { [weak self] (safariEngine: SafariEngineRow?) in
             guard let self, let window = self.window, window.isVisible else { return }
             // The space's colour for a light popover's circles and pinned badge (#1215).
@@ -545,7 +548,7 @@ extension MainWindowController {
                                         themeColor: theme.flatMap { $0.accent ?? $0.colors.first },
                                         profile: self.profileDirectoryName, incognito: self.pageIsIncognito, tab: peek == nil ? self.selectedTabID : nil,
                                         protectedMedia: peek == nil ? self.browsers.visibleTabID.flatMap { self.sidebarUI.navState(for: $0).protectedMedia } : nil,
-                                        safariEngine: safariEngine, toggleChecked: true, store: self.store, actions: actions)
+                                        safariEngine: safariEngine, engine: engine, toggleChecked: true, store: self.store, actions: actions)
         }
         // The Safari's Engine row (ProtectedVideoPages.row): on for a WebKit page, or what moved it
         // there for one video; for a mixed site's Chromium page what Cra saw it ask and what was
@@ -655,6 +658,7 @@ extension MainWindowController {
         CraLog.note("floating sidebar \(step) sheet: \(floatingSidebar?.sheetCoverReadout ?? "no controller")")
     }
 
+    var debugSiteControlsWindow: NSWindow? { siteControlCenter.debugWindow }
     func debugSiteControlsRead(label: String = "1") { siteControlCenter.debugRead(label: label) }
     func debugSiteControlsPress(_ label: String, accessory: Bool) { siteControlCenter.debugPress(label, accessory: accessory) }
 
@@ -946,6 +950,7 @@ extension MainWindowController {
             },
             toggleDevTools: { [weak self] in self?.browsers.runDevTools(.toggle) },
             devToolsOpen: { [weak self] in self?.browsers.visibleTabHasDevTools ?? false },
+            toast: { [weak self] in self?.showToast($0) },
             shelfMetrics: { [weak self] in (self?.zapCard?.bottomBarHeight ?? 0, self?.zapCard?.webArea.frame.height ?? 0) })
     }
 

@@ -23,8 +23,6 @@ final class LittleShellView: NSView {
     var showsPuzzle: () -> Bool = { false }
     /// Whether the strip shows its Back arrow (`LittleNavButtons`: only with a page behind), which moves the pill.
     var showsBack: () -> Bool = { false }
-    /// While the window grows open, lay out for this (final) size anchored top-left.
-    var frozenSize: NSSize? { didSet { needsLayout = true } }
     /// Arc's Peek card: its own 32 pt bar, the page edge to edge, 8 pt corners all round.
     var isPeek = false {
         didSet {
@@ -69,8 +67,7 @@ final class LittleShellView: NSView {
         didSet {
             guard floatsBar != oldValue else { return }
             barRevealed = false
-            // Over the page while it floats, under it otherwise (the window's open animation grows
-            // the page from under the strip).
+            // Over the page while it floats, under it otherwise.
             addSubview(toolbarHost, positioned: floatsBar ? .above : .below, relativeTo: page)
             syncBarVisibility()
             needsLayout = true
@@ -94,7 +91,7 @@ final class LittleShellView: NSView {
         barRevealed = revealed
         guard animated, window != nil else { syncBarVisibility(); needsLayout = true; layoutSubtreeIfNeeded(); return }
         if revealed { toolbarHost.isHidden = false }
-        let target = barFrame(in: layoutBounds)
+        let target = barFrame(in: bounds)
         NSAnimationContext.runAnimationGroup({ ctx in
             ctx.duration = revealed ? ToolbarAutoHide.revealDuration : ToolbarAutoHide.hideDuration
             ctx.timingFunction = CAMediaTimingFunction(name: revealed ? .easeOut : .easeIn)
@@ -154,6 +151,8 @@ final class LittleShellView: NSView {
     }
 
     required init?(coder: NSCoder) { fatalError() }
+
+    var debugPeekBar: PeekBarView? { toolbarHost as? PeekBarView }
 
     func setPeekBar(_ bar: PeekBarView) {
         toolbarHost.removeFromSuperview()
@@ -237,12 +236,6 @@ final class LittleShellView: NSView {
         onPointer?(nil)
     }
 
-    /// The area laid out: the final size while the window grows open, anchored top left.
-    private var layoutBounds: NSRect {
-        let size = frozenSize ?? bounds.size
-        return NSRect(x: 0, y: bounds.height - size.height, width: size.width, height: size.height)
-    }
-
     /// The strip's frame: across the top, or just above the window while a floating bar is away.
     private func barFrame(in b: NSRect) -> NSRect {
         let barH = barHeight
@@ -251,7 +244,7 @@ final class LittleShellView: NSView {
 
     override func layout() {
         super.layout()
-        let b = layoutBounds
+        let b = bounds
         let fullscreen = window?.styleMask.contains(.fullScreen) ?? false
         if isCard {
             CATransaction.begin()
@@ -359,10 +352,10 @@ struct BrowserWindowsBehind {
         }
     }
 
-    /// Every window of Cra's behind another app's as Cra comes forward for Picture in Picture's window, Settings and
-    /// Little Windows too (#1411), in the order they go back (PictureInPictureFront.putBehind). `displays`: the active
-    /// displays' bounds, so a window AeroSpace parked off them stays where it is.
-    init(forPictureInPicture windows: [NSWindow], stack: [StackedWindow], displays: [CGRect]) {
+    /// Every window of Cra's behind another app's as Cra comes forward for Picture in Picture's window or a link (#607),
+    /// Settings and Little Windows too (#1411), in the order they go back (PictureInPictureFront.putBehind).
+    /// `displays`: the active displays' bounds, so a window AeroSpace parked off them stays where it is.
+    init(comingForward windows: [NSWindow], stack: [StackedWindow], displays: [CGRect]) {
         let facts = windows.map {
             PictureInPictureFront.OwnWindow(number: $0.windowNumber, shown: $0.isVisible && $0.alphaValue > 0,
                                             attached: $0.parent != nil || $0.sheetParent != nil,
@@ -376,7 +369,8 @@ struct BrowserWindowsBehind {
     /// Their classes, back to front, for cra.log.
     var names: String { pairs.map { String(describing: type(of: $0.window)) }.joined(separator: ",") }
 
-    /// Back behind the window that was in front of each, as Cra comes forward for Picture in Picture's window (#741):
+    /// Back behind the window that was in front of each, as Cra comes forward for Picture in Picture's window (#741) or
+    /// a link (#607):
     /// AppKit raises Cra's windows as the activation lands, and called as it lands (NSApplication.didBecomeActive) this
     /// puts them back in the same turn, before the window server shows them in front. They stay on screen the whole time
     /// (#1882): taken out of sight instead, a window the other app only partly covered went away for a moment.
@@ -401,8 +395,6 @@ struct BrowserWindowsBehind {
 /// A panel like Little Arc's, so it can open on another app's full-screen Space (#186), that
 /// otherwise acts as the window it was: main when titled, Escape left to the page and the app.
 final class LittleWindow: NSPanel {
-    /// Arc's open animation: ~120 ms from a small rectangle to the full frame.
-    override func animationResizeTime(_ newFrame: NSRect) -> TimeInterval { LittleMetrics.openDuration }
     /// A Peek is borderless (Arc's card has no title bar) but still takes the keyboard, unless it
     /// waits on its tab out of sight (#242).
     var isParked = false

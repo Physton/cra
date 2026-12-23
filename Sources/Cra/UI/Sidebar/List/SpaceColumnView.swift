@@ -27,9 +27,9 @@ final class SpaceColumnView: NSView {
     /// Off screen, the panes stop reading the store and catch up when the pager shows them again (#2024).
     /// Two panes make one page, so either one catching up asks the pager to lay this column out.
     @discardableResult
-    func setPagerVisible(_ visible: Bool) -> Bool {
-        let pinned = pinnedList.setPagerVisible(visible)
-        let today = todayList.setPagerVisible(visible)
+    func setPagerVisible(_ visible: Bool, catchUpNow: Bool = true) -> Bool {
+        let pinned = pinnedList.setPagerVisible(visible, catchUpNow: catchUpNow)
+        let today = todayList.setPagerVisible(visible, catchUpNow: catchUpNow)
         return pinned || today
     }
 
@@ -57,7 +57,8 @@ final class SpaceColumnView: NSView {
         var pinnedPaneHeight: Double?
     }
 
-    init(spaceID: UUID, store: SidebarStore, ui: SidebarUIState, actions: SidebarActions, favicons: FaviconCache) {
+    init(spaceID: UUID, store: SidebarStore, ui: SidebarUIState, actions: SidebarActions, favicons: FaviconCache,
+         frame: NSRect = .zero, pagerVisible: Bool = true) {
         self.spaceID = spaceID
         self.store = store
         self.ui = ui
@@ -66,10 +67,13 @@ final class SpaceColumnView: NSView {
         let palette = (store.space(spaceID) ?? store.focusedSpace(window: ui.windowID)).theme.palette
         favorites = FavoritesGridView(spaceID: spaceID, store: store, ui: ui, actions: actions, favicons: favicons)
         header = SpaceHeaderView(spaceID: spaceID, store: store, ui: ui, actions: actions)
-        pinnedList = SpaceListView(spaceID: spaceID, scope: .pinned, store: store, ui: ui, actions: actions, favicons: favicons)
-        todayList = SpaceListView(spaceID: spaceID, scope: .today, store: store, ui: ui, actions: actions, favicons: favicons)
+        // Defer first list sync until layout gives the column non-zero bounds so rows materialize once.
+        pinnedList = SpaceListView(spaceID: spaceID, scope: .pinned, store: store, ui: ui, actions: actions, favicons: favicons,
+                                   pagerVisible: pagerVisible, deferInitialSync: true)
+        todayList = SpaceListView(spaceID: spaceID, scope: .today, store: store, ui: ui, actions: actions, favicons: favicons,
+                                  pagerVisible: pagerVisible, deferInitialSync: true)
         divider = SidebarSectionDividerView(list: todayList, colors: SidebarColors(palette))
-        super.init(frame: .zero)
+        super.init(frame: frame)
         wantsLayer = true
         favorites.onHeightChange = { [weak self] animated in self?.relayout(animated: animated) }
         header.onHiddenChange = { [weak self] in self?.relayout(animated: true) }
@@ -108,8 +112,16 @@ final class SpaceColumnView: NSView {
     override var mouseDownCanMoveWindow: Bool { false }
     override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
     private var press = WindowDragGesture(source: "sidebar column")
-    override func mouseDown(with event: NSEvent) { press.begin(event) }
-    override func mouseDragged(with event: NSEvent) { press.drag(event) }
+    private var allowsWindowDrag: Bool {
+        SidebarWindowDrag.movesWindow(in: .emptySpace,
+                                      disableEmptySpaceDrag: store.settings.disableSidebarEmptyWindowDrag)
+    }
+    override func mouseDown(with event: NSEvent) {
+        if allowsWindowDrag { press.begin(event) } else { _ = press.finish() }
+    }
+    override func mouseDragged(with event: NSEvent) {
+        if allowsWindowDrag { press.drag(event) } else { _ = press.finish() }
+    }
     override func mouseUp(with event: NSEvent) { _ = press.finish() }
 
     private func relayout(animated: Bool) {
@@ -988,7 +1000,7 @@ enum SpaceMenu {
             SidebarMenus.addLiveFolderPlugins(to: MenuItems.submenu(m, L10n.tr("Live Folders")), space: id, store: store, window: anchor.sheetWindow)
         case .export:
             let into = TabGroupEdits.containerName(cards: store.settings.folderCards)
-            let title = SpaceMenuTitle.named(space.title, prefix: L10n.tr("Export “"), suffix: L10n.tr("” into \(into)"))
+            let title = SpaceMenuTitle.named(space.title, in: L10n.tr("Export “\(L10nSlots.at(0))” into \(into)"))
             let export = MenuItems.submenu(m, title)
             for s in store.orderedSpaces {
                 MenuItems.add(export, space: s, enabled: s.id != id) {
@@ -1908,7 +1920,9 @@ final class FavoritesGridView: NSView {
         if order.contains(d.id) {
             store.moveItem(d.id, to: container, index: index)
         } else {
-            store.addToFavorites(d.id, in: spaceID, at: index)
+            ProfileMoveDialog.ask([d.id], toSpace: spaceID, in: store, over: window) { [store, spaceID] in
+                store.addToFavorites(d.id, in: spaceID, at: index)
+            }
         }
         if store.settings.hapticFeedbackOnReorder {
             NSHapticFeedbackManager.defaultPerformer.perform(.alignment, performanceTime: .drawCompleted)

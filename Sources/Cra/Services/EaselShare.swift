@@ -17,7 +17,7 @@ enum EaselShare {
             toast(L10n.tr("This Easel Is Empty"))
             return
         }
-        SidebarMenus.confirmShare(over: window, kind: "Easel") { copyLink(easel, toast: toast) }
+        SidebarMenus.confirmShare(over: window, kind: L10n.tr("Easel")) { copyLink(easel, toast: toast) }
     }
 
     /// The link for `easel`, made off the main thread (its pictures are shrunk), then copied.
@@ -87,7 +87,8 @@ enum EaselShare {
         let count = easel.items.count
         CraLog.note("easel link from \(page) offers \(count) items")
         let dialog = AppDialog(title: L10n.tr("Add the “\(easel.title)” Easel?"),
-                               message: L10n.tr("It opens as a new Easel in this space, with \(count) \(count == 1 ? "item" : "items"). Changes you make stay on this Mac."),
+                               message: L10n.plural("It opens as a new Easel in this space, with %lld items. Changes you make stay on this Mac.",
+                                                    one: "It opens as a new Easel in this space, with %lld item. Changes you make stay on this Mac.", count),
                                actions: [DialogAction(L10n.tr("Add Easel")), .cancel])
         dialog.present(over: window) { response in
             guard response == .alertFirstButtonReturn else { return }
